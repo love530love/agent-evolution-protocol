@@ -88,6 +88,29 @@ class WindowIdentityTests(unittest.TestCase):
                 allowed_exe_roots=[r"D:\Programs\Agent", r"d:/programs/agent"],
             )
 
+    def test_registered_exact_titles_do_not_claim_a_nested_product(self):
+        # Measured on this machine: the WorkBuddy profile's title is a prefix
+        # of the "WorkBuddy AI" window, so a substring registration sent work
+        # into the other product.  The flag has to survive the file round-trip.
+        row = client_registry.register(
+            self.root, agent="workbuddy", process="WorkBuddy",
+            window_titles=["WorkBuddy"], window_titles_exact=True)
+        self.assertTrue(row["window_titles_exact"])
+        loaded = client_registry.profile(self.root, "workbuddy")
+        self.assertTrue(loaded["window_titles_exact"])
+        self.assertTrue(client_registry.matches(
+            loaded, _window(1, "WorkBuddy", "")))
+        self.assertFalse(client_registry.matches(
+            loaded, _window(1, "WorkBuddy AI", "")))
+
+    def test_register_keeps_substring_matching_by_default(self):
+        row = client_registry.register(
+            self.root, agent="workbuddy", process="WorkBuddy",
+            window_titles=["WorkBuddy"])
+        self.assertFalse(row["window_titles_exact"])
+        self.assertTrue(client_registry.matches(
+            row, _window(1, "WorkBuddy AI", "")))
+
     def test_the_legacy_matcher_still_matches_the_nested_title(self):
         # This is the behaviour that caused the wrong send; the test pins it so
         # the fix is understood as arbitration, not as a stricter substring.

@@ -7,7 +7,7 @@
 - 命令总数：**106**
 - 风险分布：read-only 21、mutating 70、irreversible 15
 - 用途已记录：**43** / 106（未记录 63，只允许减少）
-- 清单摘要：`sha256:7b217a5312f9b0acf48610fe29c3e37742149f63be2fa1aa090e60103f4b0d62`
+- 清单摘要：`sha256:4fc9ce733ae5966f35cb76622f21cdaf1eda8fd5d60bdc02163f4aedb66bef86`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。

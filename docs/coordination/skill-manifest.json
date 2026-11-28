@@ -1376,6 +1376,17 @@
           "required": false
         },
         {
+          "default": false,
+          "dest": "exact_window_titles",
+          "flags": [
+            "--exact-window-titles"
+          ],
+          "help": "match window titles exactly; a substring match lets WorkBuddy claim the WorkBuddy AI window",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
           "default": [],
           "dest": "transports",
           "flags": [
@@ -6950,7 +6961,7 @@
     }
   ],
   "count": 106,
-  "digest": "sha256:7b217a5312f9b0acf48610fe29c3e37742149f63be2fa1aa090e60103f4b0d62",
+  "digest": "sha256:4fc9ce733ae5966f35cb76622f21cdaf1eda8fd5d60bdc02163f4aedb66bef86",
   "documented": 43,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [

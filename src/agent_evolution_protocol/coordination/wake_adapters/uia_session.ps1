@@ -124,6 +124,36 @@ public static class AepUiWindow {
     return SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT)));
   }
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  public static string WindowTitle(IntPtr hWnd) {
+    var sb = new System.Text.StringBuilder(512);
+    GetWindowText(hWnd, sb, sb.Capacity);
+    return sb.ToString();
+  }
+  // Electron clients may keep MainWindowHandle on a hidden helper window whose
+  // MainWindowTitle is empty (Doubao). Enumerate the process's own visible,
+  // unowned, non-tool top-level windows so a real titled window can be matched.
+  public static IntPtr[] VisibleWindows(uint pid) {
+    var result = new List<IntPtr>();
+    EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+      uint windowPid;
+      GetWindowThreadProcessId(hWnd, out windowPid);
+      if (windowPid != pid) return true;
+      if (!IsWindowVisible(hWnd)) return true;
+      if (GetWindow(hWnd, 4) != IntPtr.Zero) return true;
+      if ((GetWindowLong(hWnd, -20) & 0x80) != 0) return true;
+      if (WindowTitle(hWnd).Length == 0) return true;
+      result.Add(hWnd);
+      return true;
+    }, IntPtr.Zero);
+    return result.ToArray();
+  }
   [StructLayout(LayoutKind.Sequential)]
   public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 }
@@ -567,33 +597,54 @@ function Get-AepLowerBandText {
 function Get-TargetWindows {
   # A verified anchor PID is stronger than a stale display/process-name guess.
   # Electron clients commonly expose a branded window while the owning process
-  # name is versioned or helper-specific (for example Qoder CN).
+  # name is versioned or helper-specific (for example Qoder CN).  Their
+  # MainWindowHandle can also point at a hidden helper window with an empty
+  # MainWindowTitle (Doubao), so match the real visible top-level windows.
   if ($ExpectedPid -gt 0) {
-    $all = @(Get-Process -Id $ExpectedPid -ErrorAction SilentlyContinue |
-      Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })
+    $procs = @(Get-Process -Id $ExpectedPid -ErrorAction SilentlyContinue)
   }
   else {
-    $all = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue |
-      Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })
+    $procs = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)
   }
   $kept = @()
-  foreach ($proc in $all) {
+  foreach ($proc in $procs) {
     if ($ExpectedPid -gt 0 -and $proc.Id -ne $ExpectedPid) { continue }
-    if ($ExpectedTitle -and -not [string]::Equals($proc.MainWindowTitle, $ExpectedTitle, [StringComparison]::Ordinal)) { continue }
     $procPath = ''
     try { if ($proc.Path) { $procPath = [IO.Path]::GetFullPath($proc.Path) } } catch { $procPath = '' }
     $pathMatch = Test-AepExecutablePath -ActualPath $procPath -ExpectedPath $ExpectedPath `
       -AllowedRoots $AllowedExeRoots
     if ($ExpectedPath -and -not $pathMatch.Match -and -not ($AllowUnknownPath -and -not $procPath)) { continue }
-    $kept += [pscustomobject]@{
-      Pid          = $proc.Id
-      Hwnd         = $proc.MainWindowHandle
-      Title        = $proc.MainWindowTitle
-      Path         = $procPath
-      PathVerified = [bool]$pathMatch.Match
-      PathMatchMode = [string]$pathMatch.Mode
-      PathMatchedRoot = [string]$pathMatch.Root
+    $handles = @([AepUiWindow]::VisibleWindows([uint32]$proc.Id))
+    if ($handles.Count -eq 0 -and $proc.MainWindowHandle -ne [IntPtr]::Zero) {
+      $handles = @($proc.MainWindowHandle)
     }
+    $candidates = @()
+    foreach ($hWnd in $handles) {
+      $title = [AepUiWindow]::WindowTitle($hWnd)
+      if (-not $title) { continue }
+      if ($ExpectedTitle -and -not [string]::Equals($title, $ExpectedTitle, [StringComparison]::Ordinal)) { continue }
+      $rect = New-Object AepUiWindow+RECT
+      $area = 0
+      if ([AepUiWindow]::GetWindowRect($hWnd, [ref]$rect)) {
+        $area = [Math]::Max(0, $rect.Right - $rect.Left) * [Math]::Max(0, $rect.Bottom - $rect.Top)
+      }
+      $candidates += [pscustomobject]@{
+        Pid          = $proc.Id
+        Hwnd         = $hWnd
+        Title        = $title
+        Area         = $area
+        Path         = $procPath
+        PathVerified = [bool]$pathMatch.Match
+        PathMatchMode = [string]$pathMatch.Mode
+        PathMatchedRoot = [string]$pathMatch.Root
+      }
+    }
+    # Without an expected title keep the largest window of each process so a
+    # stray tool window can never make the target ambiguous.
+    if (-not $ExpectedTitle -and $candidates.Count -gt 1) {
+      $candidates = @($candidates | Sort-Object -Property Area -Descending | Select-Object -First 1)
+    }
+    $kept += $candidates
   }
   return , $kept
 }

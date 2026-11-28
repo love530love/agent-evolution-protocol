@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.59 — Match the real visible window and exact titles
+
+- Add `window_titles_exact` to `coordination.client_registry.register()` (persisted in the client file) and `coord-client register --exact-window-titles`. Registered exact titles must match verbatim and no longer fall back to the process-name substring test, so a `WorkBuddy` registration cannot claim the `WorkBuddy AI` window. The default stays `false`, so existing registrations keep their current matching.
+- Add `wake_adapters/uia_window_find.ps1` with `Get-AepVisibleWindows`. `Get-Process.MainWindowHandle/MainWindowTitle` can point at a hidden, untitled helper window of an Electron client (measured on Doubao 2026-11-29: handle without a title while the conversation window carried one), which made the original session undiscoverable.
+- Route `uia_session.ps1` and `existing_window.ps1` through that enumeration: filter by exact title, keep the largest window per process when no title is requested so a stray tool window cannot make the target ambiguous, and carry the enumerated hwnd/title into focus and snapshots. `existing_window.ps1` no longer binds `-ExpectedTitle` as Mandatory (a non-ASCII title arrives through `-ParamFile`, and Mandatory binding fails before the override), rejecting an empty title explicitly after the override instead; receipts print CJK titles as UTF-8.
+- Verified on the 2026-11-29 factory dispatch: GitHub Copilot (Tauri) and Doubao (Electron) windows were located, typed into, and challenge-read back inside the original session.
+- Add 2 window-identity regression tests covering the exact-title round-trip and the unchanged default substring behaviour.
+
 ## 0.6.57 — Desktop Guardian: bounded process recovery
 
 - Add `coordination.resident_guardian`: a per-user parent process that owns only the Desktop Host it started, binds that exact child PID to a `KILL_ON_JOB_CLOSE` Windows Job, persists a bounded restart ledger, detects a missing/stale child heartbeat, and enters explicit backoff rather than creating a process storm. If Job containment cannot be created it refuses to launch the Host. It never scans or kills vendor MCP/client processes by name.

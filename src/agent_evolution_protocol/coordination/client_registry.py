@@ -253,6 +253,7 @@ def _normalise_allowed_exe_roots(roots: list[str] | tuple[str, ...] | None) -> l
 
 def register(root: Path, *, agent: str, display: str = "", process: str = "",
              exe: str = "", window_titles: list[str] | None = None,
+             window_titles_exact: bool = False,
              electron: bool = True, transports: list[str] | None = None,
              launch_args: list[str] | None = None, notes: str = "",
               session_label: str = "", allowed_exe_roots: list[str] | None = None) -> dict:
@@ -267,6 +268,7 @@ def register(root: Path, *, agent: str, display: str = "", process: str = "",
         "exe": exe,
         "allowed_exe_roots": _normalise_allowed_exe_roots(allowed_exe_roots),
         "window_titles": titles,
+        "window_titles_exact": bool(window_titles_exact),
         "electron": bool(electron),
         "transports": transports or ["uia", "ocr-paste"],
         "launch_args": list(launch_args or []),
