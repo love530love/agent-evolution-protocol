@@ -162,3 +162,72 @@ class TestErrorTaxonomy:
             raise StorageError("boom") from ValueError("root")
         except StorageError as exc:
             assert exc.__cause__ is not None
+
+
+class TestWriteFailureContract:
+    """Boundary: every write failure must be a StorageError, never a bare OSError."""
+
+    def test_json_write_blocked_parent_raises_storage_error(self, tmp_path: Path):
+        # A regular file cannot act as a parent directory.  mkdir(parents=True,
+        # exist_ok=True) then fails with NotADirectoryError/FileExistsError;
+        # the documented contract requires that to be wrapped as StorageError.
+        blocker = tmp_path / "not-a-dir"
+        blocker.write_text("i am a file", encoding="utf-8")
+        target = blocker / "child" / "x.json"
+        try:
+            write_json_atomic(target, {"k": 1})
+        except StorageError:
+            pass
+        except OSError as exc:
+            raise AssertionError(
+                f"expected StorageError, got bare {type(exc).__name__}: {exc}"
+            )
+        else:
+            raise AssertionError("expected StorageError when parent path is a file")
+        assert not list(tmp_path.glob("*.tmp")), "a temp file was left behind"
+
+    def test_text_write_blocked_parent_raises_storage_error(self, tmp_path: Path):
+        blocker = tmp_path / "not-a-dir"
+        blocker.write_text("i am a file", encoding="utf-8")
+        target = blocker / "child" / "x.txt"
+        try:
+            write_text_atomic(target, "hello")
+        except StorageError:
+            pass
+        except OSError as exc:
+            raise AssertionError(
+                f"expected StorageError, got bare {type(exc).__name__}: {exc}"
+            )
+        else:
+            raise AssertionError("expected StorageError when parent path is a file")
+        assert not list(tmp_path.glob("*.tmp")), "a temp file was left behind"
+
+
+class TestDecodeErrorContract:
+    """Boundary: invalid UTF-8 is a decode error the read contract must honor."""
+
+    def test_read_json_invalid_utf8_returns_default(self, tmp_path: Path):
+        target = tmp_path / "bad-utf8.json"
+        target.write_bytes(b"\xff\xfe not valid utf-8")
+        assert read_json(target, default="FALLBACK") == "FALLBACK"
+        assert read_json(target) is None
+
+    def test_read_text_invalid_utf8_returns_default(self, tmp_path: Path):
+        target = tmp_path / "bad-utf8.txt"
+        target.write_bytes(b"hello \xff world")
+        assert read_text(target, default="FALLBACK") == "FALLBACK"
+        assert read_text(target) is None
+
+    def test_load_json_strict_invalid_utf8_raises_storage_error(self, tmp_path: Path):
+        target = tmp_path / "bad-utf8.json"
+        target.write_bytes(b"\xff\xfe{}")
+        try:
+            load_json_strict(target)
+        except StorageError:
+            pass
+        except UnicodeDecodeError as exc:
+            raise AssertionError(
+                f"expected StorageError, got bare {type(exc).__name__}: {exc}"
+            )
+        else:
+            raise AssertionError("expected StorageError for invalid UTF-8 input")

@@ -43,9 +43,12 @@ def write_json_atomic(
     target, fsync'd, then renamed into place.
     """
     dest = Path(path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f"{dest.name}.{uuid4().hex}.tmp")
+    tmp = None
     try:
+        # Keep directory creation inside the guarded block: a blocked or
+        # read-only parent must surface as StorageError, never a bare OSError.
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f"{dest.name}.{uuid4().hex}.tmp")
         with tmp.open("x", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=ensure_ascii, indent=indent,
                       sort_keys=sort_keys)
@@ -57,11 +60,12 @@ def write_json_atomic(
     except (OSError, TypeError, ValueError, OverflowError) as exc:
         raise StorageError(f"failed to write {dest}: {exc}") from exc
     finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            # A leftover .tmp is harmless; never mask the real outcome.
-            pass
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                # A leftover .tmp is harmless; never mask the real outcome.
+                pass
 
 
 def read_json(path: Path | str, *, default: Any = None) -> Any:
@@ -72,7 +76,7 @@ def read_json(path: Path | str, *, default: Any = None) -> Any:
     """
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return default
 
 
@@ -81,7 +85,7 @@ def load_json_strict(path: Path | str) -> Any:
     source = Path(path)
     try:
         text = source.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise StorageError(f"cannot read {source}: {exc}") from exc
     try:
         return json.loads(text)
@@ -98,9 +102,11 @@ def write_text_atomic(
 ) -> None:
     """Write *text* to *path* atomically (same guarantees as JSON writes)."""
     dest = Path(path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f"{dest.name}.{uuid4().hex}.tmp")
+    tmp = None
     try:
+        # See write_json_atomic: mkdir failures must also become StorageError.
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f"{dest.name}.{uuid4().hex}.tmp")
         with tmp.open("x", encoding=encoding) as handle:
             handle.write(text)
             handle.flush()
@@ -110,10 +116,11 @@ def write_text_atomic(
     except OSError as exc:
         raise StorageError(f"failed to write {dest}: {exc}") from exc
     finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def read_text(path: Path | str, *, encoding: str = "utf-8",
@@ -121,5 +128,5 @@ def read_text(path: Path | str, *, encoding: str = "utf-8",
     """Read *path* as text, returning *default* on any error."""
     try:
         return Path(path).read_text(encoding=encoding)
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return default

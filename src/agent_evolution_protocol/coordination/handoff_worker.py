@@ -48,8 +48,14 @@ def accept_and_reply(root: Path, bridge_root: Path, *, agent: str, event_id: str
     """
     root, bridge_root, analysis_file = Path(root), Path(bridge_root), Path(analysis_file)
     request_path = root / "delegation" / "inbox" / f"{event_id}.json"
-    message_path = bridge_root / "messages" / agent / f"{event_id}.json"
-    if not request_path.is_file() or not message_path.is_file():
+    message_candidates = [bridge_root / "messages" / agent / f"{event_id}.json",
+                          root / "messages" / agent / f"{event_id}.json"]
+    # Mirror the read-only fallback used by inbox(): team_dispatch writes the
+    # mailbox projection under the workspace coordination root, while some
+    # entry points pass the source package as bridge_root.  A real receiving
+    # agent must still be able to acknowledge its own handoff.
+    message_path = next((p for p in message_candidates if p.is_file()), None)
+    if not request_path.is_file() or message_path is None:
         raise ValueError("HANDOFF_NOT_AVAILABLE")
     request = json.loads(request_path.read_text(encoding="utf-8"))
     message = json.loads(message_path.read_text(encoding="utf-8"))
@@ -59,6 +65,19 @@ def accept_and_reply(root: Path, bridge_root: Path, *, agent: str, event_id: str
         raise ValueError("HANDOFF_ENVELOPE_MISMATCH")
     if not analysis_file.is_file():
         raise ValueError("ANALYSIS_FILE_MISSING")
+    # A known presence record binds an ACK to the session that announced the
+    # agent.  A third party that merely knows --agent cannot rename another
+    # agent's session; a genuinely new agent still has no prior record and may
+    # join under the session it supplies here.
+    presence_path = root / "presence" / "agents" / f"{agent}.json"
+    if presence_path.is_file():
+        try:
+            prior = json.loads(presence_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            prior = {}
+        prior_session = prior.get("session_id", "")
+        if isinstance(prior_session, str) and prior_session.strip() and prior_session.strip() != session_id:
+            raise ValueError("ACK_SESSION_MISMATCH")
     content = analysis_file.read_text(encoding="utf-8").strip()
     if not content:
         raise ValueError("ANALYSIS_FILE_EMPTY")
@@ -66,6 +85,8 @@ def accept_and_reply(root: Path, bridge_root: Path, *, agent: str, event_id: str
     artifact = {
         "schema": "aep-handoff-analysis-v1", "event_id": event_id,
         "agent": agent, "session_id": session_id,
+        "ack_principal": {"agent": agent, "session_id": session_id,
+                          "source": "handoff-worker"},
         "source": str(analysis_file.resolve()), "sha256": digest,
         "characters": len(content), "recorded_at": datetime.now(timezone.utc).isoformat(),
         "analysis": content,
@@ -99,52 +120,75 @@ def inbox(root: Path, bridge_root: Path, *, agent: str) -> list[dict]:
     all a low-capability agent needs to create an analysis and acknowledge it.
     """
     root, bridge_root = Path(root), Path(bridge_root)
-    folder = bridge_root / "messages" / agent
-    if not folder.is_dir():
-        return []
+    # Some entry points pass the source package directory as ``bridge_root``
+    # while ``team_dispatch.process_one`` writes mailbox projections under the
+    # workspace coordination root.  Look in both places, de-duplicated by
+    # event id, so a real delegation never disappears from a low-capability
+    # agent's just-in-time inbox.  This is a read-only fallback; it wakes
+    # nothing and invents no receipt.
+    folders = [bridge_root / "messages" / agent]
+    workspace_folder = root / "messages" / agent
+    if workspace_folder != folders[0]:
+        folders.append(workspace_folder)
+    seen: set[str] = set()
     result = []
-    for path in sorted(folder.glob("*.json")):
-        try:
-            message = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+    for folder in folders:
+        if not folder.is_dir():
             continue
-        event_id = str(message.get("id", ""))
-        if message.get("kind") != "delegation" or message.get("to") != agent:
-            continue
-        receipt_path = root / "delegation" / "receipts" / f"{event_id}.json"
-        if not receipt_path.is_file():
-            continue
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-        if receipt.get("state") in {"AGENT_ACK", "AGENT_DECLINED", "REJECTED"}:
-            continue
-        # The durable delegation request carries the authoritative priority and
-        # deadline.  The mailbox projection intentionally omits those fields
-        # for legacy compatibility, so enrich the read-time view when the
-        # request is available.  Missing/invalid metadata must not hide work:
-        # it is surfaced as normal/unknown and remains actionable.
-        request_path = root / "delegation" / "inbox" / f"{event_id}.json"
-        request = {}
-        if request_path.is_file():
+        for path in sorted(folder.glob("*.json")):
             try:
-                request = json.loads(request_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                request = {}
-        priority = request.get("priority", "normal")
-        if priority not in _PRIORITY_RANK:
-            priority = "normal"
-        due = request.get("reply_due_at", "")
-        overdue = False
-        if isinstance(due, str) and due:
+                message = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            event_id = str(message.get("id", ""))
+            if not event_id or event_id in seen:
+                continue
+            if message.get("kind") != "delegation" or message.get("to") != agent:
+                continue
+            receipt_path = root / "delegation" / "receipts" / f"{event_id}.json"
+            if not receipt_path.is_file():
+                continue
             try:
-                deadline = datetime.fromisoformat(due)
-                overdue = deadline.tzinfo is not None and deadline <= datetime.now(timezone.utc)
-            except ValueError:
-                pass
-        result.append({"event_id": event_id, "from": message.get("sender", ""),
-                       "task": message.get("topic", ""), "text": message.get("text", ""),
-                       "state": receipt.get("state", ""), "priority": priority,
-                       "reply_due_at": due, "overdue": overdue,
-                       "requires_immediate_read": priority == "urgent" or overdue})
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                # A corrupt durable receipt is neither an ACK nor proof that
+                # the handoff is safe to repeat.  Keep the original mailbox
+                # item visible for explicit reconciliation, while allowing a
+                # separate malformed receipt to never blind the whole inbox.
+                receipt = {"state": "RECEIPT_UNREADABLE"}
+            if receipt.get("state") in {"AGENT_ACK", "AGENT_DECLINED", "REJECTED"}:
+                continue
+            # The durable delegation request carries the authoritative priority
+            # and deadline.  The mailbox projection intentionally omits those
+            # fields for legacy compatibility, so enrich the read-time view
+            # when the request is available.  Missing/invalid metadata must not
+            # hide work: it stays normal/unknown and remains actionable.
+            request_path = root / "delegation" / "inbox" / f"{event_id}.json"
+            request = {}
+            if request_path.is_file():
+                try:
+                    request = json.loads(request_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    request = {}
+            priority = request.get("priority", "normal")
+            if priority not in _PRIORITY_RANK:
+                priority = "normal"
+            due = request.get("reply_due_at", "")
+            overdue = False
+            if isinstance(due, str) and due:
+                try:
+                    deadline = datetime.fromisoformat(due)
+                    overdue = deadline.tzinfo is not None and deadline <= datetime.now(timezone.utc)
+                except ValueError:
+                    pass
+            seen.add(event_id)
+            result.append({"event_id": event_id, "from": message.get("sender", ""),
+                           "task": message.get("topic", ""), "text": message.get("text", ""),
+                           "state": receipt.get("state", ""), "priority": priority,
+                           "reply_due_at": due, "overdue": overdue,
+                           "requires_immediate_read": (priority == "urgent" or overdue or
+                                                       receipt.get("state") == "RECEIPT_UNREADABLE"),
+                           "requires_manual_reconcile": receipt.get("state") == "RECEIPT_UNREADABLE"})
     # Timeliness is a read-time concern, not a background polling policy:
     # urgent/overdue items first, then the nearest deadline, then event id for
     # deterministic replay across agents.

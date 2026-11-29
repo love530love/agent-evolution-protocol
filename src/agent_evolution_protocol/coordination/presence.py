@@ -69,8 +69,13 @@ def _lock(root: Path):
 
 
 def effective(row: dict, at: datetime | None = None) -> str:
-    if row.get("state") != "online":
-        return row.get("state", "unknown")
+    state = row.get("state")
+    # Only the documented four states may leave this function; a corrupt or
+    # foreign row must not leak an arbitrary value into the strength tally.
+    if state not in ("online", "offline", "stale"):
+        return "unknown"
+    if state != "online":
+        return state
     try:
         expiry = datetime.fromisoformat(row["expires_at"])
         return "online" if expiry > (at or _utc()) else "stale"
@@ -159,11 +164,14 @@ def reconcile(root: Path, *, at: datetime | None = None) -> dict:
     with _lock(root):
         for path in sorted((root / "presence" / "agents").glob("*.json")):
             row = _read(path)
+            agent = row.get("agent")
+            if not isinstance(agent, str) or not NAME.fullmatch(agent):
+                continue
             if row.get("state") == "online" and effective(row, at) == "stale":
                 row["state"] = "stale"
                 row["stale_at"] = at.isoformat()
                 _write(path, row)
-                notices.append(_notice(root, agent=row["agent"], transition="lost_contact",
+                notices.append(_notice(root, agent=agent, transition="lost_contact",
                                        state="stale", previous="online", source="ttl_deadline", at=at))
     return {"notices": notices}
 

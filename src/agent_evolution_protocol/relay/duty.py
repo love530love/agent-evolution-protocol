@@ -62,6 +62,7 @@ DEFAULT_HEARTBEAT_MINUTES = 15
 MAX_HEARTBEAT_MINUTES = 240
 DEFAULT_OFFER_MINUTES = 30
 MAX_OFFER_MINUTES = 240
+MAX_OFFER_REISSUES = 100
 
 NOTE = (
     "Heartbeat, quota and delivery are self-reported evidence.  A mailbox "
@@ -753,7 +754,17 @@ def _offer_view(root, row, now=None):
         "created_at": row.get("created_at"), "expires_at": row.get("expires_at"),
         "state": state, "delivery": row.get("delivery", {}),
         "accepted_handoff": (acceptance or {}).get("handoff_id", ""),
+        "attempt": int(row.get("attempt", 0)),
+        "reissued_from": str(row.get("reissued_from", "")),
     }
+
+
+def _offer_matches(row, *, role, actor, to, signal, reason, sha, proof):
+    return (row.get("role") == role and row.get("from") == actor
+            and row.get("to") == to and row.get("signal") == signal
+            and row.get("reason") == reason
+            and row.get("checkpoint_sha256") == sha
+            and list(row.get("evidence", [])) == proof)
 
 
 def offer(root, *, actor, role, to="", signal, reason, evidence, checkpoint,

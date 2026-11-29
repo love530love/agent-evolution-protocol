@@ -156,13 +156,13 @@ class LoopVerdictTests(unittest.TestCase):
 
 
 class RelayDrillTests(unittest.TestCase):
-    def _online(self, root, names):
+    def _online(self, root, names, session=""):
         from datetime import datetime, timedelta, timezone
         now = datetime.now(timezone.utc)
         for name in names:
             (root / "presence" / "agents" / f"{name}.json").write_text(json.dumps({
                 "agent": name, "state": "online", "source": "self-report",
-                "session_id": "", "observed_at": now.isoformat(),
+                "session_id": session, "observed_at": now.isoformat(),
                 "expires_at": (now + timedelta(minutes=30)).isoformat()}), encoding="utf-8")
 
     def test_no_fresh_online_agents_is_an_explicit_block(self):
@@ -175,6 +175,18 @@ class RelayDrillTests(unittest.TestCase):
             self.assertEqual(report["blocked"], "NEED_AT_LEAST_TWO_ONLINE_AGENTS")
             self.assertEqual(report["fresh_online"], [])
             self.assertIn("join-agent.ps1", report["how_to_signal"])
+            self.assertEqual(report["legs"], [])
+
+    def test_shared_session_cannot_counterfeit_two_online_agents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, bridge = Path(tmp) / "coord", Path(tmp) / "bridge"
+            (root / "presence" / "agents").mkdir(parents=True)
+            (root / "delegation" / "inbox").mkdir(parents=True)
+            self._online(root, ["agent_a", "agent_b"], session="one-process")
+            report = rd.run(root, bridge)
+            self.assertEqual(report["fresh_online"], [])
+            self.assertIn("SUSPECT_SINGLE_PROCESS_MULTI_AGENT", report["blocked"])
+            self.assertIn("SESSION_REUSE:one-process", report["blocked"])
             self.assertEqual(report["legs"], [])
 
     def test_stale_presence_does_not_count_as_online(self):

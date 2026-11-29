@@ -47,18 +47,47 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def fresh_online(root, *, now=None) -> list[str]:
-    """Only ``presence.effective(row) == 'online'`` counts, not the stored state."""
+def fresh_online_report(root, *, now=None) -> tuple[list[str], str]:
+    """Return fresh agents and a diagnostic when one session claims many agents.
+
+    Presence is self-reported, so a single process can still write several
+    agent files.  A shared non-empty session_id across agents is a concrete,
+    read-only signal of that self-loop; those agents are excluded from the
+    drill instead of inflating the online threshold.
+    """
     moment = now or datetime.now(timezone.utc)
     folder = Path(root) / "presence" / "agents"
-    names = []
+    candidates: list[dict] = []
     for path in sorted(folder.glob("*.json")):
         try:
             row = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError):
             continue
         if presence.effective(row, moment) == "online" and presence.NAME.fullmatch(path.stem):
-            names.append(path.stem)
+            session = row.get("session_id", "")
+            candidates.append({
+                "agent": path.stem,
+                "session_id": session.strip() if isinstance(session, str) else "",
+                "source": str(row.get("source", "")),
+            })
+    by_session: dict[str, list[str]] = {}
+    for row in candidates:
+        if row["session_id"]:
+            by_session.setdefault(row["session_id"], []).append(row["agent"])
+    suspicious: set[str] = set()
+    reasons = []
+    for session, agents in sorted(by_session.items()):
+        if len(agents) > 1:
+            suspicious.update(agents)
+            reasons.append(f"SESSION_REUSE:{session}:{','.join(sorted(agents))}")
+    names = [row["agent"] for row in candidates if row["agent"] not in suspicious]
+    blocked = ("SUSPECT_SINGLE_PROCESS_MULTI_AGENT; " + "; ".join(reasons)) if reasons else ""
+    return names, blocked
+
+
+def fresh_online(root, *, now=None) -> list[str]:
+    """Only ``presence.effective(row) == 'online'`` counts, not the stored state."""
+    names, _ = fresh_online_report(root, now=now)
     return names
 
 
@@ -68,7 +97,26 @@ def _provisional_id(sender: str, target: str, moment: datetime) -> str:
             + sha256_text(material)[:12])
 
 
-def build_legs(online: list[str], moment: datetime) -> list[dict]:
+def _sender_session(root, sender: str) -> str:
+    """Read the sender's OWN self-reported session id.
+
+    This is a read of the sender's presence record, never a signal written on
+    another agent's behalf.  ``team_dispatch.create`` validates that the
+    session id supplied by a commander matches the sender's presence; passing
+    it here keeps the drill consistent with agents that self-report with a
+    session id (e.g. ``join-agent.ps1 -SessionId``).  An absent/invalid record
+    yields "" and keeps the previous behaviour.
+    """
+    path = Path(root) / "presence" / "agents" / f"{sender}.json"
+    try:
+        row = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return ""
+    value = row.get("session_id", "")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def build_legs(online: list[str], moment: datetime, *, root=None) -> list[dict]:
     """A directed cycle: agents[i] -> agents[i+1], last -> first."""
     legs = []
     count = len(online)
@@ -77,6 +125,7 @@ def build_legs(online: list[str], moment: datetime) -> list[dict]:
         event_id = _provisional_id(sender, target, moment)
         legs.append({
             "sender": sender, "target": target,
+            "session_id": _sender_session(root, sender) if root is not None else "",
             "task": f"T-RELAY-{index + 1}", "event_id": event_id,
             "instruction": (
                 f"协作演练 {event_id}：先用 join-agent.ps1 自报在线；"
@@ -142,15 +191,16 @@ def run(root, bridge_root, *, apply: bool = False, legs=None, now=None) -> dict:
     """
     root, bridge_root = Path(root), Path(bridge_root)
     moment = now or datetime.now(timezone.utc)
-    online = fresh_online(root, now=moment)
-    report = _base(root, online=online)
+    online, online_blocked = fresh_online_report(root, now=moment)
+    report = _base(root, online=online, blocked=online_blocked)
 
     if legs is not None:
         report["legs"] = list(legs)
         return _fill_status(report, root, bridge_root)
 
     if len(online) < 2:
-        report["blocked"] = "NEED_AT_LEAST_TWO_ONLINE_AGENTS"
+        suffix = f" ({online_blocked})" if online_blocked else ""
+        report["blocked"] = "NEED_AT_LEAST_TWO_ONLINE_AGENTS" + suffix
         return report
 
     saved = _load_plan(root)
@@ -164,7 +214,7 @@ def run(root, bridge_root, *, apply: bool = False, legs=None, now=None) -> dict:
         report.update(applied=True, replayed=True, legs=saved, writes_performed=0)
         return _fill_status(report, root, bridge_root)
 
-    planned = build_legs(online, moment)
+    planned = build_legs(online, moment, root=root)
     if not apply:
         report["legs"] = planned
         return _fill_status(report, root, bridge_root)
@@ -176,7 +226,7 @@ def run(root, bridge_root, *, apply: bool = False, legs=None, now=None) -> dict:
             created = team_dispatch.create(
                 root, sender=leg["sender"], to=leg["target"], task=leg["task"],
                 instruction=leg["instruction"], evidence=list(leg["evidence"]),
-                reply_minutes=30)
+                session_id=leg.get("session_id", ""), reply_minutes=30)
             row["planned_event_id"] = leg["event_id"]
             row["event_id"] = created["id"]
             row["dispatch_state"] = "CREATED"
