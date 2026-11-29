@@ -26,7 +26,8 @@ STATUSES = {"candidate", "probed", "session-accepted", "task-tested", "retired"}
 # Promotion order.  ``retired`` is reachable from anywhere and from nowhere.
 STATUS_ORDER = ("candidate", "probed", "session-accepted", "task-tested")
 LAYERS = {"browser", "desktop_visual", "desktop_windows", "terminal_execution",
-          "code_engineering", "desktop_replay", "mobile", "reverse_engineering"}
+          "code_engineering", "agent_runtime", "desktop_replay", "mobile",
+          "reverse_engineering"}
 INTEGRATIONS = {"skill+connector", "connector", "app+connector", "mcp+connector",
                 "mcp", "cli+connector", "vision-service"}
 

@@ -37,7 +37,7 @@
       "properties": {
         "id": {"$ref": "#/$defs/slug"},
         "repository": {"type": "string", "format": "uri", "pattern": "^https://github\\.com/"},
-        "layer": {"type": "string", "enum": ["browser", "desktop_visual", "desktop_windows", "terminal_execution", "code_engineering", "desktop_replay", "mobile", "reverse_engineering"]},
+        "layer": {"type": "string", "enum": ["browser", "desktop_visual", "desktop_windows", "terminal_execution", "code_engineering", "agent_runtime", "desktop_replay", "mobile", "reverse_engineering"]},
         "integration": {"type": "string", "enum": ["skill+connector", "connector", "app+connector", "mcp+connector", "mcp", "cli+connector", "vision-service"]},
         "runtime": {"$ref": "#/$defs/stringList", "minItems": 1},
         "capabilities": {"$ref": "#/$defs/stringList", "minItems": 1},

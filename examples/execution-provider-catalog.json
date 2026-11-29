@@ -560,6 +560,52 @@
       "source_note": "Registered from the public Microsoft Mage release (weights and OSWorld harness published 2026-10-30). Not installed, not downloaded, not trusted: this row exists so that a probe has somewhere to land and so that its acceptance criteria are written down before any numbers are seen.",
       "license_note": "Model weights and code are Apache-2.0. The llava_onevision2 modelling files are loaded with trust_remote_code=True, so the revision must be pinned and those two files audited before first load.",
       "status": "candidate"
+    },
+    {
+      "id": "praisonai",
+      "repository": "https://github.com/MervinPraison/PraisonAI",
+      "layer": "agent_runtime",
+      "integration": "connector",
+      "runtime": [
+        "python",
+        "ollama",
+        "openai-compatible"
+      ],
+      "capabilities": [
+        "plan",
+        "tool-execution",
+        "workflow-routing",
+        "memory",
+        "rag",
+        "mcp",
+        "approval",
+        "checkpoint",
+        "sandbox",
+        "offline-local-model"
+      ],
+      "strengths": [
+        "one Python package covers Agent, Team, AgentFlow (sequential/hierarchical/workflow with route/parallel/loop/repeat), memory/RAG, skills, MCP client and server, approvals, checkpoints and sandbox",
+        "runs against Ollama, vLLM or any OpenAI-compatible endpoint, so queued factory work can execute while every GUI client is asleep",
+        "its skills module already separates discovery, bundles and capability validation, which is close to AEP's skill-manifest direction",
+        "MIT license permits local study and an optional adapter without a distribution gate"
+      ],
+      "limitations": [
+        "an agent loop is non-deterministic: the same manifest can produce different bytes, so declared outputs must be content-checked, never assumed",
+        "its approvals and checkpoints are framework state, not AEP authorization; leases, the dispatch gate and ACK evidence stay authoritative",
+        "no UIA/CDP original-session control, so it cannot replace coordinator wake/relay and must not claim MESSAGE_VISIBLE or AGENT_ACK",
+        "the bot gateway, sandbox and cloud provider extras pull extra dependencies and network paths; the default probe must stay offline",
+        "v4.8.3 sits on a release line of 600+ releases per year; pin the commit, wheel hash and a frozen dependency manifest before installing",
+        "a runner that exits 0 proves only that a local process exited, not that a factory artifact is correct"
+      ],
+      "acceptance": [
+        "probe: a frozen venv installs the pinned praisonaiagents wheel with a hash-locked dependency manifest; import succeeds with no network and records version, module list and license",
+        "session: the runner refuses to start without an explicit task manifest whose declared outputs are workspace-relative, and exits non-zero instead of writing partial output when the provider is missing",
+        "task: one real factory task runs through coord-unattended while no GUI client is online, and every declared output matches its recorded size and SHA256",
+        "isolation: the runner holds no AEP write lease and can only emit files inside the workspace plus its own JSON result"
+      ],
+      "source_note": "Registered 2026-11-29 from the public repository at release v4.8.3 (tag published 2026-11-28T14:20:20Z), head commit c015eed7ca122a49fcec672e18cd7b09d88e499f. Not installed, not downloaded, not trusted: this row only reserves a landing place for the probe and states the acceptance bar before any number is seen.",
+      "license_note": "MIT per the GitHub license API on 2026-11-29. Optional extras and third-party model providers carry their own licenses; freeze the dependency manifest and NOTICE before installation or redistribution.",
+      "status": "candidate"
     }
   ]
 }

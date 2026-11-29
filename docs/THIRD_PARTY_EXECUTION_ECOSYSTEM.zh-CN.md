@@ -19,6 +19,7 @@ AEP       = 工作区、会话、租约、派工、证据、接管和进化内�
 | Windows 桌面 | UI-TARS、UFO2、Agent S2 | App + Connector | GUI 规划、截图、控件/视觉动作 |
 | 终端执行 | Open Interpreter | Skill + Connector | Shell、文件、代码执行、artifact 回读 |
 | 工程 Agent | OpenHands | App + Connector | 长程代码任务、DAG、checkpoint、handoff |
+| Agent 运行时 | PraisonAI | Connector（本地 runner） | 无人值守时的工具循环、分步执行、产物回执；不拥有租约与 ACK |
 | 演示回放 | OpenAdapt | Skill + Connector | 把一次人工操作固化为可回放流程 |
 | 移动端 | Appium MCP | MCP + Connector | 真机/模拟器会话和测试产物 |
 | 逆向取证 | REA | MCP/CLI Connector | 错误归因、运行行为、二进制/协议探针 |

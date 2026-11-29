@@ -16,7 +16,7 @@ def test_catalog_is_valid_and_contains_all_execution_layers():
     catalog = execution_provider_catalog.load(ROOT / "examples" / "execution-provider-catalog.json")
     assert catalog["provenance_policy"]["default_distribution_mode"] == "reference-only"
     layers = {row["layer"] for row in catalog["providers"]}
-    assert {"browser", "desktop_visual", "terminal_execution", "code_engineering", "mobile", "reverse_engineering"} <= layers
+    assert {"browser", "desktop_visual", "terminal_execution", "code_engineering", "agent_runtime", "mobile", "reverse_engineering"} <= layers
     assert all(row["status"] == "candidate" for row in catalog["providers"])
 
 
@@ -78,6 +78,20 @@ def test_mage_is_registered_as_an_untrusted_desktop_visual_candidate():
     assert any("disagreement rate" in item for item in row["acceptance"])
     assert any("bash" in item for item in row["acceptance"])
     assert any("trust_remote_code" in item for item in row["limitations"])
+
+
+def test_praisonai_is_registered_as_an_agent_runtime_candidate():
+    # A row that only lists strengths is marketing.  This one has to say what
+    # the probe can produce and what the framework must never be allowed to claim.
+    catalog = execution_provider_catalog.load(ROOT / "examples" / "execution-provider-catalog.json")
+    row = next(item for item in catalog["providers"] if item["id"] == "praisonai")
+    assert (row["layer"], row["status"]) == ("agent_runtime", "candidate")
+    assert any("hash-locked" in item for item in row["acceptance"])
+    assert any("SHA256" in item for item in row["acceptance"])
+    assert any("non-deterministic" in item for item in row["limitations"])
+    assert any("AGENT_ACK" in item for item in row["limitations"])
+    assert "MIT" in row["license_note"]
+    assert "v4.8.3" in row["source_note"]
 
 
 def test_the_reverse_engineering_rows_record_what_makes_them_dangerous():
