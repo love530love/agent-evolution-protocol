@@ -1,0 +1,10 @@
+{
+  "author": "codex",
+  "change": "Add an AEP-owned, immutable desktop-backend pin for the Agent S PcTools read-only window-enumeration helper, plus a standalone strict send-action-recipe schema and validator. The pin binds the exact Agent S bundle and PcTools script digests, limits the allowed verb to apps, and lets a future resident Desktop Host consume only a pre-audited backend identity. The send recipe is a fail-closed contract only; it does not yet alter the existing UIA sender while its uncommitted owner-held files remain isolated.",
+  "acceptance": "Unit and CLI tests prove that a missing, malformed, stale, or mismatched pin causes zero process launches; a pin-backed probe runs only apps from verified snapshot bytes and records the pin identity; a valid send recipe must bind profile, route calibration, surface, and exactly one control or explicit Enter mode. The full AEP test suite and improvement validation must pass. No test may claim desktop input, message visibility, ACK, or result readback.",
+  "rollback": "Remove the Agent S pin and recipe modules, CLI actions, tests, generated manifest entries, and documents. No Agent S GUI, client profile, original-session message, scheduled task, remote service, or desktop write is created by this change.",
+  "scope": "Only files claimed by AEP-AGENTS-READONLY-PIN-20261129. The existing uia3.py sender and its owner-held tests are intentionally not modified. This is a safe prerequisite for, not evidence of, the six-stage real desktop acceptance chain.",
+  "evidence": [
+    "K:\\PythonProjects5\\agent-evolution-protocol\\docs\\coordination\\AGENT_S_PC_ADAPTER_REVIEW_20261128.md"
+  ]
+}

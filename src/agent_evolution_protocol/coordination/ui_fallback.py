@@ -315,7 +315,8 @@ class Driver(Protocol):
     def launch(self, profile: dict) -> None: ...
     def deliver(self, profile: dict, message: str, event_id: str, *, urgent: bool = False,
                 composer_ratios: tuple[float, float] | None = None,
-                expected_surface: dict | None = None) -> dict: ...
+                expected_surface: dict | None = None,
+                send_recipe: dict | None = None) -> dict: ...
 
 
 def annotate_elevation(report: dict) -> dict:
@@ -691,7 +692,7 @@ def _preinput_receipt_retryable(existing: dict) -> bool:
         "SESSION_NOT_VERIFIED", "MODEL_NOT_VERIFIED",
         "SESSION_ATTESTATION_REQUIRED",
         "EXECUTOR_TOO_LOW", "ROUTE_REGION_UNUSABLE", "ROUTE_UNSUPPORTED_BY_DRIVER",
-        "COMPOSER_NOT_CONFIRMED",
+        "COMPOSER_NOT_CONFIRMED", "SEND_RECIPE_UNSUPPORTED",
     }:
         return True
     if existing.get("state") != "SEND_UNCERTAIN":
@@ -707,9 +708,25 @@ def _preinput_receipt_retryable(existing: dict) -> bool:
               "ParameterBindingException" in error)))
 
 
+def _delivery_parameters(driver: Driver) -> dict:
+    """Return named delivery parameters; ``**kwargs`` is not an attestation.
+
+    A recipe is a safety contract, so a driver must explicitly declare it.
+    Treating a generic ``**kwargs`` as support would allow a legacy adapter to
+    silently discard the recipe and still type into a native conversation.
+    """
+    import inspect
+
+    try:
+        return dict(inspect.signature(driver.deliver).parameters)
+    except (TypeError, ValueError):
+        return {}
+
+
 def _deliver(driver: Driver, profile: dict, message: str, event_id: str, *, urgent: bool,
              composer_ratios: tuple[float, float] | None = None,
-             expected_surface: dict | None = None) -> dict:
+             expected_surface: dict | None = None,
+             send_recipe: dict | None = None) -> dict:
     """Call both new and legacy drivers without turning a legacy driver into a
     false urgent success.  Normal dispatch remains compatible with older
     adapters; urgent interjection requires an adapter that explicitly accepts
@@ -719,21 +736,19 @@ def _deliver(driver: Driver, profile: dict, message: str, event_id: str, *, urge
     region must say so rather than drop it, because a route that is computed and
     then ignored looks exactly like a route that was never needed.
     """
-    import inspect
-
-    try:
-        parameters = inspect.signature(driver.deliver).parameters
-    except (TypeError, ValueError):
-        parameters = {}
+    parameters = _delivery_parameters(driver)
     supports_urgent = "urgent" in parameters
     supports_region = "composer_ratios" in parameters
     supports_surface = "expected_surface" in parameters
+    supports_recipe = "send_recipe" in parameters
     if urgent and not supports_urgent:
         return {"status": "urgent-interject-unsupported", "interruption": False}
     if composer_ratios is not None and not supports_region:
         return {"status": "composer-region-unsupported", "interruption": False}
     if expected_surface is not None and not supports_surface:
         return {"status": "attestation-surface-unsupported", "interruption": False}
+    if send_recipe is not None and not supports_recipe:
+        return {"status": "send-recipe-unsupported", "interruption": False}
     kwargs: dict = {}
     if supports_urgent:
         kwargs["urgent"] = urgent
@@ -741,6 +756,8 @@ def _deliver(driver: Driver, profile: dict, message: str, event_id: str, *, urge
         kwargs["composer_ratios"] = composer_ratios
     if supports_surface and expected_surface is not None:
         kwargs["expected_surface"] = expected_surface
+    if supports_recipe and send_recipe is not None:
+        kwargs["send_recipe"] = send_recipe
     return driver.deliver(profile, message, event_id, **kwargs)
 
 
@@ -927,7 +944,8 @@ def run(profile: dict, message: str, *, event_id: str, receipt_path: Path,
         min_confidence: float = vision_grounding.DEFAULT_MIN_CONFIDENCE,
         session_root: Path | None = None, workspace_id: str | Path = "",
         provider: str = "uia", session_provider: str = "",
-        session_binding_evidence: str = "", session_lock_seconds: float = 5.0) -> dict:
+        session_binding_evidence: str = "", session_lock_seconds: float = 5.0,
+        send_recipe: dict | None = None) -> dict:
     """Run a profiled desktop relay under a stable original-session lease.
 
     ``desktop-input.lock`` remains necessary because two different windows can
@@ -1054,7 +1072,7 @@ def run(profile: dict, message: str, *, event_id: str, receipt_path: Path,
                     lease=lease, lease_request_sha256=request_sha256,
                     lease_root=lease_root, transport_provider=provider,
                     session_binding_evidence=binding_evidence,
-                    coordination_root=coordination_root,
+                    coordination_root=coordination_root, send_recipe=send_recipe,
                 )
             except BaseException:
                 # If the relay had already crossed into an active write/readback
@@ -1098,7 +1116,7 @@ def _run_impl(profile: dict, message: str, *, event_id: str, receipt_path: Path,
         lease: session_lease.SessionLease | None = None,
         lease_request_sha256: str = "", lease_root: Path | None = None,
         transport_provider: str = "uia", session_binding_evidence: str = "",
-        coordination_root: Path | None = None) -> dict:
+        coordination_root: Path | None = None, send_recipe: dict | None = None) -> dict:
     if not EVENT.fullmatch(event_id) or not message.strip():
         raise ValueError("event_id and message required")
     if poll_seconds < 0.1:
@@ -1126,6 +1144,15 @@ def _run_impl(profile: dict, message: str, *, event_id: str, receipt_path: Path,
                                       "state_file": str(lease.state_file),
                                       "transport_provider": transport_provider,
                                       "session_binding_evidence": session_binding_evidence}
+        if send_recipe is not None and "send_recipe" not in _delivery_parameters(driver):
+            # This is intentionally before ``observe`` and the irreversible
+            # lease boundary: the caller asked for a calibrated recipe, and a
+            # driver that cannot carry it must not inspect, focus, type, or
+            # click as if no recipe had been supplied.
+            state.update(state="SEND_RECIPE_UNSUPPORTED",
+                         reason="driver does not declare a named send_recipe parameter")
+            _atomic(receipt_path, state)
+            return state
         observation = driver.observe(profile)
         if observation.get("status") == "NO_WINDOW":
             if not allow_launch:
@@ -1415,7 +1442,8 @@ def _run_impl(profile: dict, message: str, *, event_id: str, receipt_path: Path,
         try:
             sent = _deliver(driver, profile, outgoing, event_id, urgent=urgent,
                             composer_ratios=composer_ratios,
-                            expected_surface=(strict_attestation or {}).get("surface"))
+                            expected_surface=(strict_attestation or {}).get("surface"),
+                            send_recipe=send_recipe)
         except Exception as exc:  # noqa: BLE001
             state.update(state="SEND_UNCERTAIN", error=str(exc)[:800])
             if lease is not None:
@@ -1426,6 +1454,19 @@ def _run_impl(profile: dict, message: str, *, event_id: str, receipt_path: Path,
             _atomic(receipt_path, state)
             return state
         state["send_report"] = sent
+        if sent.get("status") == "send-recipe-unsupported":
+            # Defensive duplicate of the preflight check in case a dynamic
+            # driver changes its advertised signature between preflight and
+            # the call.  No message has been submitted on this path.
+            state.update(state="SEND_RECIPE_UNSUPPORTED",
+                         reason="driver rejected the supplied send recipe")
+            if lease is not None:
+                lease.write(event_id=event_id, request_sha256=lease_request_sha256,
+                            state="PROVEN_NOT_SENT", receipt_file=str(receipt_path),
+                            transport_provider=transport_provider,
+                            session_binding_evidence=session_binding_evidence)
+            _atomic(receipt_path, state)
+            return state
         if sent.get("status") == "composer-not-confirmed":
             # The adapter refuses to press Enter when it cannot see the message
             # in the window, so this is a *proven* pre-input failure: nothing

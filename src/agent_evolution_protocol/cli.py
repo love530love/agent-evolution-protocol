@@ -45,6 +45,8 @@ from agent_evolution_protocol.coordination.legion_ledger import record as record
 from agent_evolution_protocol.coordination import governance
 from agent_evolution_protocol.coordination import reasoning_contract
 from agent_evolution_protocol.coordination import desktop_providers
+from agent_evolution_protocol.coordination import agent_s_pc
+from agent_evolution_protocol.coordination import send_action_recipe
 from agent_evolution_protocol.coordination import mcp_lifecycle
 from agent_evolution_protocol.coordination import client_route_calibration
 from agent_evolution_protocol.coordination import agent_mcp_registry
@@ -989,7 +991,40 @@ def coord_reasoning(args: argparse.Namespace) -> None:
 
 def coord_desktop(args: argparse.Namespace) -> None:
     try:
-        if args.action == "register":
+        if bool(args.apply) and args.action not in {"agent-s-probe", "agent-s-pinned-probe"}:
+            raise ValueError("--apply is only valid for an Agent S read-only apps probe")
+        if args.action == "agent-s-inspect":
+            if not args.agent_s_root:
+                raise ValueError("agent-s-inspect requires --agent-s-root")
+            result = agent_s_pc.inspect_install(args.agent_s_root)
+        elif args.action == "agent-s-probe":
+            if not args.agent_s_root:
+                raise ValueError("agent-s-probe requires --agent-s-root")
+            result = agent_s_pc.probe_apps(
+                args.agent_s_root, timeout=args.timeout, apply=bool(args.apply),
+                script_sha256=args.script_sha256)
+        elif args.action == "agent-s-pin":
+            if not args.agent_s_root or not args.pin_id:
+                raise ValueError("agent-s-pin requires --agent-s-root and --pin-id")
+            result = agent_s_pc.pin_backend(
+                coord_root(args), pin_id=args.pin_id, bundle_root=args.agent_s_root)
+        elif args.action == "agent-s-pin-status":
+            if not args.pin_id:
+                raise ValueError("agent-s-pin-status requires --pin-id")
+            result = agent_s_pc.inspect_pin(coord_root(args), pin_id=args.pin_id)
+        elif args.action == "agent-s-pinned-probe":
+            if not args.pin_id:
+                raise ValueError("agent-s-pinned-probe requires --pin-id")
+            result = agent_s_pc.probe_pinned_apps(
+                coord_root(args), pin_id=args.pin_id, timeout=args.timeout,
+                apply=bool(args.apply))
+        elif args.action == "send-recipe-validate":
+            if not args.profile_file or not args.recipe_file:
+                raise ValueError("send-recipe-validate requires --profile-file and --recipe-file")
+            profile = json.loads(args.profile_file.read_text(encoding="utf-8"))
+            recipe = json.loads(args.recipe_file.read_text(encoding="utf-8"))
+            result = send_action_recipe.validate(recipe, profile=profile)
+        elif args.action == "register":
             if not args.profile_file:
                 raise ValueError("register requires --profile-file")
             result = desktop_providers.register(coord_root(args), json.loads(args.profile_file.read_text(encoding="utf-8")))
@@ -1020,6 +1055,13 @@ def coord_desktop(args: argparse.Namespace) -> None:
         raise ProtocolError(str(exc)) from exc
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if args.action == "probe" and result["status"] != "TOOLS_DISCOVERED":
+        raise SystemExit(2)
+    if (args.action in {"agent-s-probe", "agent-s-pinned-probe"} and bool(args.apply) and
+            result["status"] != "APPS_OBSERVED"):
+        raise SystemExit(2)
+    if args.action == "agent-s-pin" and result["status"] not in {"PINNED", "PIN_EXISTS"}:
+        raise SystemExit(2)
+    if args.action == "send-recipe-validate" and result["status"] != "RECIPE_VALID":
         raise SystemExit(2)
 
 
@@ -2864,7 +2906,7 @@ def coord_desktop_acceptance(args: argparse.Namespace) -> int:
 
     This command owns no second transport. A normal invocation validates the
     strict profile and emits only a preview; explicit ``--apply`` invokes the
-    established profiled UI relay once and writes its five-stage envelope.
+    established profiled UI relay once and writes its six-stage envelope.
     """
     root = coord_root(args)
     who = valid_agent(args.agent)
@@ -2908,6 +2950,17 @@ def coord_desktop_acceptance(args: argparse.Namespace) -> int:
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             raise ProtocolError(f"original-session readback failed: {exc}") from exc
     elif args.apply:
+        if args.send_recipe_file is None:
+            raise ProtocolError("--apply requires --send-recipe-file; preview/readback-only never need it")
+        try:
+            send_recipe = json.loads(args.send_recipe_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProtocolError(f"cannot read strict send recipe: {exc}") from exc
+        recipe_check = send_action_recipe.validate(send_recipe, profile=profile)
+        if recipe_check.get("status") != "RECIPE_VALID":
+            raise ProtocolError("invalid strict send recipe: " +
+                                str(recipe_check.get("error") or recipe_check.get("reason") or
+                                    "RECIPE_INVALID"))
         try:
             manifest = desktop_acceptance.execute(
                 profile=profile, message=text, event_id=event_id,
@@ -2918,7 +2971,7 @@ def coord_desktop_acceptance(args: argparse.Namespace) -> int:
                 workspace_id=str(args.workspace_id or profile.get("workspace_id") or root.resolve()),
                 session_provider=str(args.session_provider or ""),
                 session_binding_evidence=str(args.session_binding_evidence or ""),
-                result_marker=result_marker, apply=True,
+                result_marker=result_marker, send_recipe=send_recipe, apply=True,
             )
         except (OSError, ValueError, ui_fallback.RelayError) as exc:
             raise ProtocolError(f"original-session acceptance failed: {exc}") from exc
@@ -2942,7 +2995,7 @@ def coord_desktop_acceptance(args: argparse.Namespace) -> int:
         "note": (
             "PREVIEW performs no desktop input and writes no receipt. APPLY invokes the "
             "profiled relay once. READBACK_ONLY reads transcript-bus evidence and updates "
-            "only the manifest. COMPLETE requires all five evidence stages; HOLD or UNCERTAIN "
+            "only the manifest. COMPLETE requires all six evidence stages; HOLD or UNCERTAIN "
             "is not delivery success and never authorises an automatic retry."
         ),
     }
@@ -4162,7 +4215,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Register desktop providers and run read-only per-client capability probes before any UI input.",
     )
     desktop.add_argument(
-        "action", choices=("register", "inventory", "probe", "capability-probe", "plan", "export-config"),
+        "action", choices=(
+            "register", "inventory", "probe", "capability-probe", "plan",
+            "export-config", "agent-s-inspect", "agent-s-probe", "agent-s-pin",
+            "agent-s-pin-status", "agent-s-pinned-probe", "send-recipe-validate",
+        ),
         help="capability-probe is read-only: it never focuses, types, clicks, or sends",
     )
     desktop.add_argument("--profile-file", type=Path, help="provider profile JSON for register")
@@ -4175,6 +4232,16 @@ def build_parser() -> argparse.ArgumentParser:
     desktop.add_argument("--timeout", type=int, default=30,
                          help="read-only provider probe timeout in seconds")
     desktop.add_argument("--details", action="store_true", help="include registered profile and discovery receipt in inventory")
+    desktop.add_argument("--agent-s-root", type=Path,
+                         help="Agent S Windows bundle root for inspect, experimental probe, or immutable pin creation")
+    desktop.add_argument("--pin-id",
+                         help="AEP-managed Agent S read-only backend pin identifier")
+    desktop.add_argument("--script-sha256",
+                         help="agent-s-probe: digest printed by agent-s-inspect; --apply refuses an unpinned or changed PcTools script")
+    desktop.add_argument("--recipe-file", type=Path,
+                         help="send-recipe-validate: strict, side-effect-free send-action recipe JSON")
+    desktop.add_argument("--apply", action="store_true",
+                         help="Agent S apps probes only: run a read-only snapshot; never focuses, types, clicks, or sends")
     desktop.set_defaults(func=coord_desktop)
     lifecycle = commands.add_parser(
         "coord-mcp-lifecycle",
@@ -4253,7 +4320,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     acceptance = commands.add_parser(
         "coord-desktop-acceptance",
-        help="preview or explicitly run one five-stage original-session acceptance envelope",
+        help="preview or explicitly run one six-stage original-session acceptance envelope",
     )
     acceptance.add_argument("--agent", required=True)
     acceptance.add_argument("--event-id", required=True)
@@ -4262,6 +4329,8 @@ def build_parser() -> argparse.ArgumentParser:
     acceptance_body.add_argument("--text-file", type=Path)
     acceptance.add_argument("--profile-file", type=Path,
                             help="strict original-session profile; default is coordination/ui_profiles")
+    acceptance.add_argument("--send-recipe-file", type=Path,
+                            help="required with --apply: strict recipe bound to this profile, surface, and one send action")
     acceptance.add_argument("--relay-receipt", type=Path,
                             help="profiled relay receipt; default is coordination/commander/receipts")
     acceptance.add_argument("--manifest-file", type=Path,

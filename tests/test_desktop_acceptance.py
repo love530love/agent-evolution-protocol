@@ -4,8 +4,11 @@ import json
 from hashlib import sha256
 from pathlib import Path
 
+import pytest
+
 from agent_evolution_protocol import cli
 from agent_evolution_protocol.coordination import desktop_acceptance as acceptance
+from agent_evolution_protocol.coordination import session_lease
 from agent_evolution_protocol.coordination import transcript_bus
 
 
@@ -21,6 +24,7 @@ SESSION_PROOF_DIGEST = "sha256:" + sha256(json.dumps(
 
 PROFILE = {
     "agent": "qoder_cn",
+    "workspace_id": "agent-evolution-protocol",
     "process": "QoderCN",
     "title": "Qoder CN",
     "exe": "D:\\Programs\\QoderCN\\QoderCN.exe",
@@ -42,6 +46,40 @@ PROFILE = {
 MESSAGE = "请回报当前进展，并在结果中写 AEP-RESULT:EVT-ACCEPT-01。"
 EVENT = "EVT-ACCEPT-01"
 PERSISTED_RECEIPT = {"verified": True, "reason": "TEST_PERSISTED_RECEIPT"}
+LEASE_BINDING = session_lease.binding(
+    workspace_id=PROFILE["workspace_id"], provider="uia",
+    target_agent=PROFILE["agent"], session_id=PROFILE["session_marker"],
+)
+LEASE_BINDING_SHA256 = "sha256:" + session_lease.digest(LEASE_BINDING)
+
+
+def _send_action(**updates):
+    base = {
+        "schema": "aep-send-action-execution-v1",
+        "executed": True,
+        "input_submitted": True,
+        "action_count": 1,
+        "mechanism": "uia-button",
+        "message_sha256": "sha256:" + sha256(MESSAGE.encode("utf-8")).hexdigest(),
+        "recipe_sha256": "sha256:" + "2" * 64,
+        "pre_surface_sha256": "sha256:" + "3" * 64,
+        "post_surface_sha256": "sha256:" + "4" * 64,
+        "event_id": EVENT,
+        "workspace_id": PROFILE["workspace_id"],
+        "lease_binding_sha256": LEASE_BINDING_SHA256,
+    }
+    base.update(updates)
+    return base
+
+
+def _bound_result_events(*lines: str):
+    return [{
+        "id": "bound-result",
+        "role": "assistant",
+        "direction": "incoming",
+        "session_id": PROFILE["session_marker"],
+        "added_lines": list(lines),
+    }]
 
 
 def _relay(**updates):
@@ -54,14 +92,23 @@ def _relay(**updates):
         "agent_accepted": True,
         "ack_evidence": "exact",
         "reply_excerpt": "AEP-ACK:ABC\nAEP-RESULT:EVT-ACCEPT-01\n完成。",
+        "send_action": _send_action(),
         "session_attestation": {
             "valid": True,
             "attestation_path": "coordination/session_attestations/qoder_cn.json",
             "evidence_path": "coordination/session_attestation_evidence/qoder_cn-EVT-ACCEPT-01.json",
         },
+        "session_lease": {"binding": LEASE_BINDING},
     }
     base.update(updates)
     return base
+
+
+def _valid_recipe() -> dict:
+    # The CLI test isolates admission behavior from recipe generation.  The
+    # validation call itself is monkeypatched there; only a JSON object is
+    # needed to prove that a file was read and forwarded unchanged.
+    return {"recipe": "strict-test-fixture"}
 
 
 def test_preview_does_not_claim_any_delivery_stage():
@@ -73,10 +120,12 @@ def test_preview_does_not_claim_any_delivery_stage():
     assert len(result["manifest_sha256"]) == 64
 
 
-def test_complete_requires_all_five_stages():
+def test_complete_requires_all_six_stages_and_bound_result_readback():
     result = acceptance.build_manifest(profile=PROFILE, message=MESSAGE, event_id=EVENT,
                                        relay=_relay(), result_marker="AEP-RESULT:EVT-ACCEPT-01",
-                                       mode="APPLY", receipt_integrity=PERSISTED_RECEIPT)
+                                       mode="APPLY", receipt_integrity=PERSISTED_RECEIPT,
+                                       readback_events=_bound_result_events(
+                                           "AEP-RESULT:EVT-ACCEPT-01", "完成。"))
     assert result["verdict"] == {"state": "COMPLETE", "next_required": "NONE"}
     assert all(result["stages"][name]["verified"] for name in acceptance.STAGES)
     assert result["stages"]["TASK_RESULT_READBACK"]["evidence"]["marker"]["seen"] is True
@@ -110,9 +159,49 @@ def test_unconfirmed_submit_is_held_not_promoted_to_input():
                                                     reply_excerpt=""),
                                        result_marker="AEP-RESULT:EVT-ACCEPT-01",
                                        receipt_integrity=PERSISTED_RECEIPT)
+    assert result["stages"]["INPUT_SUBMITTED"]["verified"] is True
+    assert result["stages"]["SEND_ACTION_EXECUTED"]["verified"] is True
+    assert result["stages"]["MESSAGE_VISIBLE"]["verified"] is False
+    assert result["verdict"] == {"state": "HOLD", "next_required": "MESSAGE_VISIBLE"}
+
+
+def test_relay_delivery_flag_cannot_replace_a_single_recipe_bound_send_receipt():
+    relay = _relay()
+    relay.pop("send_action")
+    result = acceptance.build_manifest(profile=PROFILE, message=MESSAGE, event_id=EVENT,
+                                       relay=relay, result_marker="AEP-RESULT:EVT-ACCEPT-01",
+                                       receipt_integrity=PERSISTED_RECEIPT)
     assert result["stages"]["INPUT_SUBMITTED"]["verified"] is False
+    assert result["stages"]["INPUT_SUBMITTED"]["reason"] == "SEND_ACTION_RECEIPT_REQUIRED"
+    assert result["stages"]["SEND_ACTION_EXECUTED"]["verified"] is False
     assert result["stages"]["MESSAGE_VISIBLE"]["verified"] is False
     assert result["verdict"] == {"state": "HOLD", "next_required": "INPUT_SUBMITTED"}
+
+
+def test_send_action_receipt_must_bind_event_workspace_and_durable_lease():
+    for field, value, expected in (
+        ("event_id", "EVT-OTHER-01", "SEND_ACTION_EVENT_MISMATCH"),
+        ("workspace_id", "other-workspace", "SEND_ACTION_WORKSPACE_MISMATCH"),
+        ("lease_binding_sha256", "sha256:" + "f" * 64, "SEND_ACTION_LEASE_DIGEST_MISMATCH"),
+    ):
+        relay = _relay(send_action=_send_action(**{field: value}))
+        result = acceptance.build_manifest(
+            profile=PROFILE, message=MESSAGE, event_id=EVENT, relay=relay,
+            result_marker="AEP-RESULT:EVT-ACCEPT-01", receipt_integrity=PERSISTED_RECEIPT,
+        )
+        assert result["stages"]["INPUT_SUBMITTED"]["verified"] is False, field
+        assert result["stages"]["INPUT_SUBMITTED"]["reason"] == expected, field
+        assert result["stages"]["SEND_ACTION_EXECUTED"]["verified"] is False, field
+
+
+def test_relay_reply_excerpt_cannot_replace_bound_result_readback():
+    result = acceptance.build_manifest(profile=PROFILE, message=MESSAGE, event_id=EVENT,
+                                       relay=_relay(), result_marker="AEP-RESULT:EVT-ACCEPT-01",
+                                       receipt_integrity=PERSISTED_RECEIPT)
+    assert result["stages"]["AGENT_ACK"]["verified"] is True
+    assert result["stages"]["TASK_RESULT_READBACK"]["verified"] is False
+    assert result["stages"]["TASK_RESULT_READBACK"]["reason"] == "SESSION_BOUND_TRANSCRIPT_REQUIRED"
+    assert result["verdict"] == {"state": "AWAITING_TASK_RESULT", "next_required": "TASK_RESULT_READBACK"}
 
 
 def test_strict_profile_requires_stored_valid_attestation():
@@ -156,13 +245,16 @@ def test_execute_persists_an_atomic_manifest_after_single_relay(monkeypatch, tmp
         return relay
 
     monkeypatch.setattr(acceptance.ui_fallback, "run", fake_run)
+    monkeypatch.setattr(acceptance.send_action_recipe, "validate",
+                        lambda _recipe, *, profile: {"status": "RECIPE_VALID"})
     output = tmp_path / "acceptance.json"
     result = acceptance.execute(profile=PROFILE, message=MESSAGE, event_id=EVENT,
                                 receipt_path=tmp_path / "relay.json", manifest_path=output,
                                 lock_path=tmp_path / "desktop.lock", driver=object(),
-                                result_marker="AEP-RESULT:EVT-ACCEPT-01", apply=True)
+        result_marker="AEP-RESULT:EVT-ACCEPT-01", send_recipe=_valid_recipe(), apply=True)
     assert len(calls) == 1
-    assert result["verdict"]["state"] == "COMPLETE"
+    assert calls[0][1]["send_recipe"] == _valid_recipe()
+    assert result["verdict"] == {"state": "AWAITING_TASK_RESULT", "next_required": "TASK_RESULT_READBACK"}
     on_disk = json.loads(output.read_text(encoding="utf-8"))
     assert on_disk["manifest_sha256"] == result["manifest_sha256"]
     assert not (tmp_path / "acceptance.json.partial").exists()
@@ -180,14 +272,27 @@ def test_mismatched_relay_identity_cannot_promote_any_later_stage():
 
 def test_execute_holds_when_relay_return_was_not_persisted(monkeypatch, tmp_path):
     monkeypatch.setattr(acceptance.ui_fallback, "run", lambda *_args, **_kwargs: _relay())
+    monkeypatch.setattr(acceptance.send_action_recipe, "validate",
+                        lambda _recipe, *, profile: {"status": "RECIPE_VALID"})
     result = acceptance.execute(
         profile=PROFILE, message=MESSAGE, event_id=EVENT,
         receipt_path=tmp_path / "missing-relay.json", manifest_path=tmp_path / "acceptance.json",
         lock_path=tmp_path / "desktop.lock", driver=object(),
-        result_marker="AEP-RESULT:EVT-ACCEPT-01", apply=True,
+        result_marker="AEP-RESULT:EVT-ACCEPT-01", send_recipe=_valid_recipe(), apply=True,
     )
     assert result["verdict"] == {"state": "HOLD", "next_required": "PERSISTED_RELAY_RECEIPT"}
     assert result["relay"]["receipt_integrity"]["verified"] is False
+
+
+def test_execute_apply_requires_recipe_before_invoking_relay(monkeypatch, tmp_path):
+    monkeypatch.setattr(acceptance.ui_fallback, "run", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("missing recipe must refuse before relay invocation")))
+    with pytest.raises(ValueError, match="strict send_recipe"):
+        acceptance.execute(
+            profile=PROFILE, message=MESSAGE, event_id=EVENT,
+            receipt_path=tmp_path / "relay.json", manifest_path=tmp_path / "acceptance.json",
+            lock_path=tmp_path / "desktop.lock", driver=object(), apply=True,
+        )
 
 
 def test_readback_reconcile_completes_from_later_bound_transcript(tmp_path):
@@ -249,18 +354,36 @@ def test_cli_preview_is_registered_and_has_no_desktop_or_file_side_effect(monkey
 
 def test_cli_apply_propagates_incomplete_envelope_as_nonzero(monkeypatch, tmp_path, capsys):
     profile_path = tmp_path / "qoder_cn.json"
+    recipe_path = tmp_path / "send-recipe.json"
     profile_path.write_text(json.dumps(PROFILE), encoding="utf-8")
+    recipe_path.write_text(json.dumps(_valid_recipe()), encoding="utf-8")
     preview = acceptance.preview(profile=PROFILE, message=MESSAGE, event_id=EVENT)
     held = {**preview, "mode": "APPLY", "verdict": {"state": "HOLD", "next_required": "SESSION_LOCATED"}}
     monkeypatch.setattr(cli.uia3, "driver_for", lambda _profile: object())
+    monkeypatch.setattr(cli.send_action_recipe, "validate",
+                        lambda _recipe, *, profile: {"status": "RECIPE_VALID"})
     monkeypatch.setattr(cli.desktop_acceptance, "execute", lambda **_kwargs: held)
+    args = cli.build_parser().parse_args([
+        "--coord-root", str(tmp_path), "coord-desktop-acceptance",
+        "--agent", "qoder_cn", "--event-id", EVENT, "--text", MESSAGE,
+        "--profile-file", str(profile_path), "--send-recipe-file", str(recipe_path), "--apply",
+    ])
+    assert args.func(args) == 4
+    assert json.loads(capsys.readouterr().out)["acceptance"]["verdict"]["state"] == "HOLD"
+
+
+def test_cli_apply_without_recipe_refuses_before_constructing_desktop_driver(monkeypatch, tmp_path):
+    profile_path = tmp_path / "qoder_cn.json"
+    profile_path.write_text(json.dumps(PROFILE), encoding="utf-8")
+    monkeypatch.setattr(cli.uia3, "driver_for", lambda _profile: (_ for _ in ()).throw(
+        AssertionError("missing recipe must refuse before driver construction")))
     args = cli.build_parser().parse_args([
         "--coord-root", str(tmp_path), "coord-desktop-acceptance",
         "--agent", "qoder_cn", "--event-id", EVENT, "--text", MESSAGE,
         "--profile-file", str(profile_path), "--apply",
     ])
-    assert args.func(args) == 4
-    assert json.loads(capsys.readouterr().out)["acceptance"]["verdict"]["state"] == "HOLD"
+    with pytest.raises(cli.ProtocolError, match="send-recipe-file"):
+        args.func(args)
 
 
 def test_cli_readback_only_uses_bound_transcript_without_a_second_send(monkeypatch, tmp_path, capsys):

@@ -121,6 +121,21 @@ class FakeDriver:
                 "interject_action": self.interject_action or ("Interject" if urgent else "")}
 
 
+class RecipeDriver(FakeDriver):
+    """A test double that explicitly declares recipe support."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.recipes = []
+
+    def deliver(self, profile, message, event_id, *, urgent=False, composer_ratios=None,
+                expected_surface=None, send_recipe=None):
+        self.recipes.append(send_recipe)
+        return super().deliver(profile, message, event_id, urgent=urgent,
+                               composer_ratios=composer_ratios,
+                               expected_surface=expected_surface)
+
+
 class UiFallbackTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
@@ -723,6 +738,23 @@ class RouteWiringTests(unittest.TestCase):
         self.assertEqual(driver.sent, 0)
         # Nothing was typed, so a retry must not be blocked by the receipt.
         self.assertTrue(ui._preinput_receipt_retryable(result))
+
+    def test_recipe_requires_a_driver_that_explicitly_declares_recipe_support(self):
+        driver = FakeDriver()
+        recipe = {"schema": "test-send-recipe", "send_once": True}
+        result = self.run_relay(driver, send_recipe=recipe)
+        self.assertEqual(result["state"], "SEND_RECIPE_UNSUPPORTED")
+        self.assertEqual(driver.sent, 0)
+        self.assertEqual(driver.call_trace, [])
+        self.assertTrue(ui._preinput_receipt_retryable(result))
+
+    def test_recipe_is_forwarded_only_to_an_explicitly_recipe_aware_driver(self):
+        driver = RecipeDriver(send_status="submitted-unconfirmed")
+        recipe = {"schema": "test-send-recipe", "send_once": True}
+        result = self.run_relay(driver, send_recipe=recipe)
+        self.assertEqual(driver.sent, 1)
+        self.assertEqual(driver.recipes, [recipe])
+        self.assertEqual(result["state"], "AGENT_REPLY_VERIFIED")
 
     def test_the_powershell_driver_forwards_the_ratios_and_the_authorisation(self):
         driver = ui.PowerShellUiaDriver.__new__(ui.PowerShellUiaDriver)

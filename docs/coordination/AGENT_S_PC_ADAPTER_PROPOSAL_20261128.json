@@ -1,0 +1,10 @@
+{
+  "author": "codex",
+  "change": "Introduce a conservative Agent S PcTools adapter that can statically inspect the user-provided Windows bundle and, only under explicit apply, run its read-only apps verb.",
+  "acceptance": "Focused unit tests prove static inspection, explicit apply gating, pwsh.exe-only execution, read-only verb restriction, and no delivery or ACK claim; the committed CLI skill manifest remains in sync.",
+  "rollback": "Remove the Agent S adapter module, its tests, documentation, and the two coord-desktop actions. No profile, session, desktop input, client launch, MCP registration, or external message is changed by this feature.",
+  "scope": "K:/PythonProjects5/agent-evolution-protocol only; no Agent S launch, no UI write action, no original-session delivery, and no runtime MCP endpoint registration.",
+  "evidence": [
+    "K:/PythonProjects5/agent-evolution-protocol/docs/coordination/AGENT_S_PC_ADAPTER.zh-CN.md"
+  ]
+}

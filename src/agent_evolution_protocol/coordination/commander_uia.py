@@ -170,7 +170,7 @@ def _profiled_deliver(root: Path, agent: str, text: str, event_id: str, *,
         # it the receipt says "no input" and leaves the reader to work out that
         # the reason was UIPI rather than a client that would not focus.
         for key in ("drivable", "blocked_by", "target_elevation", "executor_elevation", "reason",
-                    "session_lease", "session_attestation"):
+                    "session_lease", "session_attestation", "route_gate"):
             if result.get(key) not in (None, ""):
                 receipt[key] = result[key]
         return receipt

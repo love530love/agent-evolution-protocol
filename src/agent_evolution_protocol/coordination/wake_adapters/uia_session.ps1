@@ -2197,8 +2197,20 @@ if ($selection) {
         return
       }
     } else {
-      $valuePattern.SetValue($Text)
-      $writeMethod = 'uia-valuepattern'
+      if ($AllowClipboardPaste) {
+        # Measured on GitHub Copilot 2026-11-22 (pid 44512): SetValue was
+        # accepted, the web app's model received no input event, the composer
+        # stayed empty and the send control stayed disabled.  A real paste
+        # fires the event, so a profile that explicitly allows clipboard
+        # paste gets it as the writer for a located composer too.  The element
+        # was focused above; focus is not guessed.
+        if (-not $focused) { throw 'INPUT_FOCUS_FAILED: cannot focus the composer; refusing to type blindly' }
+        Invoke-AepPasteClipboard -Value $Text -Replace
+        $writeMethod = 'clipboard-paste'
+      } else {
+        $valuePattern.SetValue($Text)
+        $writeMethod = 'uia-valuepattern'
+      }
     }
   } catch {
     if ($readOnly) { throw 'INPUT_READ_ONLY: target input is read-only' }
@@ -2210,10 +2222,18 @@ if ($selection) {
     Invoke-AepKeyChord -Modifier 0x11 -Key 0x56
     $writeMethod = 'clipboard-paste'
   }
-  Start-Sleep -Milliseconds 300
-  try { $typedValue = [string]$inputElement.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { $typedValue = '' }
-  if (-not $typedValue) { $typedValue = (Get-ElementText -Element $inputElement) }
-  $inputVerified = [bool]($typedValue -and $typedValue.Contains($EventId))
+  # A real paste is processed by the renderer, so a single 300 ms read races
+  # the paint and would report a landed message as unconfirmed.  Poll briefly
+  # for the event id when paste was the writer; the other writers keep the
+  # short single read.
+  $verifyDeadline = [DateTime]::UtcNow.AddMilliseconds($(if ($writeMethod -eq 'clipboard-paste') { 3000 } else { 0 }))
+  while ($true) {
+    Start-Sleep -Milliseconds 300
+    try { $typedValue = [string]$inputElement.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { $typedValue = '' }
+    if (-not $typedValue) { $typedValue = (Get-ElementText -Element $inputElement) }
+    $inputVerified = [bool]($typedValue -and $typedValue.Contains($EventId))
+    if ($inputVerified -or [DateTime]::UtcNow -ge $verifyDeadline) { break }
+  }
 } else {
   # Electron clients without an accessibility tree: keyboard paste into whatever
   # the client focuses on activation. Nothing here proves the composer got it;

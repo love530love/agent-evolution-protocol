@@ -57,16 +57,20 @@ class FakeValue:
 
 class FakeElement:
     def __init__(self, control_type="Pane", name="", enabled=True, focusable=True,
-                 rect=None, value="", writable=True):
+                 rect=None, value="", writable=True, visible=True):
         self.element_info = FakeInfo(control_type=control_type, name=name, enabled=enabled)
         self._focusable = focusable
         self._rect = rect or FakeRect(0, 0, 100, 40)
+        self._visible = visible
         self.value = value
         self.writable = writable
         self.focused = 0
         self.keys = []
         self.clicks = 0
         self.iface_value = FakeValue(self)
+
+    def is_visible(self):
+        return self._visible
 
     def rectangle(self):
         return self._rect
@@ -109,7 +113,8 @@ def _profile(**extra):
     profile = {"agent": "client", "process": "Client", "title": "Client",
                "exe": "C:/nonexistent/Client.exe", "transport": "ocr",
                "session_marker": "Task chat", "model_marker": "Model",
-               "reply_timeout_seconds": 5, "readback_timeout_seconds": 1}
+               "reply_timeout_seconds": 5, "readback_timeout_seconds": 1,
+               "send_mode": "enter"}
     profile.update(extra)
     return profile
 
@@ -176,6 +181,36 @@ class ObserveTests(unittest.TestCase):
         self.assertTrue(report["input_found"])
         self.assertEqual(report["activity_state"], "busy")
         self.assertIn("停止生成", report["activity_evidence"]["hits"])
+
+    def test_transcript_text_and_hidden_stop_do_not_pin_the_client_busy(self):
+        # Measured 2026-11-15: a scrolled-away reply containing 执行中 and a
+        # stop button outside the visible tree kept a strict dispatch deferred
+        # while the composer was idle.
+        elements = [
+            FakeElement(control_type="Text",
+                        name="这与“发送后/执行中”状态一致。",
+                        rect=FakeRect(1332, -3045, 2455, -2981), visible=False),
+            FakeElement(control_type="Button", name="停止生成", visible=False),
+            FakeElement(control_type="Edit", name="发送任务消息",
+                        rect=FakeRect(1321, 1842, 2471, 1920)),
+        ]
+        driver = uia3.Uia3Driver()
+        with patch.object(driver, "find_window", return_value=(FakeWindow(elements), {"handle": 1})):
+            report = driver.observe(_profile())
+        self.assertEqual(report["activity_state"], "ready")
+        self.assertIn("发送", report["activity_evidence"]["hits"])
+
+    def test_a_visible_stop_control_still_means_busy(self):
+        elements = [
+            FakeElement(control_type="Text", name="执行中"),
+            FakeElement(control_type="Button", name="停止生成"),
+            FakeElement(control_type="Edit", name="发送任务消息",
+                        rect=FakeRect(1321, 1842, 2471, 1920)),
+        ]
+        driver = uia3.Uia3Driver()
+        with patch.object(driver, "find_window", return_value=(FakeWindow(elements), {"handle": 1})):
+            report = driver.observe(_profile())
+        self.assertEqual(report["activity_state"], "busy")
 
     def test_capture_reads_names_and_editor_values(self):
         elements = [FakeElement(control_type="Text", name="hello"),
@@ -414,6 +449,64 @@ class DeliverTests(unittest.TestCase):
         self.assertEqual(result["send_method"], "uia3-send-button")
         self.assertEqual(button.clicks, 1)
         self.assertEqual(locate.call_count, 1)
+
+    def test_button_mode_without_a_button_never_falls_back_to_enter(self):
+        composer = FakeElement(control_type="Edit", name="composer",
+                               rect=FakeRect(0, 800, 1200, 880))
+        driver = uia3.Uia3Driver()
+        with patch.object(driver, "find_window", return_value=(FakeWindow([composer]), {})):
+            result = driver.deliver(_profile(send_mode="button"), "body EVT-ABCDEFG", "EVT-ABCDEFG")
+        self.assertEqual(result["status"], "send-control-not-found")
+        self.assertEqual(result["send_reason"], "BUTTON_NOT_FOUND")
+        self.assertEqual(composer.keys, [])
+
+    def test_failed_button_click_never_falls_back_to_enter(self):
+        composer = FakeElement(control_type="Edit", name="composer",
+                               rect=FakeRect(0, 800, 1120, 880))
+        button = FakeElement(control_type="Button", name="Send",
+                             rect=FakeRect(1120, 800, 1200, 880))
+
+        def _fail_click():
+            raise RuntimeError("button vanished")
+
+        button.click_input = _fail_click
+        driver = uia3.Uia3Driver()
+        with patch.object(driver, "find_window", return_value=(FakeWindow([composer, button]), {})):
+            result = driver.deliver(_profile(send_mode="button"), "body EVT-ABCDEFG", "EVT-ABCDEFG")
+        self.assertEqual(result["status"], "send-control-not-found")
+        self.assertEqual(result["send_reason"], "BUTTON_CLICK_FAILED")
+        self.assertEqual(composer.keys, [])
+
+    def test_ambiguous_send_buttons_fail_closed(self):
+        composer = FakeElement(control_type="Edit", name="composer",
+                               rect=FakeRect(0, 800, 1050, 880))
+        first = FakeElement(control_type="Button", name="Send",
+                            rect=FakeRect(1050, 800, 1120, 880))
+        second = FakeElement(control_type="Button", name="发送",
+                             rect=FakeRect(1120, 800, 1200, 880))
+        driver = uia3.Uia3Driver()
+        with patch.object(driver, "find_window", return_value=(FakeWindow([composer, first, second]), {})):
+            result = driver.deliver(_profile(send_mode="button"), "body EVT-ABCDEFG", "EVT-ABCDEFG")
+        self.assertEqual(result["status"], "send-control-not-found")
+        self.assertEqual(result["send_reason"], "BUTTON_AMBIGUOUS")
+        self.assertEqual(first.clicks + second.clicks, 0)
+        self.assertEqual(composer.keys, [])
+
+    def test_missing_or_auto_mode_never_authorizes_enter(self):
+        for mode in (None, "auto", "unexpected"):
+            composer = FakeElement(control_type="Edit", name="composer",
+                                   rect=FakeRect(0, 800, 1200, 880))
+            profile = _profile()
+            if mode is None:
+                profile.pop("send_mode")
+            else:
+                profile["send_mode"] = mode
+            driver = uia3.Uia3Driver()
+            with patch.object(driver, "find_window", return_value=(FakeWindow([composer]), {})):
+                result = driver.deliver(profile, "body EVT-ABCDEFG", "EVT-ABCDEFG")
+            self.assertEqual(result["status"], "send-control-not-found")
+            self.assertEqual(result["send_reason"], "SEND_MODE_NOT_EXPLICIT")
+            self.assertEqual(composer.keys, [])
 
 
 class FallbackDriver:

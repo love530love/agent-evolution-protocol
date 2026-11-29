@@ -597,7 +597,7 @@ class Uia3Driver:
     def deliver(self, profile: dict, message: str, event_id: str, *, urgent: bool = False,
                 composer_ratios: tuple[float, float] | None = None,
                 expected_surface: dict | None = None) -> dict:
-        """Type through the tree, verify by reading the tree, then press Enter."""
+        """Type through the tree, verify it, then use the explicit send route."""
         wrapper, info = self.find_window(profile)
         if wrapper is None:
             return {"status": "NO_WINDOW", "task_delivered": False, **info}
@@ -655,10 +655,11 @@ class Uia3Driver:
             return {"status": "input-not-confirmed", "task_delivered": False,
                     "write_method": write_method, "client": "uia3",
                     "typed_preview": self._value(composer)[:200]}
-        send_method = self._send(composer, profile, wrapper=wrapper)
+        send_method, send_reason = self._send(composer, profile, wrapper=wrapper)
         if not send_method:
             return {"status": "send-control-not-found", "task_delivered": False,
-                    "write_method": write_method, "client": "uia3"}
+                    "write_method": write_method, "send_reason": send_reason,
+                    "client": "uia3"}
         # A read-back window, not a reply window: this only has to prove the
         # message left the composer and landed in the conversation.
         deadline = time.monotonic() + float(profile.get("readback_timeout_seconds", 10) or 10)
@@ -750,19 +751,47 @@ class Uia3Driver:
         return found
 
     def _activity(self, elements: list[Any]) -> tuple[str, list[str]]:
-        names = []
+        """Busy only from a control that exists to stop a live run.
+
+        Substring-matching every descendant made the transcript part of the
+        client state: measured on Qoder CN 0.5.12 (2026-11-15) an off-screen
+        reply containing "执行中" kept ``activity_state`` at ``busy`` while the
+        composer was idle, so every strict dispatch deferred before input.
+        Text is a sentence, not an affordance -- the PowerShell adapter learned
+        the same lesson (``Test-AepControlLabel``).  Visibility is checked for
+        the same reason: a cached stop button that is not on screen cannot stop
+        anything.
+        """
+        names: list[str] = []
         for element in elements:
             try:
-                name = (element.element_info.name or "").strip()
+                info = element.element_info
+                kind = str(info.control_type or "")
+                name = (info.name or "").strip()
             except Exception:  # noqa: BLE001
                 continue
-            if name:
-                names.append(name.casefold())
-        hits = [pattern for pattern in BUSY_PATTERNS if any(pattern in name for name in names)]
-        hits += sorted(name for name in names if name in BUSY_EXACT)
+            if not name or kind == "Text" or len(name) > 24:
+                continue
+            try:
+                visible = element.is_visible()
+            except Exception:  # noqa: BLE001 - absent method is not evidence of absence
+                visible = True
+            if visible is False:
+                continue
+            names.append(name.casefold())
+        hits: list[str] = []
+        for name in names:
+            matched = next((pattern for pattern in BUSY_PATTERNS
+                            if name.startswith(pattern)), "")
+            if matched:
+                hits.append(matched)
+            elif name in BUSY_EXACT:
+                hits.append(name)
+        hits = list(dict.fromkeys(hits))
         if hits:
             return "busy", hits
-        ready = [pattern for pattern in READY_PATTERNS if any(pattern in name for name in names)]
+        ready = [pattern for pattern in READY_PATTERNS
+                 if any(name.startswith(pattern) for name in names)]
         if ready:
             return "ready", ready
         return "unknown", []
@@ -796,27 +825,50 @@ class Uia3Driver:
         except Exception:  # noqa: BLE001
             return "uia3-write-failed", False
 
-    def _send(self, composer, profile: dict, *, wrapper=None) -> str:
-        mode = str(profile.get("send_mode") or "enter")
+    def _send(self, composer, profile: dict, *, wrapper=None) -> tuple[str, str]:
+        """Perform one explicit submission action or fail closed.
+
+        A profile that says ``button`` authorizes a click on one visible,
+        enabled send button only.  It never degrades into Enter merely because
+        that button cannot be found or clicked: the two controls can have
+        different semantics in a running client.  Likewise, Enter is allowed
+        only when the profile explicitly selects ``enter``.  The currently
+        supported ``auto`` value belongs to the legacy PowerShell adapter and
+        is intentionally not a UIA action authorisation.
+        """
+        mode = str(profile.get("send_mode") or "").strip().casefold()
         if mode == "button":
-            if wrapper is not None:
-                for element in wrapper.descendants():
-                    try:
-                        name = (element.element_info.name or "").strip()
-                        ctype = element.element_info.control_type or ""
-                    except Exception:  # noqa: BLE001
-                        continue
-                    if ctype == "Button" and name.casefold() in {"send", "发送", "submit"}:
-                        try:
-                            element.click_input()
-                            return "uia3-send-button"
-                        except Exception:  # noqa: BLE001
-                            break
+            if wrapper is None:
+                return "", "BUTTON_SURFACE_UNAVAILABLE"
+            candidates = []
+            for element in wrapper.descendants():
+                try:
+                    info = element.element_info
+                    name = (info.name or "").strip()
+                    ctype = info.control_type or ""
+                    enabled = bool(info.enabled)
+                    visible = element.is_visible()
+                except Exception:  # noqa: BLE001
+                    continue
+                if (ctype == "Button" and enabled and visible is not False
+                        and name.casefold() in {"send", "发送", "submit"}):
+                    candidates.append(element)
+            if not candidates:
+                return "", "BUTTON_NOT_FOUND"
+            if len(candidates) != 1:
+                return "", "BUTTON_AMBIGUOUS"
+            try:
+                candidates[0].click_input()
+                return "uia3-send-button", ""
+            except Exception:  # noqa: BLE001
+                return "", "BUTTON_CLICK_FAILED"
+        if mode != "enter":
+            return "", "SEND_MODE_NOT_EXPLICIT"
         try:
             composer.type_keys("{ENTER}")
-            return "uia3-enter"
+            return "uia3-enter", ""
         except Exception:  # noqa: BLE001
-            return ""
+            return "", "ENTER_SEND_FAILED"
 
     @staticmethod
     def _set_clipboard(text: str) -> None:

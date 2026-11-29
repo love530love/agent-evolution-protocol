@@ -2366,12 +2366,18 @@
       "arguments": [
         {
           "choices": [
+            "agent-s-inspect",
+            "agent-s-pin",
+            "agent-s-pin-status",
+            "agent-s-pinned-probe",
+            "agent-s-probe",
             "capability-probe",
             "export-config",
             "inventory",
             "plan",
             "probe",
-            "register"
+            "register",
+            "send-recipe-validate"
           ],
           "dest": "action",
           "flags": [],
@@ -2458,6 +2464,53 @@
           "kind": "flag",
           "nargs": 0,
           "required": false
+        },
+        {
+          "dest": "agent_s_root",
+          "flags": [
+            "--agent-s-root"
+          ],
+          "help": "Agent S Windows bundle root for inspect, experimental probe, or immutable pin creation",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "pin_id",
+          "flags": [
+            "--pin-id"
+          ],
+          "help": "AEP-managed Agent S read-only backend pin identifier",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "script_sha256",
+          "flags": [
+            "--script-sha256"
+          ],
+          "help": "agent-s-probe: digest printed by agent-s-inspect; --apply refuses an unpinned or changed PcTools script",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "recipe_file",
+          "flags": [
+            "--recipe-file"
+          ],
+          "help": "send-recipe-validate: strict, side-effect-free send-action recipe JSON",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "apply",
+          "flags": [
+            "--apply"
+          ],
+          "help": "Agent S apps probes only: run a read-only snapshot; never focuses, types, clicks, or sends",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
         }
       ],
       "documented": true,
@@ -2505,6 +2558,15 @@
             "--profile-file"
           ],
           "help": "strict original-session profile; default is coordination/ui_profiles",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "send_recipe_file",
+          "flags": [
+            "--send-recipe-file"
+          ],
+          "help": "required with --apply: strict recipe bound to this profile, surface, and one send action",
           "kind": "option",
           "required": false
         },
@@ -6961,7 +7023,7 @@
     }
   ],
   "count": 106,
-  "digest": "sha256:4fc9ce733ae5966f35cb76622f21cdaf1eda8fd5d60bdc02163f4aedb66bef86",
+  "digest": "sha256:e1f89afe9d59a765301908e8162efbeb433b545b119632a2e90418c87b8768a7",
   "documented": 43,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [

@@ -11,8 +11,8 @@ This module does not create another transport.  It wraps the existing
 ``ui_fallback.run`` result in one manifest with the only five evidence stages
 that matter:
 
-``SESSION_LOCATED -> INPUT_SUBMITTED -> MESSAGE_VISIBLE -> AGENT_ACK
--> TASK_RESULT_READBACK``.
+``SESSION_LOCATED -> INPUT_SUBMITTED -> SEND_ACTION_EXECUTED
+-> MESSAGE_VISIBLE -> AGENT_ACK -> TASK_RESULT_READBACK``.
 
 Nothing here types, clicks, launches a client, or sends a message unless the
 caller explicitly invokes :func:`execute` with ``apply=True``.  A normal
@@ -27,18 +27,21 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 
-from . import result_readback, ui_fallback
+from . import result_readback, send_action_recipe, session_lease, ui_fallback
 
-SCHEMA = "aep-desktop-original-session-acceptance-v1"
+SCHEMA = "aep-desktop-original-session-acceptance-v2"
 STAGES = (
     "SESSION_LOCATED",
     "INPUT_SUBMITTED",
+    "SEND_ACTION_EXECUTED",
     "MESSAGE_VISIBLE",
     "AGENT_ACK",
     "TASK_RESULT_READBACK",
 )
+_SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$", re.IGNORECASE)
 
 # These states occur before a relay has established the intended original
 # conversation.  They are listed rather than guessed from a process/window
@@ -69,6 +72,15 @@ def _digest(value: object) -> str:
     return sha256(_canonical(value)).hexdigest()
 
 
+def _message_digest(message: str) -> str:
+    """Use one explicit request binding for the input and send receipts."""
+    return "sha256:" + sha256(message.encode("utf-8")).hexdigest()
+
+
+def _is_digest(value: object) -> bool:
+    return isinstance(value, str) and _SHA256.fullmatch(value.strip()) is not None
+
+
 def _require_message(message: str) -> str:
     if not isinstance(message, str) or not message.strip():
         raise ValueError("message must be a nonempty string")
@@ -93,6 +105,7 @@ def _stage(verified: bool, *, reason: str, evidence: dict[str, Any] | None = Non
 def _profile_summary(profile: dict[str, Any]) -> dict[str, Any]:
     return {
         "agent": profile["agent"],
+        "workspace_id": str(profile.get("workspace_id") or ""),
         "session_marker": profile["session_marker"],
         "session_provider": profile.get("session_provider") or "uia",
         "strict_session_attestation": bool(profile.get("require_strict_session_attestation")),
@@ -127,19 +140,18 @@ def _readback_stage(*, profile: dict[str, Any], relay: dict[str, Any], message: 
         return _stage(False, reason="AGENT_ACK_REQUIRED")
     if not result_marker:
         return _stage(False, reason="RESULT_MARKER_REQUIRED")
+    # A relay summary is useful for diagnostics and ACK handling, but it is
+    # not an independent original-session result readback.  Requiring an
+    # explicit transcript source prevents a copied `reply_excerpt` from
+    # completing the final stage after the desktop changed sessions.
     if readback_events is None:
-        source = "ACK_REPLY"
-        events = [{
-            "id": f"relay:{event_id}", "role": "assistant", "direction": "incoming",
-            "session_id": profile["session_marker"],
-            "added_lines": [str(relay.get("reply_excerpt") or "")],
-        }]
-    else:
-        source = "TRANSCRIPT_BUS"
-        if not isinstance(readback_events, list) or any(not isinstance(item, dict)
-                                                        for item in readback_events):
-            raise ValueError("readback_events must be a list of transcript events")
-        events = list(readback_events)
+        return _stage(False, reason="SESSION_BOUND_TRANSCRIPT_REQUIRED",
+                      evidence={"source": "NONE", "event_id": event_id})
+    source = "TRANSCRIPT_BUS"
+    if not isinstance(readback_events, list) or any(not isinstance(item, dict)
+                                                    for item in readback_events):
+        raise ValueError("readback_events must be a list of transcript events")
+    events = list(readback_events)
     session = result_readback.observe(
         events, session_id=profile["session_marker"], own_text=message)
     attributable = set(session["attributable"])
@@ -157,6 +169,81 @@ def _readback_stage(*, profile: dict[str, Any], relay: dict[str, Any], message: 
                   reason="RESULT_MARKER_SEEN" if observed["seen"] else
                          "RESULT_MARKER_NOT_VISIBLE_IN_READBACK",
                   evidence=evidence)
+
+
+def _send_action_record(relay: dict[str, Any], *, profile: dict[str, Any],
+                        message: str, event_id: str) -> tuple[dict[str, Any] | None, str]:
+    """Validate the immutable evidence emitted by the one send primitive.
+
+    The record is deliberately not synthesized from ``task_delivered`` or a
+    visible history line.  A send can be visually confirmed only after a
+    single, recipe-bound execution receipt says which calibrated primitive ran
+    for the exact message and surface.  The UIA driver is responsible for
+    producing this record; until it does, v2 remains honestly held here.
+    """
+    record = relay.get("send_action")
+    if not isinstance(record, dict):
+        return None, "SEND_ACTION_RECEIPT_REQUIRED"
+    workspace_id = str(profile.get("workspace_id") or "").strip()
+    if not workspace_id:
+        return dict(record), "SEND_ACTION_WORKSPACE_REQUIRED"
+    expected = {
+        "schema", "executed", "input_submitted", "action_count", "mechanism",
+        "message_sha256", "recipe_sha256", "pre_surface_sha256", "post_surface_sha256",
+        "event_id", "workspace_id", "lease_binding_sha256",
+    }
+    if set(record) != expected:
+        return dict(record), "SEND_ACTION_RECEIPT_FIELDS_INVALID"
+    if record.get("schema") != "aep-send-action-execution-v1":
+        return dict(record), "SEND_ACTION_RECEIPT_SCHEMA_INVALID"
+    if record.get("input_submitted") is not True:
+        return dict(record), "INPUT_NOT_RECORDED"
+    if record.get("executed") is not True:
+        return dict(record), "SEND_ACTION_NOT_EXECUTED"
+    if isinstance(record.get("action_count"), bool) or record.get("action_count") != 1:
+        return dict(record), "SEND_ACTION_NOT_SINGLE"
+    if record.get("mechanism") not in {"uia-button", "explicit-enter"}:
+        return dict(record), "SEND_ACTION_MECHANISM_INVALID"
+    if record.get("message_sha256") != _message_digest(message):
+        return dict(record), "INPUT_MESSAGE_DIGEST_MISMATCH"
+    if record.get("event_id") != event_id:
+        return dict(record), "SEND_ACTION_EVENT_MISMATCH"
+    if record.get("workspace_id") != workspace_id:
+        return dict(record), "SEND_ACTION_WORKSPACE_MISMATCH"
+    lease = relay.get("session_lease")
+    binding = lease.get("binding") if isinstance(lease, dict) else None
+    if not isinstance(binding, dict):
+        return dict(record), "SEND_ACTION_LEASE_BINDING_REQUIRED"
+    try:
+        canonical_binding = session_lease.binding(
+            workspace_id=workspace_id,
+            provider=binding.get("provider", ""),
+            target_agent=profile["agent"],
+            session_id=profile["session_marker"],
+        )
+    except (TypeError, ValueError):
+        return dict(record), "SEND_ACTION_LEASE_BINDING_INVALID"
+    if binding != canonical_binding:
+        return dict(record), "SEND_ACTION_LEASE_BINDING_MISMATCH"
+    if record.get("lease_binding_sha256") != "sha256:" + session_lease.digest(canonical_binding):
+        return dict(record), "SEND_ACTION_LEASE_DIGEST_MISMATCH"
+    for field in ("recipe_sha256", "pre_surface_sha256", "post_surface_sha256"):
+        if not _is_digest(record.get(field)):
+            return dict(record), f"SEND_ACTION_{field.upper()}_INVALID"
+    return dict(record), ""
+
+
+def _send_action_evidence(record: dict[str, Any] | None) -> dict[str, Any]:
+    if record is None:
+        return {}
+    return {
+        key: record.get(key)
+        for key in (
+            "schema", "mechanism", "action_count", "message_sha256", "recipe_sha256",
+            "pre_surface_sha256", "post_surface_sha256", "event_id", "workspace_id",
+            "lease_binding_sha256",
+        )
+    }
 
 
 def _verdict(stages: dict[str, dict[str, Any]], relay: dict[str, Any] | None) -> dict[str, str]:
@@ -180,7 +267,7 @@ def build_manifest(*, profile: dict[str, Any], message: str, event_id: str,
                    result_marker: str = "", mode: str = "PREVIEW",
                    receipt_integrity: dict[str, Any] | None = None,
                    readback_events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """Build a serializable five-stage manifest from one relay result.
+    """Build a serializable six-stage manifest from one relay result.
 
     ``relay`` is intentionally an input, so tests and downstream agents can
     recompute a verdict without importing a GUI provider.  No filesystem or UI
@@ -214,33 +301,49 @@ def build_manifest(*, profile: dict[str, Any], message: str, event_id: str,
         # A later stage can be green only if every earlier stage was proven
         # against this exact target and event. Raw relay flags remain in the
         # receipt for diagnosis, but cannot bypass this acceptance chain.
-        delivered = (session["verified"] and not uncertain and
+        action_record, action_error = _send_action_record(
+            relay, profile=profile, message=message, event_id=event_id)
+        action_evidence = _send_action_evidence(action_record)
+        input_submitted = bool(session["verified"] and action_record is not None and
+                               action_record.get("input_submitted") is True and
+                               not action_error)
+        action_executed = bool(input_submitted and action_record is not None and
+                               action_record.get("executed") is True and
+                               action_record.get("action_count") == 1 and not action_error)
+        delivered = (action_executed and not uncertain and
                      relay.get("task_delivered") is True)
-        accepted = delivered and relay.get("agent_accepted") is True
+        ack_evidence = str(relay.get("ack_evidence") or "")
+        accepted = delivered and relay.get("agent_accepted") is True and bool(ack_evidence)
         stages = {
             "SESSION_LOCATED": session,
-            # A verified visible message necessarily crossed the client input
-            # boundary. Conversely a mere adapter "submitted" report is not
-            # enough to promote this stage.
             "INPUT_SUBMITTED": _stage(
-                delivered,
-                reason=("MESSAGE_VISIBLE_IMPLIES_SUBMITTED" if delivered else
+                input_submitted,
+                reason=("INPUT_RECEIPT_BOUND" if input_submitted else
                         "RELAY_IDENTITY_MISMATCH" if not relay_identity["verified"] else
                         "ORIGINAL_SESSION_NOT_VERIFIED" if not session["verified"] else
-                        "SEND_OUTCOME_UNCERTAIN" if uncertain else "INPUT_NOT_VERIFIED")),
+                        action_error or "INPUT_NOT_VERIFIED"),
+                evidence=action_evidence),
+            "SEND_ACTION_EXECUTED": _stage(
+                action_executed,
+                reason=("SINGLE_RECIPE_BOUND_ACTION_RECORDED" if action_executed else
+                        "INPUT_SUBMITTED_REQUIRED" if not input_submitted else
+                        action_error or "SEND_ACTION_NOT_VERIFIED"),
+                evidence=action_evidence),
             "MESSAGE_VISIBLE": _stage(
                 delivered,
                 reason=("RELAY_MESSAGE_VISIBLE" if delivered else
                         "RELAY_IDENTITY_MISMATCH" if not relay_identity["verified"] else
                         "ORIGINAL_SESSION_NOT_VERIFIED" if not session["verified"] else
+                        "SEND_ACTION_EXECUTED_REQUIRED" if not action_executed else
                         "SEND_OUTCOME_UNCERTAIN" if uncertain else
                         "MESSAGE_VISIBLE_NOT_PROVEN")),
             "AGENT_ACK": _stage(
                 accepted,
                 reason=("TARGET_CHALLENGE_REPLY_VERIFIED" if accepted else
                         "MESSAGE_VISIBLE_REQUIRED" if not delivered else
+                        "TARGET_ACK_EVIDENCE_REQUIRED" if not ack_evidence else
                         "TARGET_ACK_NOT_PROVEN"),
-                evidence={"ack_evidence": relay.get("ack_evidence", "")}),
+                evidence={"ack_evidence": ack_evidence}),
             "TASK_RESULT_READBACK": _readback_stage(
                 profile=profile, relay=relay, message=message, result_marker=result_marker,
                 event_id=event_id, acknowledged=accepted, readback_events=readback_events),
@@ -261,13 +364,13 @@ def build_manifest(*, profile: dict[str, Any], message: str, event_id: str,
         "event_id": event_id,
         "target": summary,
         "request": {
-            "message_sha256": sha256(message.encode("utf-8")).hexdigest(),
+            "message_sha256": _message_digest(message),
             "message_characters": len(message),
             "result_marker": result_marker,
         },
         "stages": stages,
         "relay": relay_summary,
-        "note": ("A completed manifest proves only these five named stages. "
+        "note": ("A completed manifest proves only these six named stages. "
                  "It does not authorise a retry, a new session, or a different transport."),
     }
     manifest["verdict"] = _verdict(stages, relay)
@@ -339,7 +442,8 @@ def execute(*, profile: dict[str, Any], message: str, event_id: str,
             allow_launch: bool = False, urgent: bool = False,
             session_root: Path | None = None, workspace_id: str | Path = "",
             session_provider: str = "", session_binding_evidence: str = "",
-            result_marker: str = "", apply: bool = False) -> dict[str, Any]:
+            result_marker: str = "", send_recipe: dict[str, Any] | None = None,
+            apply: bool = False) -> dict[str, Any]:
     """Run the established relay once only when ``apply`` is explicitly true.
 
     Without ``apply`` this is exactly :func:`preview`; callers therefore can
@@ -350,12 +454,18 @@ def execute(*, profile: dict[str, Any], message: str, event_id: str,
     if not apply:
         return preview(profile=profile, message=message, event_id=event_id,
                        result_marker=result_marker)
+    recipe_check = send_action_recipe.validate(send_recipe, profile=profile)
+    if recipe_check.get("status") != "RECIPE_VALID":
+        raise ValueError("strict send_recipe is required for APPLY: " +
+                         str(recipe_check.get("error") or recipe_check.get("reason") or
+                             "RECIPE_INVALID"))
     ui_fallback.run(
         profile, _require_message(message), event_id=_require_event(event_id),
         receipt_path=Path(receipt_path), lock_path=Path(lock_path), driver=driver,
         allow_launch=allow_launch, urgent=urgent, session_root=session_root,
         workspace_id=workspace_id, session_provider=session_provider,
         session_binding_evidence=session_binding_evidence,
+        send_recipe=send_recipe,
     )
     # The receipt is the durable action evidence. Read it back instead of
     # trusting the in-memory return so a partial write cannot look complete.

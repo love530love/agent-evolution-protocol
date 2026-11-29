@@ -1,0 +1,10 @@
+{
+  "author": "codex",
+  "change": "Harden the Agent S PcTools read-only probe by requiring a caller-supplied script SHA-256, copying verified bytes into an AEP-owned temporary snapshot before execution, rejecting non-Windows platforms, and rejecting --apply for unrelated coord-desktop actions.",
+  "acceptance": "Focused tests cover missing or mismatched fingerprints, snapshot-only execution and cleanup, non-Windows rejection, CLI apply scoping, plus the full AEP regression suite and the built-in improvement validation receipt.",
+  "rollback": "Remove the Agent S PcTools adapter introduced in the preceding unadopted proposal and its parser additions. No client profile, desktop write action, runtime MCP endpoint, original-session delivery or remote service has been changed.",
+  "scope": "Only AEP source, tests and documentation; the actual Agent S Windows app is not launched and PcTools never receives a write verb.",
+  "evidence": [
+    "K:/PythonProjects5/agent-evolution-protocol/docs/coordination/AGENT_S_PC_ADAPTER_REVIEW_20261128.md"
+  ]
+}
