@@ -66,7 +66,26 @@
 - 同组其他 UIA、presence、handoff、foundation 等改动和 A/B/C/E 组继续保留，未因接手指示自动归属或批量提交。
 - 只读实测旧 Core 作为 SYSTEM 运行，当前进程无法查询其创建时间，权限不足属于未知。此次源码提交不代表运行中的旧 Core 已更新，也不代表无权限的读取者能确认新版进程身份。
 
+## 2026-11-29：用户把 Codex 工作面整体转交 qoder 入库
+
+- 用户明确说明：主树未提交改动与本地提交 `50018d9` 由 Codex 编写，Codex 因额度
+  耗尽下线，由 qoder 以最高权限接手完成入库。
+- 保全：全部 WIP（含未跟踪文件）先提交到本地分支
+  `wip/codex-20261129-snapshot`（`dbbd449`，仅本地、不推送）；随后本地 main
+  rebase 到 origin/main，托盘提交重建为 `1041883`。
+- 入库方式：按功能组显式路径提交（桌面执行面 v2 / 协调面加固 / handoff CLI 与
+  接手大脑 / 部署脚本 / 本地模型启动器 / 文档），未使用 `git add -A` 式批量
+  接管；`.pytest_*.log`、`.tmp_*.patch`、`hal-audit.txt`、`uia_receipts/` 等
+  运行产物未入库，仍可从快照分支取回。
+- A 组阻断项逐条核对：`restart-aep-tray.cmd` 已改为 mutex 探测（不再 WMI 强杀）；
+  `start-aep-tray.vbs` 已多路径解析 pwsh；安装器已有 `schtasks.exe` 回退与非提权
+  回执保护；`deploy-once.ps1` 不再传 `-Install`；均有静态契约测试覆盖。
+- 仍未跨过的门（保持 reviewed candidate）：严格发送配方尚未由真实 UIA 驱动
+  逐次 attest（当前会以 `send-recipe-unsupported` 拒绝而非按旧路径发送）；
+  Agent S 只做只读探测；托盘跨登录/故障重启未实测；任何单客户端成功都不得
+  外推为全客户端送达。
+
 ## 2026-11-27：继续接手 Desktop 注册器
 
 - 接受用户继续接手的指示，单独审查原有 `register-supervisor-task.ps1` 未提交更改，并补充隐藏窗口及仅限该注册器的模拟 XML 行为测试；保留现有 Core 注册器及其他 WIP，不将其一并提交。
-- 本机对临时测试任务的 `schtasks /Create` 返回 `Access is denied`，没有替换原 `AEP-DesktopHost`。现用单独隐藏进程临时启动 observe-only，不能声称计划任务恢复或开机自启动已验收；需权限允许后核验任务 XML 与运行结果。
+- 本机用户态对临时测试任务的 `schtasks /Create` 返回 `Access is denied`；随后按用户既有授权经管理员路径更新原 `AEP-DesktopHost`。更新前导出 XML 备份，注册后读回系统 PowerShell、隐藏窗口、`PT0S`、三次失败重启和 observe-only 参数；停止经创建时间与父子链核验的自有临时进程后启动该计划任务，已看到新心跳。跨登录与故障后重启尚未实测。

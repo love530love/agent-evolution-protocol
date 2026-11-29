@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.60 — Strict desktop send chain, Agent S probes, and the resident tray
+
+- Add `coordination.send_action_recipe`: a fail-closed attestation that names the composer control signature and exactly one irreversible action (`uia-button` or `explicit-enter`). `coord-desktop-acceptance --apply` now refuses to run without `--send-recipe-file`, and the acceptance envelope covers six evidence stages instead of five. Preview and readback-only paths are unchanged; existing `--apply` callers must supply a recipe.
+- `uia_session.ps1` can write through clipboard paste instead of `ValuePattern.SetValue` when the profile allows it (measured on GitHub Copilot 2026-11-22: SetValue was accepted, the renderer received no input event, and the composer stayed empty), and when paste was the writer it polls briefly for the event id instead of taking one 300 ms read.
+- Add `coordination.agent_s_pc` with `coord-desktop agent-s-inspect|agent-s-pin|agent-s-pin-status|agent-s-probe|agent-s-pinned-probe`: install inspection, immutable digest pins, and a read-only apps probe. The adapter never focuses, types, clicks, presses keys, opens, or screenshots, and an `APPS_OBSERVED` receipt is not session binding or delivery evidence.
+- Add the AEP tray controller and one-shot deployment: `restart-aep-tray.cmd` never enumerates or kills processes (it refuses while the tray mutex is held), `start-aep-tray.vbs` resolves `pwsh.exe` through the documented candidate list, tray and installer query tasks through `schtasks.exe /Query` when the `ScheduledTasks` module is absent, an unelevated install writes `NOT_ELEVATED` without overwriting an existing receipt, and `deploy.cmd`/`scripts/deploy-once.ps1` bootstrap a fresh machine without a global Python.
+- Add `coord-desktop send-recipe-validate` and regenerate `docs/coordination/skill-manifest.json` and `SKILL.md` from the live parser.
+- Harden coordination state: handoff inbox projection dedupes across both mailbox views and refuses an ACK whose session disagrees with presence, presence keeps foreign states out of the strength tally, relay drill stops counting one session id as several online agents, duty offers carry attempt/reissue lineage and a replay must match field-for-field, and foundation atomic writes wrap failures with the path.
+- Add `federation/handoff_cli` (`status` and `brief` only, read-only) and `runtime/local_takeover_brain.py` (rule-only advisory output, always `advisory_only: true`).
+- Pin `scripts/run-local-model.ps1` to the project venv `.tools/qwen-venv` with an explicit `src` on `PYTHONPATH`, and add `requirements/` for the core, runtime, test, and local-brain dependency sets.
+
 ## 0.6.59 — Match the real visible window and exact titles
 
 - Add `window_titles_exact` to `coordination.client_registry.register()` (persisted in the client file) and `coord-client register --exact-window-titles`. Registered exact titles must match verbatim and no longer fall back to the process-name substring test, so a `WorkBuddy` registration cannot claim the `WorkBuddy AI` window. The default stays `false`, so existing registrations keep their current matching.
