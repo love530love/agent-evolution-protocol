@@ -53,5 +53,7 @@ Operating rules:
 - Read digest/status before acting on old wake requests.
 - Claim before writes.
 - Lease before shared resources or external writes.
+- Dispatch is capability-matched: assign work by each client's demonstrated strengths and margins, and state the decision rule when several clients compete for the same task.
+- A dispatched client may run several subagents in parallel inside its existing session by default; this is not a new conversation. Subagents hold no AEP identity: they cannot claim, sign ACKs, or send messages as the client. The parent session verifies and owns every result.
 - After failure, run guided retry or follow `docs/GUIDED_RETRY_POLICY.zh-CN.md`.
 - Never blindly replay uncertain submit/upload/publish/delete actions.

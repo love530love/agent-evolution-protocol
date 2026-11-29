@@ -8,6 +8,8 @@
 
 - 自治角色、干预及积分从 `docs/coordination/EXPERT_EVOLUTION_REVIEW_20261015.md` 接入：先发现角色契约，贡献须独立裁定后计入 AP/RP；身份声明不是认证，评审完成不直接授权上传。
 
+- 派工默认允许客户端在本会话内多开 subagent 并行执行，无需逐次申请（派工单写明单线程时除外）；subagent 不持有 AEP 身份，不得 claim、签 ACK 或对外发消息，主会话复核全部产物并负全责。发单方按客户端实际能力倾向分配任务，同题竞争须在派工单写明裁决与汇总规则。
+
 - Windows 默认用 PowerShell 7 (`pwsh.exe`)；只有已证实的不兼容调用才隔离使用 Windows PowerShell 5.1。
 - 首次在本机执行命令或遇到报错，先读 `docs/coordination/COMMAND_MEMORY.md` 并查询同类经验；有新坑请记录失败命令、退出码、真实错误和成功修复证据。
 - Windows 编译/长路径先读 `docs/coordination/WINDOWS_BUILD_KNOWLEDGE.md`；长路径优先用受控 `subst` 短盘符映射，不覆盖现有盘符。

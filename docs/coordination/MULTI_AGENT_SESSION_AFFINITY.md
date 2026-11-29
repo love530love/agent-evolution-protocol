@@ -22,6 +22,11 @@ This protocol separates delivery from execution.
 4. New windows are reserved for explicit user requests, dead existing sessions,
    or cleanly isolated tasks that would contaminate the current context.
 5. A real handoff is proven only by `claim` or `task-state phase=working`.
+6. Subagents are not sessions. A client executing a dispatched task may run
+   several subagents in parallel inside its existing session by default; this
+   creates no AEP conversation, mailbox identity, or claim. The parent session
+   verifies and owns their output, and subagent work never counts as
+   independent third-party evidence.
 
 ## Recommended WorkBuddy policy
 
