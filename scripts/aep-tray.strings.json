@@ -1,0 +1,19 @@
+{
+  "title": "AEP 常驻控制",
+  "version": "v1.0",
+  "menu_status": "状态",
+  "menu_install": "安装 / 启动服务（需管理员）",
+  "menu_stop": "停止 / 卸载服务（需管理员）",
+  "menu_receipt": "打开安装回执",
+  "menu_about": "关于",
+  "menu_exit": "退出托盘",
+  "label_prefix": "协调面",
+  "detail_live": "Core 心跳新鲜；桌面投递未验证",
+  "detail_stale": "Core 心跳过期或未验证；桌面投递未验证",
+  "detail_missing": "Core 任务未注册",
+  "balloon_started": "已缩到右下角托盘，右键图标可管理服务。",
+  "msg_install": "安装程序退出码：{0}",
+  "msg_stop": "卸载程序退出码：{0}",
+  "msg_no_receipt": "还没有安装回执。",
+  "msg_about": "AEP 常驻控制 {0}\n多 Agent 协作控制平面。\n纯协调，不操作桌面；启动/停止均需 UAC 确认。"
+}
