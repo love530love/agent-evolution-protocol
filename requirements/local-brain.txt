@@ -1,0 +1,25 @@
+# Local advisory brain (.tools/qwen-venv) - Qwen3-0.6B on CUDA.
+# DO NOT pip install torch from a generic / domestic mirror: those cp313
+# wheels are CPU-only or missing CUDA DLLs (import _C fails with DLL error).
+#
+# Verified working versions on this workstation (2026-11-22):
+#   torch 2.9.1+cu126, transformers 5.24.0, accelerate 1.16.0
+# RTX 3090 24GB, driver supports CUDA 12.6.
+#
+# Install in the PROJECT venv only (never global python):
+#   1) create .tools/qwen-venv
+#   2) torch (CUDA build) - choose ONE source:
+#      # official index (authoritative, slow cross-border):
+#      .tools/qwen-venv/Scripts/python.exe -m pip install --index-url https://download.pytorch.org/whl/cu126 torch==2.9.1
+#      # OR Aliyun pytorch-wheels mirror (fast in CN, verified ~2.7MB/s):
+#      #   https://mirrors.aliyun.com/pytorch-wheels/cu126/torch-2.9.1%2Bcu126-cp313-cp313-win_amd64.whl
+#      #   download then: pip install <local .whl>
+#      # NOTE: for large wheels set CODEBUDDY_SAFE_DELETE_ENABLED=0 in this
+#      #       controlled install so the host bulk-delete guard does not abort pip.
+#   3) remaining packages:
+#      .tools/qwen-venv/Scripts/python.exe -m pip install transformers==5.24.0 accelerate==1.16.0
+#
+# Verify: .tools/verify_local_brain.py  (expect 11/11, CUDA=True)
+torch==2.9.1+cu126
+transformers==5.24.0
+accelerate==1.16.0

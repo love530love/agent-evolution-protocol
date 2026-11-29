@@ -1,0 +1,6 @@
+# AEP core runtime - pure stdlib, no third-party packages required.
+# The core CLI, coordination, relay drill and all evidence/audit commands run
+# on Python >= 3.10 with the standard library only. Keep this file empty by
+# design; do not add dependencies here without a documented need.
+#
+# Verify with: python -m agent_evolution_protocol doctor

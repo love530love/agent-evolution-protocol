@@ -1,0 +1,14 @@
+# AEP capability runtime (.tools/agent-runtime) - extras actually used here.
+# Installed by: scripts/install-capability-runtime.ps1, which does
+#   pip install -e ".[desktop,browser,windows,events,observability,analytics]"
+# Versions below are the ones verified on this workstation (2026-11-22).
+# psutil / pywinauto / watchdog / mcp come from the pyproject extras above.
+
+pytest==9.2.0            # test runner (dev only)
+psutil==7.2.2            # process/window attribution (windows extra)
+pywinauto==0.6.9         # UIA desktop driver (windows extra)
+mcp==1.30.0              # MCP client/server (desktop extra)
+watchdog==6.0.0          # file-event watcher (events extra)
+# opentelemetry-api / -sdk  from observability extra
+# duckdb                    from analytics extra
+# playwright                from browser extra (optional; install its browser separately)
