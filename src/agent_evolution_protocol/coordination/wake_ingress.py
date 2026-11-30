@@ -54,6 +54,24 @@ def expired(event: dict, *, now: datetime | None = None,
     return bool(deadline is not None and deadline <= (now or datetime.now(timezone.utc)))
 
 
+def defer_info(event: dict, *, now: datetime | None = None) -> dict:
+    """Report whether a wake asked to wait for a named moment.
+
+    ``defer_until`` holds dispatch until that instant; a value that cannot be
+    read is *not* treated as absent, because running early is exactly the
+    mistake the field exists to prevent.  An absent field leaves dispatch
+    unchanged.
+    """
+    raw = event.get("defer_until")
+    if raw is None or raw == "":
+        return {"until": None, "invalid": False, "deferred": False, "raw": None}
+    moment = _moment(raw)
+    if moment is None:
+        return {"until": None, "invalid": True, "deferred": False, "raw": raw}
+    at = now or datetime.now(timezone.utc)
+    return {"until": moment, "invalid": False, "deferred": moment > at, "raw": raw}
+
+
 def valid_event_id(value: str) -> str:
     if not isinstance(value, str) or not EVENT_ID.fullmatch(value):
         raise ValueError("invalid wake ID")
@@ -123,12 +141,15 @@ def _preview(root: Path, event: dict, order: dict | None) -> dict:
     elif event.get("allow_new_session"):
         state = "NEW_SESSION_UNSUPPORTED"
     deadline = expiry_info(event)
+    defer = defer_info(event)
     return {"id": event["id"], "event_id": "WAKE-" + event["id"],
             "coord_root": str(root), "target": event["to"], "task": event["task"],
             "order_id": (order or {}).get("id"), "state": state,
             "expires_at": deadline["expires_at"].isoformat() if deadline["expires_at"] else "",
             "expiry_assumed": deadline["assumed"], "undated_expiry": deadline["undated"],
             "expired": expired(event),
+            "defer_until": defer["until"].isoformat() if defer["until"] else "",
+            "deferred": defer["deferred"], "defer_until_invalid": defer["invalid"],
             "dispatch_attempted": False,
             "task_delivered": state in {"MESSAGE_VISIBLE", "AGENT_ACK"},
             "agent_accepted": state == "AGENT_ACK"}
@@ -158,6 +179,16 @@ def dispatch_wake(root: Path, event_id: str, *, apply: bool = False,
             result.update(state="EXPIRED_BEFORE_CONSUMPTION", dispatch_attempted=False,
                           task_delivered=False, agent_accepted=False)
             return result
+        if order is None and path.parent.name in {"wake_queue", "wake_processing"}:
+            defer = defer_info(event)
+            if defer["invalid"]:
+                result.update(state="DEFER_UNTIL_INVALID", dispatch_attempted=False,
+                              task_delivered=False, agent_accepted=False)
+                return result
+            if defer["deferred"]:
+                result.update(state="DEFERRED_UNTIL_RESET", dispatch_attempted=False,
+                              task_delivered=False, agent_accepted=False)
+                return result
         if path.parent.name in {"wake_done", "wake_failed", "wake_pending"} and order is None:
             raise ValueError("legacy wake already consumed; delivery unknown, no automatic replay")
         processing = root / "wake_processing" / path.name

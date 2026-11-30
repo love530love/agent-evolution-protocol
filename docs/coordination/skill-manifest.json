@@ -5674,6 +5674,25 @@
           "required": false
         },
         {
+          "dest": "defer_until",
+          "flags": [
+            "--defer-until"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": true,
+          "dest": "defer_on_exhaustion",
+          "flags": [
+            "--defer-on-exhaustion",
+            "--no-defer-on-exhaustion"
+          ],
+          "kind": "option",
+          "nargs": 0,
+          "required": false
+        },
+        {
           "default": false,
           "dest": "dispatch",
           "flags": [
@@ -7087,7 +7106,7 @@
     }
   ],
   "count": 107,
-  "digest": "sha256:85084e015eda3ef8d2847c6008fa83b037cfea4fdf5fa08e9b0387c8affad182",
+  "digest": "sha256:1564e73a4fa2d40b44ebd2f24e656a606ce3b372f57b1bdb7f4c50f3e795e763",
   "documented": 44,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [

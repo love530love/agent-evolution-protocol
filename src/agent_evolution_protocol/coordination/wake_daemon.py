@@ -27,23 +27,38 @@ LOG = ROOT / "wake_log.jsonl"
 ADAPTERS = ROOT / "wake_adapters"
 COOLDOWN_SECONDS = 30
 DEFAULT_WAKE_TTL_HOURS = 24.0
+DEFER_LOG_SECONDS = 600.0
+_DEFER_LOGGED: dict[str, float] = {}
+
+
+def _moment(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def _wake_deadline(event: dict) -> datetime | None:
     """Mirror wake_ingress.expiry_info: declared expires_at, else at + ttl."""
-    def moment(value):
-        if not isinstance(value, str) or not value.strip():
-            return None
-        try:
-            parsed = datetime.fromisoformat(value)
-        except ValueError:
-            return None
-        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-    explicit = moment(event.get("expires_at"))
+    explicit = _moment(event.get("expires_at"))
     if explicit is not None:
         return explicit
-    at = moment(event.get("at"))
+    at = _moment(event.get("at"))
     return at + timedelta(hours=DEFAULT_WAKE_TTL_HOURS) if at is not None else None
+
+
+def _wake_defer(event: dict) -> tuple[datetime | None, bool]:
+    """Mirror wake_ingress.defer_info: (hold-until, invalid)."""
+    raw = event.get("defer_until")
+    if raw is None or raw == "":
+        return None, False
+    parsed = _moment(raw)
+    if parsed is None:
+        return None, True
+    return parsed, False
 
 
 def stamp() -> str:
@@ -169,6 +184,24 @@ def _consume_unlocked(path: Path, *, dry_run: bool = False) -> int:
                         task=event.get("task"), expires_at=deadline.isoformat(), monotonic=now))
         move_atomic(path, FAILED)
         return 1
+
+    defer_until, defer_invalid = _wake_defer(event)
+    if defer_invalid:
+        append_log(dict(at=stamp(), status="invalid-defer-until", id=aid, to=target,
+                        task=event.get("task"), monotonic=now))
+        move_atomic(path, FAILED)
+        return 1
+    if defer_until is not None and defer_until > datetime.now(timezone.utc):
+        # A deferred wake is scheduled work, not a failure: it stays queued and
+        # is rechecked each pass.  Log at most once per DEFER_LOG_SECONDS so a
+        # watch loop does not fill the audit log with one line per tick.
+        key = str(path)
+        if now - _DEFER_LOGGED.get(key, float("-inf")) >= DEFER_LOG_SECONDS:
+            _DEFER_LOGGED[key] = now
+            append_log(dict(at=stamp(), status="deferred-until", id=aid, to=target,
+                            task=event.get("task"), defer_until=defer_until.isoformat(),
+                            monotonic=now))
+        return 0
 
     duplicate_of = recent_success(target, str(event.get("task", "")), now)
     if duplicate_of:

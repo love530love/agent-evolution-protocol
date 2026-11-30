@@ -74,6 +74,64 @@ class WakeIngressTests(unittest.TestCase):
             self.assertTrue((root / "wake_queue" / f"{event['id']}.json").exists())
             self.assertFalse(list((root / "commander").glob("**/*.json")))
 
+    def test_deferred_wake_is_held_in_queue_not_dispatched(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            event = self._event(root)
+            event["defer_until"] = "2099-01-01T00:00:00+00:00"
+            (root / "wake_queue" / f"{event['id']}.json").write_text(json.dumps(event), encoding="utf-8")
+            with patch.object(cli.commander, "dispatch",
+                              side_effect=AssertionError("deferred wake must not dispatch")):
+                preview = wake_ingress.dispatch_wake(root, event["id"])
+                self.assertTrue(preview["deferred"])
+                self.assertFalse(preview["defer_until_invalid"])
+                result = wake_ingress.dispatch_wake(root, event["id"], apply=True)
+            self.assertEqual("DEFERRED_UNTIL_RESET", result["state"])
+            self.assertFalse(result["dispatch_attempted"])
+            self.assertTrue((root / "wake_queue" / f"{event['id']}.json").exists())
+            self.assertFalse(list((root / "commander").glob("**/*.json")))
+
+    def test_invalid_defer_holds_instead_of_dispatching(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            event = self._event(root)
+            event["defer_until"] = "after the quota resets"
+            (root / "wake_queue" / f"{event['id']}.json").write_text(json.dumps(event), encoding="utf-8")
+            with patch.object(cli.commander, "dispatch",
+                              side_effect=AssertionError("invalid defer must not dispatch")):
+                preview = wake_ingress.dispatch_wake(root, event["id"])
+                self.assertTrue(preview["defer_until_invalid"])
+                result = wake_ingress.dispatch_wake(root, event["id"], apply=True)
+            self.assertEqual("DEFER_UNTIL_INVALID", result["state"])
+            self.assertFalse(result["dispatch_attempted"])
+            self.assertFalse(list((root / "commander").glob("**/*.json")))
+
+    def test_passed_defer_no_longer_holds(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            event = self._event(root)
+            event["defer_until"] = "2020-01-01T00:00:00+00:00"
+            (root / "wake_queue" / f"{event['id']}.json").write_text(json.dumps(event), encoding="utf-8")
+
+            def fake_dispatch(workspace, *, order):
+                return cli.commander._record_attempt(workspace, order, state="MESSAGE_VISIBLE",
+                                                     receipt={"task_delivered": True})
+            with patch.object(cli.commander, "dispatch", fake_dispatch):
+                result = wake_ingress.dispatch_wake(root, event["id"], apply=True)
+            self.assertEqual("MESSAGE_VISIBLE", result["state"])
+            self.assertTrue(result["dispatch_attempted"])
+
+    def test_expired_wake_wins_over_future_defer(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            event = self._event(root)
+            event["at"] = "2020-01-01T00:00:00+00:00"
+            event["defer_until"] = "2099-01-01T00:00:00+00:00"
+            (root / "wake_queue" / f"{event['id']}.json").write_text(json.dumps(event), encoding="utf-8")
+            result = wake_ingress.dispatch_wake(root, event["id"], apply=True)
+            self.assertEqual("EXPIRED_BEFORE_CONSUMPTION", result["state"])
+            self.assertFalse(result["dispatch_attempted"])
+
     def test_declared_future_expiry_overrides_old_stamp(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

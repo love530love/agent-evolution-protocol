@@ -92,6 +92,7 @@ from agent_evolution_protocol.coordination import uia3
 from agent_evolution_protocol.coordination import desktop_acceptance
 from agent_evolution_protocol.coordination import result_contract
 from agent_evolution_protocol.coordination import mission_intake
+from agent_evolution_protocol.coordination import wake_defer
 from agent_evolution_protocol.routing import classify_intent, load_route_config
 from agent_evolution_protocol.route_state import analyze_route_state, continuation_from_events, select_resource_type
 
@@ -1379,6 +1380,20 @@ def coord_wake(args: argparse.Namespace) -> None:
     expires_in_hours = float(getattr(args, "expires_in_hours", wake_ingress.DEFAULT_WAKE_TTL_HOURS))
     if expires_in_hours <= 0:
         raise ProtocolError("expires-in-hours must be positive")
+    defer_until = ""
+    defer_reason = ""
+    requested_defer = getattr(args, "defer_until", None)
+    if requested_defer:
+        parsed_defer = parse_iso_or_none(requested_defer)
+        if parsed_defer is None:
+            raise ProtocolError("defer-until must be an ISO 8601 timestamp")
+        defer_until = parsed_defer.isoformat()
+        defer_reason = "explicit"
+    elif getattr(args, "defer_on_exhaustion", True):
+        hint = wake_defer.for_capacity(root, receiver)
+        if hint:
+            defer_until = hint["defer_until"]
+            defer_reason = hint["reason"]
     wid = wake_id()
     created = utc_now()
     event = {
@@ -1400,6 +1415,9 @@ def coord_wake(args: argparse.Namespace) -> None:
         "claim_timeout_seconds": args.claim_timeout_seconds,
         "deliver_text": getattr(args, "deliver_text", "") or "",
     }
+    if defer_until:
+        event["defer_until"] = defer_until
+        event["defer_reason"] = defer_reason
     atomic_write_json(coord_file(root, "wake_queue", f"{wid}.json"), event)
     if getattr(args, "dispatch", False):
         try:
@@ -1728,6 +1746,10 @@ def inspect_system(args: argparse.Namespace) -> None:
             event["expiry_assumed"] = deadline["assumed"]
             event["undated_expiry"] = deadline["undated"]
             event["expired"] = bool(deadline["expires_at"] is not None and deadline["expires_at"] <= now)
+            defer = wake_ingress.defer_info(event, now=now)
+            event["defer_until"] = defer["until"].isoformat() if defer["until"] else ""
+            event["deferred"] = defer["deferred"]
+            event["defer_until_invalid"] = defer["invalid"]
             wake_queue.append(event)
 
     tasks = []
@@ -4350,7 +4372,7 @@ def build_parser() -> argparse.ArgumentParser:
     chat_read = commands.add_parser("coord-chat-read"); chat_read.add_argument("--agent", required=True); chat_read.add_argument("--after"); chat_read.add_argument("--limit", type=int, default=50); chat_read.add_argument("--include-raw", action="store_true"); chat_read.set_defaults(func=coord_chat_read)
     chat_ack = commands.add_parser("coord-chat-ack"); chat_ack.add_argument("--agent", required=True); chat_ack.add_argument("--through", required=True); chat_ack.set_defaults(func=coord_chat_ack)
     session = commands.add_parser("coord-session-set"); session.add_argument("--agent", required=True); session.add_argument("--mode", choices=("sticky", "manual", "spawn-allowed"), default="sticky"); session.add_argument("--thread-id"); session.add_argument("--new-session-policy", choices=SESSION_POLICIES, default="forbid-by-default"); session.add_argument("--handoff-style", choices=HANDOFF_STYLES, default="digest-first"); session.add_argument("--notes"); session.set_defaults(func=coord_session_set)
-    wake = commands.add_parser("coord-wake"); wake.add_argument("--from", dest="sender", required=True); wake.add_argument("--to", required=True); wake.add_argument("--task", required=True); wake.add_argument("--reason", required=True); wake.add_argument("--budget", choices=WAKE_BUDGETS, default="one-shot"); wake.add_argument("--entrypoint"); wake.add_argument("--requires-user-auth", action="store_true"); wake.add_argument("--dry-run", action="store_true"); wake.add_argument("--allow-new-session", action="store_true"); wake.add_argument("--claim-timeout-seconds", type=int, default=600); wake.add_argument("--deliver-text"); wake.add_argument("--expires-in-hours", type=float, default=24.0); wake.set_defaults(func=coord_wake)
+    wake = commands.add_parser("coord-wake"); wake.add_argument("--from", dest="sender", required=True); wake.add_argument("--to", required=True); wake.add_argument("--task", required=True); wake.add_argument("--reason", required=True); wake.add_argument("--budget", choices=WAKE_BUDGETS, default="one-shot"); wake.add_argument("--entrypoint"); wake.add_argument("--requires-user-auth", action="store_true"); wake.add_argument("--dry-run", action="store_true"); wake.add_argument("--allow-new-session", action="store_true"); wake.add_argument("--claim-timeout-seconds", type=int, default=600); wake.add_argument("--deliver-text"); wake.add_argument("--expires-in-hours", type=float, default=24.0); wake.add_argument("--defer-until"); wake.add_argument("--defer-on-exhaustion", action=argparse.BooleanOptionalAction, default=True); wake.set_defaults(func=coord_wake)
     wake.add_argument("--dispatch", action="store_true", help="hand only this wake to commander now")
     wake_dispatch = commands.add_parser("coord-wake-dispatch", help="preview/dispatch one queued wake; never tick unrelated orders")
     wake_dispatch.add_argument("--id", required=True)
