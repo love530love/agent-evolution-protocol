@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.61 — Execute calibrated send recipes in the real UIA3 driver
+
+- `uia3.Uia3Driver` now executes `aep-send-action-recipe-v1` recipes instead of refusing them: `recipe_capture()` seals a recipe from one read-only observation (`coord-desktop send-recipe-create --profile-file ... --mechanism uia-button|explicit-enter --out ...`), and `deliver(send_recipe=...)` re-attests the exact recipe control on the exact bounded surface immediately before its one action (`click_input` for `uia-button`, `{ENTER}` on the identical composer object for `explicit-enter`). A recipe never degrades into the profile `send_mode`; a renamed, ambiguous, disabled, or moved control returns `send-recipe-hold` before any composer focus or write, and a click/Enter exception is `send-action-uncertain`, never a retryable hold.
+- The relay turns only a complete execution receipt into the durable 12-field `send_action` (`aep-send-action-execution-v1`): driver-proven mechanism, `action_count=1`, recipe digest and pre/post surface digests, plus relay-proven message digest, event id, workspace id and lease binding digest. `SEND_RECIPE_HOLD` is a retryable proven-pre-input state (`PROVEN_NOT_SENT` on the lease), and `AutoDriver` refuses to fall back to OCR typing or an urgent interject when a recipe is supplied.
+- Fix `route_calibration` normalization rejecting its own canonical output: an absent reference (normalized to `{}`) is accepted on a second pass, so recipe build/validate work on raw and normalized strict profiles alike. Whether a strict UIA3 route has a persisted calibration artifact remains enforced by the relay's `prefer_uia3` gate.
+- Add 15 tests covering read-only capture, one-click/one-Enter execution with evidence, pre-input holds, surface drift, ambiguity, CLI create success/failure, the lease-bound `send_action` receipt, and the no-fallback driver states. Regenerate `docs/coordination/skill-manifest.json` and `SKILL.md` (106 commands).
+
 ## 0.6.60 — Strict desktop send chain, Agent S probes, and the resident tray
 
 - Add `coordination.send_action_recipe`: a fail-closed attestation that names the composer control signature and exactly one irreversible action (`uia-button` or `explicit-enter`). `coord-desktop-acceptance --apply` now refuses to run without `--send-recipe-file`, and the acceptance envelope covers six evidence stages instead of five. Preview and readback-only paths are unchanged; existing `--apply` callers must supply a recipe.

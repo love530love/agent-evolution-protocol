@@ -2377,6 +2377,7 @@
             "plan",
             "probe",
             "register",
+            "send-recipe-create",
             "send-recipe-validate"
           ],
           "dest": "action",
@@ -2498,6 +2499,28 @@
             "--recipe-file"
           ],
           "help": "send-recipe-validate: strict, side-effect-free send-action recipe JSON",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "choices": [
+            "explicit-enter",
+            "uia-button"
+          ],
+          "dest": "mechanism",
+          "flags": [
+            "--mechanism"
+          ],
+          "help": "send-recipe-create: calibrated send primitive to seal",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "out",
+          "flags": [
+            "--out"
+          ],
+          "help": "send-recipe-create: write the created recipe JSON here",
           "kind": "option",
           "required": false
         },
@@ -7023,7 +7046,7 @@
     }
   ],
   "count": 106,
-  "digest": "sha256:e1f89afe9d59a765301908e8162efbeb433b545b119632a2e90418c87b8768a7",
+  "digest": "sha256:ef8c3db2bae682f341def783e691a4e5d31bcc6963d17bff099a1bd1ba17ed5b",
   "documented": 43,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
