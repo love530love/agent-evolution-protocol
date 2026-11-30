@@ -294,5 +294,78 @@ class AbandonedIsNotACeilingTests(unittest.TestCase):
         self.assertEqual(ack_protocol.verdict(order, events=[], now=NOW)["state"], "abandoned")
 
 
+class ObservedReplyTests(unittest.TestCase):
+    """A reply without the token is reported, never promoted to acceptance."""
+
+    def _sent(self, **extra):
+        return _order(state="DEPOSITED", attempts=[{"state": "MESSAGE_VISIBLE"}], **extra)
+
+    def test_a_tokenless_attributed_reply_is_observed_not_accepted(self):
+        value = ack_protocol.verdict(self._sent(), events=[_event("已开始处理，稍后给结果。")], now=NOW)
+        self.assertFalse(value["accepted"])
+        self.assertEqual(value["state"], "sent_unacked")
+        self.assertTrue(value["reply_observed"])
+        self.assertEqual(value["observation"], "OBSERVED_REPLY")
+        self.assertEqual(value["observed_count"], 1)
+        self.assertEqual(value["observed_replies"][0]["event"], "evt-1")
+        # The observation changes no guarantee: the supervisor still holds.
+        self.assertFalse(ack_protocol.may_advance(value))
+
+    def test_no_reply_at_all_is_not_reported_as_observed(self):
+        value = ack_protocol.verdict(self._sent(), events=[], now=NOW)
+        self.assertFalse(value["reply_observed"])
+        self.assertEqual(value["observation"], "")
+        self.assertEqual(value["observed_count"], 0)
+
+    def test_a_tokenless_line_from_another_session_is_not_observed(self):
+        value = ack_protocol.verdict(self._sent(), events=[_event("好的", session_id="9999")], now=NOW)
+        self.assertFalse(value["reply_observed"])
+
+    def test_a_tokenless_line_before_the_send_is_not_observed(self):
+        old = (NOW - timedelta(hours=2)).isoformat()
+        value = ack_protocol.verdict(
+            _order(created_at=NOW.isoformat(), state="DEPOSITED",
+                   attempts=[{"state": "MESSAGE_VISIBLE"}]),
+            events=[_event("旧消息", recorded_at=old)], now=NOW)
+        self.assertFalse(value["reply_observed"])
+
+    def test_a_tokenless_echo_of_our_own_body_is_not_observed(self):
+        # OCR dropped the token from our own message; without a token anchor the
+        # remaining text must still be recognised as the order's own body.
+        echo = "Please work on AEP-TASK-1. Reply with ."
+        value = ack_protocol.verdict(self._sent(), events=[_event(echo)], now=NOW)
+        self.assertFalse(value["reply_observed"])
+
+    def test_an_empty_event_delta_is_not_an_observed_reply(self):
+        for lines in ([], ["   "]):
+            event = _event("", event_id="evt-empty")
+            event["added_lines"] = lines
+            value = ack_protocol.verdict(self._sent(), events=[event], now=NOW)
+            self.assertFalse(value["reply_observed"], lines)
+
+    def test_user_system_and_outgoing_lines_are_not_observations(self):
+        for role, direction in (("user", "incoming"), ("system", "incoming"),
+                                ("assistant", "outgoing"), ("unknown", "unknown")):
+            value = ack_protocol.verdict(
+                self._sent(), events=[_event("随便说一句", role=role, direction=direction)], now=NOW)
+            self.assertFalse(value["reply_observed"], (role, direction))
+
+    def test_an_accepted_ack_and_an_observation_coexist(self):
+        events = [_event("收到，开始执行", event_id="evt-reply"),
+                  _event(f"done {TOKEN}", event_id="evt-token")]
+        value = ack_protocol.verdict(_order(), events=events, now=NOW)
+        self.assertTrue(value["accepted"])
+        self.assertTrue(value["reply_observed"])
+        self.assertEqual(value["observed_count"], 1)
+        # Token-bearing events are judged once, as ACK candidates, not twice.
+        self.assertEqual(value["observed_replies"][0]["event"], "evt-reply")
+
+    def test_the_observed_list_is_capped_but_the_count_is_honest(self):
+        events = [_event(f"进度 {index}", event_id=f"evt-{index}") for index in range(8)]
+        value = ack_protocol.verdict(self._sent(), events=events, now=NOW)
+        self.assertEqual(value["observed_count"], 8)
+        self.assertEqual(len(value["observed_replies"]), ack_protocol.OBSERVED_LIMIT)
+
+
 if __name__ == "__main__":
     unittest.main()

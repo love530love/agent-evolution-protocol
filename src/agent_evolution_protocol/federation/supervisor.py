@@ -473,7 +473,9 @@ def _ack_blocks(adapter, task_id, *, now=None, hold_limit_seconds=None):
     if value.get("delivery") == "unconfirmed":
         return {"verdict": "hold", "reason": "delivery_unconfirmed",
                 "state": value.get("state"), "order": value.get("order_id", ""),
-                "event_id": value.get("event_id", "")}
+                "event_id": value.get("event_id", ""),
+                "reply_observed": value.get("reply_observed") is True,
+                "observation": str(value.get("observation") or "")}
     if not value.get("sent"):
         return {"verdict": "clear", "reason": "not_sent", "state": value.get("state")}
     if ack_protocol.may_advance(value):
@@ -484,6 +486,11 @@ def _ack_blocks(adapter, task_id, *, now=None, hold_limit_seconds=None):
             "reason": value.get("reason") or "no_ack",
             "state": value.get("state"),
             "event_id": value.get("event_id", ""),
+            # Token-less attributed replies are surfaced, not counted: the hold
+            # still holds, but "the agent wrote something we could not match"
+            # is a different fact from "nothing came back at all".
+            "reply_observed": value.get("reply_observed") is True,
+            "observation": str(value.get("observation") or ""),
             # The order id, because the held row's ``task`` is the *workspace*
             # task id (``execute``) and the order's ``task`` field is whatever
             # the adapter was told to send -- different namespaces.  An alerting

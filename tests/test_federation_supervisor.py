@@ -758,5 +758,39 @@ class UnattendedStrictCompletionTests(unittest.TestCase):
                              completion_policy="optimistic")
 
 
+class _FakeAckAdapter:
+    def __init__(self, value):
+        self._value = value
+
+    def ack_verdict(self, task_id):
+        return self._value
+
+
+class HeldVerdictCarriesObservationTests(unittest.TestCase):
+    """A token-less reply is surfaced on the hold, never turned into a pass."""
+
+    def _value(self, **extra):
+        payload = {"schema": "aep-ack-verdict-v1", "state": "sent_unacked",
+                   "accepted": False, "sent": True, "delivery": "proven",
+                   "order_id": "ord-1", "event_id": "WAKE-evt-1",
+                   "sent_at": "", "reason": "no_timestamp"}
+        payload.update(extra)
+        return payload
+
+    def test_hold_reports_an_observed_reply_without_clearing(self):
+        row = supervisor._ack_blocks(
+            _FakeAckAdapter(self._value(reply_observed=True, observation="OBSERVED_REPLY")),
+            "execute")
+        self.assertEqual(row["verdict"], "hold")
+        self.assertIs(row["reply_observed"], True)
+        self.assertEqual(row["observation"], "OBSERVED_REPLY")
+
+    def test_no_observation_reports_false_and_empty(self):
+        row = supervisor._ack_blocks(_FakeAckAdapter(self._value()), "execute")
+        self.assertEqual(row["verdict"], "hold")
+        self.assertIs(row["reply_observed"], False)
+        self.assertEqual(row["observation"], "")
+
+
 if __name__ == "__main__":
     unittest.main()

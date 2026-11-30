@@ -35,6 +35,16 @@ stopped asking, and the record keeps both facts.  Keeping both means the verdict
 reports the reply *and* the sign-off while the order's own ``state`` stays
 ``ABANDONED`` -- a sign-off is not a cache entry that a later event invalidates,
 and treating it as one let a late ACK complete a task a human had closed.
+
+Replies that do not carry the token are *observed*, never accepted.  A screen
+capture or transcript readback may show that the target agent wrote something in
+the anchored session after our send without the exact ``AEP-ACK:<event_id>``
+line -- OCR drops characters, agents paraphrase, or the reply simply predates
+the token convention.  Surfacing "a reply exists but the token did not match"
+as ``reply_observed`` / ``observation: OBSERVED_REPLY`` gives an operator
+something to inspect instead of a bare "unacked"; it changes no state, satisfies
+no guard and never lets :func:`may_advance` pass.  The wire token itself is
+unchanged.
 """
 from __future__ import annotations
 
@@ -58,6 +68,14 @@ UNPROVEN_NOTE = "DELIVERY_UNPROVEN"
 #: timeout: a timeout is our patience expiring, this is someone signing off, and
 #: the two must not share a word or the guarantee becomes a schedule.
 ABANDONED_STATE = "ABANDONED"
+#: Observation label for an attributed reply that does not carry the token.
+#: An observation is evidence to inspect, not acceptance; the wire token stays
+#: ``AEP-ACK:<event_id>`` and only a token-bearing accepted reply advances work.
+OBSERVED_REPLY = "OBSERVED_REPLY"
+#: How many observed replies the verdict keeps in full.  The count is always
+#: reported, so a busy session cannot grow the receipt without bound while the
+#: operator still learns how many unconfirmed replies were seen.
+OBSERVED_LIMIT = 5
 
 #: Why a token-bearing event was not accepted.  Each one is a real failure mode,
 #: and keeping them apart is the difference between "no answer yet" and "the
@@ -288,6 +306,13 @@ def classify(event: dict[str, Any], *, token: str, session_id: str,
     return row
 
 
+def _joined(event: dict[str, Any]) -> str:
+    lines_list = event.get("added_lines") or []
+    if isinstance(lines_list, str):
+        lines_list = [lines_list]
+    return "\n".join(str(line) for line in lines_list)
+
+
 def verdict(order: dict[str, Any], *, events: list[dict[str, Any]],
             now: datetime | None = None) -> dict[str, Any]:
     """The single ACK judgement for one order.
@@ -296,6 +321,11 @@ def verdict(order: dict[str, Any], *, events: list[dict[str, Any]],
     else is consulted: a screen snapshot, a composer draft or a process that is
     still running cannot produce an ACK, and pretending otherwise is how "the
     window is focused" gets promoted to "the agent is working".
+
+    Token-less events still pass the same attribution guards and are reported as
+    ``observed_replies`` when they look like genuine replies in the anchored
+    session; ``reply_observed`` names that observation without touching
+    ``accepted``, ``state`` or :func:`may_advance`.
     """
     if not isinstance(order, dict):
         raise ValueError("order must be an object")
@@ -308,21 +338,33 @@ def verdict(order: dict[str, Any], *, events: list[dict[str, Any]],
     own_text = str(order.get("text", ""))
 
     candidates = []
+    observations = []
     for event in events or []:
         if not isinstance(event, dict):
-            continue
-        lines_list = event.get("added_lines") or []
-        if isinstance(lines_list, str):
-            lines_list = [lines_list]
-        joined = "\n".join(str(line) for line in lines_list)
-        if token not in joined:
             continue
         # Compare the full event delta, not only the token-bearing line: UIA/OCR
         # may split our multi-line prompt into several captured lines while the
         # ACK token appears on only one of them.
-        candidates.append(classify(event, token=token, session_id=session_id,
-                                   created_at=created_at, own_text=own_text,
-                                   line=joined))
+        joined = _joined(event)
+        if token in joined:
+            candidates.append(classify(event, token=token, session_id=session_id,
+                                       created_at=created_at, own_text=own_text,
+                                       line=joined))
+            continue
+        row = classify(event, token=token, session_id=session_id,
+                       created_at=created_at, own_text=own_text, line=joined)
+        if not row["accepted"]:
+            continue
+        if not joined.strip():
+            # An event with no text delta is not a reply; only real captured
+            # lines may count as an observation.
+            continue
+        # Without a token anchor nothing proves this line is not our own text
+        # echoed back with the token dropped by OCR, so the self-echo guard is
+        # applied here as well; a false "reply observed" is still a false fact.
+        if own_text and _is_own_text(joined, own_text, token):
+            continue
+        observations.append(row)
     accepted = [row for row in candidates if row["accepted"]]
     reached = delivery(order)
     signoff = abandoned(order)
@@ -368,6 +410,12 @@ def verdict(order: dict[str, Any], *, events: list[dict[str, Any]],
         "candidates": len(candidates),
         "rejected": rejected,
         "reason": "" if accepted else (rejected[0]["reason"] if rejected else ""),
+        # Observation, not acceptance: token-less replies are reported so an
+        # operator can look, and never counted toward the ACK guarantees.
+        "reply_observed": bool(observations),
+        "observation": OBSERVED_REPLY if observations else "",
+        "observed_count": len(observations),
+        "observed_replies": observations[:OBSERVED_LIMIT],
         "at": (now or datetime.now(timezone.utc)).isoformat(),
     }
 
