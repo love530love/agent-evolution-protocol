@@ -1024,6 +1024,16 @@ def coord_desktop(args: argparse.Namespace) -> None:
             profile = json.loads(args.profile_file.read_text(encoding="utf-8"))
             recipe = json.loads(args.recipe_file.read_text(encoding="utf-8"))
             result = send_action_recipe.validate(recipe, profile=profile)
+        elif args.action == "send-recipe-create":
+            if not args.profile_file or not args.mechanism:
+                raise ValueError("send-recipe-create requires --profile-file and --mechanism")
+            profile = ui_fallback.load_profile(args.profile_file)
+            result = uia3.capture_send_recipe(profile, mechanism=args.mechanism)
+            if result.get("status") == "RECIPE_CREATED" and args.out:
+                args.out.write_text(
+                    json.dumps(result["recipe"], ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8")
+                result["recipe_file"] = str(args.out)
         elif args.action == "register":
             if not args.profile_file:
                 raise ValueError("register requires --profile-file")
@@ -1062,6 +1072,8 @@ def coord_desktop(args: argparse.Namespace) -> None:
     if args.action == "agent-s-pin" and result["status"] not in {"PINNED", "PIN_EXISTS"}:
         raise SystemExit(2)
     if args.action == "send-recipe-validate" and result["status"] != "RECIPE_VALID":
+        raise SystemExit(2)
+    if args.action == "send-recipe-create" and result["status"] != "RECIPE_CREATED":
         raise SystemExit(2)
 
 
@@ -4219,6 +4231,7 @@ def build_parser() -> argparse.ArgumentParser:
             "register", "inventory", "probe", "capability-probe", "plan",
             "export-config", "agent-s-inspect", "agent-s-probe", "agent-s-pin",
             "agent-s-pin-status", "agent-s-pinned-probe", "send-recipe-validate",
+            "send-recipe-create",
         ),
         help="capability-probe is read-only: it never focuses, types, clicks, or sends",
     )
@@ -4240,6 +4253,10 @@ def build_parser() -> argparse.ArgumentParser:
                          help="agent-s-probe: digest printed by agent-s-inspect; --apply refuses an unpinned or changed PcTools script")
     desktop.add_argument("--recipe-file", type=Path,
                          help="send-recipe-validate: strict, side-effect-free send-action recipe JSON")
+    desktop.add_argument("--mechanism", choices=sorted(send_action_recipe.MECHANISMS),
+                         help="send-recipe-create: calibrated send primitive to seal")
+    desktop.add_argument("--out", type=Path,
+                         help="send-recipe-create: write the created recipe JSON here")
     desktop.add_argument("--apply", action="store_true",
                          help="Agent S apps probes only: run a read-only snapshot; never focuses, types, clicks, or sends")
     desktop.set_defaults(func=coord_desktop)

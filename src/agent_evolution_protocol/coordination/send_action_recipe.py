@@ -12,12 +12,14 @@ only a prerequisite -- never a delivery claim.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import math
 import re
 from typing import Any
 
+from . import session_attestation
 from . import ui_fallback
 
 
@@ -164,6 +166,41 @@ def _validated_recipe(recipe: object, profile: dict[str, Any]) -> dict[str, Any]
         raise ValueError("recipe_sha256 does not match the recipe contents")
     value["recipe_sha256"] = expected
     return value
+
+
+def build(profile: dict[str, Any], *, mechanism: str, surface: object,
+          control: object, calibrated_at: str = "") -> dict[str, Any]:
+    """Seal one read-only observation into a recipe.
+
+    The caller must have observed ``surface`` and ``control`` without typing,
+    clicking, focusing, or sending.  This function only validates, hashes, and
+    writes the JSON contract; it never touches a client.
+    """
+    normalized = ui_fallback.normalise_profile(dict(profile))
+    binding = profile_binding(normalized)
+    if mechanism not in MECHANISMS:
+        raise ValueError("recipe mechanism must be uia-button or explicit-enter")
+    record: dict[str, Any] = {
+        "schema": SCHEMA,
+        "agent": binding["agent"],
+        "workspace_id": binding["workspace_id"],
+        "session_marker": binding["session_marker"],
+        "session_provider": binding["session_provider"],
+        "profile_sha256": binding["profile_sha256"],
+        "route_calibration_sha256": binding["route_calibration_sha256"],
+        "surface_sha256": session_attestation.surface_digest(surface),
+        "mechanism": mechanism,
+        "send_once": True,
+        "calibrated_at": calibrated_at or datetime.now(timezone.utc).isoformat(),
+    }
+    if mechanism == "uia-button":
+        record["button"] = _control(control, expected_type="Button", label="button")
+    else:
+        record["key"] = "ENTER"
+        record["composer"] = _control(control, expected_type="Edit", label="composer")
+    record["recipe_sha256"] = _digest(record)
+    _validated_recipe(record, normalized)
+    return record
 
 
 def validate(recipe: object, *, profile: dict[str, Any]) -> dict[str, Any]:

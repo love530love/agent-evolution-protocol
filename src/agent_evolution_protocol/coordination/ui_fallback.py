@@ -132,10 +132,11 @@ def _normalise_route_calibration(value, *, proof: dict[str, dict[str, float]]) -
     geometry or adopts a newer client surface.
     """
     # ``normalise_profile`` represents an absent optional reference as {}, so
-    # accept that canonical non-strict form on a second normalization pass.
-    # A strict profile always has four proof regions and must still supply the
-    # complete immutable reference below.
-    if value in (None, "") or (value == {} and not proof):
+    # accept that canonical empty form on a second normalization pass.  A
+    # supplied reference is still fully validated; proving that a strict UIA3
+    # route has a persisted calibration belongs to the relay's prefer_uia3
+    # gate, not to profile normalization.
+    if value in (None, "") or value == {}:
         return {}
     if not isinstance(value, dict):
         raise ValueError("route_calibration must be an object")
@@ -693,6 +694,7 @@ def _preinput_receipt_retryable(existing: dict) -> bool:
         "SESSION_ATTESTATION_REQUIRED",
         "EXECUTOR_TOO_LOW", "ROUTE_REGION_UNUSABLE", "ROUTE_UNSUPPORTED_BY_DRIVER",
         "COMPOSER_NOT_CONFIRMED", "SEND_RECIPE_UNSUPPORTED",
+        "SEND_RECIPE_HOLD",
     }:
         return True
     if existing.get("state") != "SEND_UNCERTAIN":
@@ -1467,6 +1469,21 @@ def _run_impl(profile: dict, message: str, *, event_id: str, receipt_path: Path,
                             session_binding_evidence=session_binding_evidence)
             _atomic(receipt_path, state)
             return state
+        if sent.get("status") == "send-recipe-hold":
+            # The calibrated control could not be re-attested on the exact
+            # live surface, or it was no longer actionable.  No send control
+            # was invoked, so this stays a proven pre-input hold: the text may
+            # sit in the composer, but nothing can have reached the target.
+            state.update(state="SEND_RECIPE_HOLD",
+                         reason=str(sent.get("reason") or "SEND_RECIPE_NOT_ATTESTED"),
+                         send_report=sent)
+            if lease is not None:
+                lease.write(event_id=event_id, request_sha256=lease_request_sha256,
+                            state="PROVEN_NOT_SENT", receipt_file=str(receipt_path),
+                            transport_provider=transport_provider,
+                            session_binding_evidence=session_binding_evidence)
+            _atomic(receipt_path, state)
+            return state
         if sent.get("status") == "composer-not-confirmed":
             # The adapter refuses to press Enter when it cannot see the message
             # in the window, so this is a *proven* pre-input failure: nothing
@@ -1545,6 +1562,36 @@ def _run_impl(profile: dict, message: str, *, event_id: str, receipt_path: Path,
                             session_binding_evidence=session_binding_evidence)
             _atomic(receipt_path, state)
             return state
+        if send_recipe is not None and lease is not None:
+            # The driver proves which primitive it executed on which surface;
+            # the relay proves for which original message, event and lease.
+            # Only a complete, matching execution receipt becomes the one
+            # durable ``send_action`` record the acceptance envelope validates.
+            evidence = sent.get("send_action_evidence")
+            recipe_mechanism = str(send_recipe.get("mechanism") or "")
+            recipe_sha = str(send_recipe.get("recipe_sha256") or "")
+            if (recipe_mechanism in {"uia-button", "explicit-enter"} and recipe_sha
+                    and isinstance(evidence, dict) and evidence.get("executed") is True
+                    and not isinstance(evidence.get("action_count"), bool)
+                    and evidence.get("action_count") == 1
+                    and evidence.get("mechanism") == recipe_mechanism
+                    and evidence.get("recipe_sha256") == recipe_sha
+                    and str(evidence.get("pre_surface_sha256") or "")
+                    and str(evidence.get("post_surface_sha256") or "")):
+                state["send_action"] = {
+                    "schema": "aep-send-action-execution-v1",
+                    "executed": True,
+                    "input_submitted": True,
+                    "action_count": 1,
+                    "mechanism": recipe_mechanism,
+                    "message_sha256": "sha256:" + sha256(message.encode("utf-8")).hexdigest(),
+                    "recipe_sha256": recipe_sha,
+                    "pre_surface_sha256": evidence["pre_surface_sha256"],
+                    "post_surface_sha256": evidence["post_surface_sha256"],
+                    "event_id": event_id,
+                    "workspace_id": str(lease.binding.get("workspace_id") or ""),
+                    "lease_binding_sha256": "sha256:" + session_lease.digest(lease.binding),
+                }
         # A visible message is delivered whether or not the reply arrives.
         # Leaving task_delivered at its initial False made a delivered message
         # read as undelivered, which is the same false negative that invites a

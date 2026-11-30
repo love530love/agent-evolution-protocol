@@ -509,6 +509,173 @@ class DeliverTests(unittest.TestCase):
             self.assertEqual(composer.keys, [])
 
 
+class RecipeDeliverTests(unittest.TestCase):
+    """The calibrated chain: capture, attest, one action, execution evidence."""
+
+    @staticmethod
+    def profile():
+        return _profile(
+            transport="uia",
+            workspace_id="ws-tests",
+            session_provider="uia",
+            require_strict_session_attestation=True,
+            send_mode="button",
+            session_proof=StrictSessionProofTests.profile()["session_proof"],
+        )
+
+    @staticmethod
+    def elements(button_name="Send"):
+        header = FakeElement(control_type="Text", name="Task chat",
+                             rect=FakeRect(420, 45, 700, 80))
+        model = FakeElement(control_type="Button", name="Model",
+                            rect=FakeRect(950, 45, 1100, 80))
+        composer = FakeElement(control_type="Edit", name="composer",
+                               rect=FakeRect(420, 800, 1100, 870))
+        button = FakeElement(control_type="Button", name=button_name,
+                             rect=FakeRect(1120, 800, 1200, 880))
+        return FakeWindow([header, model, composer, button]), composer, button
+
+    @staticmethod
+    def capture(driver, profile, window, mechanism):
+        with patch.object(driver, "find_window", return_value=(window, {"handle": 77})), \
+                patch.object(uia3.process_info, "image_path", return_value=profile["exe"]):
+            return driver.recipe_capture(profile, mechanism=mechanism)
+
+    def test_capture_is_read_only_and_seals_a_verifiable_recipe(self):
+        profile = self.profile()
+        window, composer, button = self.elements()
+        driver = uia3.Uia3Driver(min_elements=1)
+        result = self.capture(driver, profile, window, "uia-button")
+        self.assertEqual(result["status"], "RECIPE_CREATED")
+        self.assertFalse(result["desktop_input_performed"])
+        self.assertFalse(result["message_visible"])
+        self.assertEqual(composer.keys, [])
+        self.assertEqual(composer.focused, 0)
+        self.assertEqual(button.clicks, 0)
+        recipe = result["recipe"]
+        self.assertEqual(recipe["mechanism"], "uia-button")
+        self.assertEqual(recipe["button"]["name"], "Send")
+        self.assertTrue(recipe["surface_sha256"].startswith("sha256:"))
+
+    def test_recipe_button_delivery_runs_exactly_one_click_and_records_evidence(self):
+        profile = self.profile()
+        window, composer, button = self.elements()
+        driver = uia3.Uia3Driver(min_elements=1)
+        captured = self.capture(driver, profile, window, "uia-button")
+        self.assertEqual(captured["status"], "RECIPE_CREATED")
+
+        def submit():
+            button.clicks += 1
+            composer.value = ""
+
+        button.click_input = submit
+        with patch.object(driver, "find_window", return_value=(window, {"handle": 77})), \
+                patch.object(uia3.process_info, "image_path", return_value=profile["exe"]), \
+                patch.object(driver, "capture", return_value="conversation EVT-ABCDEFG"), \
+                patch.object(uia3.time, "sleep"):
+            result = driver.deliver(profile, "body EVT-ABCDEFG", "EVT-ABCDEFG",
+                                    expected_surface=captured["surface"],
+                                    send_recipe=captured["recipe"])
+        self.assertEqual(result["status"], "message-visible")
+        self.assertTrue(result["task_delivered"])
+        self.assertEqual(button.clicks, 1)
+        self.assertEqual(composer.keys, [])
+        evidence = result["send_action_evidence"]
+        self.assertEqual(evidence["mechanism"], "uia-button")
+        self.assertEqual(evidence["action_count"], 1)
+        self.assertEqual(evidence["recipe_sha256"], captured["recipe"]["recipe_sha256"])
+        self.assertEqual(evidence["pre_surface_sha256"], captured["recipe"]["surface_sha256"])
+        self.assertTrue(evidence["post_surface_sha256"].startswith("sha256:"))
+
+    def test_explicit_enter_recipe_sends_the_calibrated_composer_only(self):
+        profile = self.profile()
+        window, composer, button = self.elements()
+        driver = uia3.Uia3Driver(min_elements=1)
+        captured = self.capture(driver, profile, window, "explicit-enter")
+        self.assertEqual(captured["status"], "RECIPE_CREATED")
+        self.assertEqual(captured["recipe"]["mechanism"], "explicit-enter")
+        with patch.object(driver, "find_window", return_value=(window, {"handle": 77})), \
+                patch.object(uia3.process_info, "image_path", return_value=profile["exe"]), \
+                patch.object(driver, "capture", return_value="conversation EVT-ABCDEFG"), \
+                patch.object(uia3.time, "sleep"):
+            result = driver.deliver(profile, "body EVT-ABCDEFG", "EVT-ABCDEFG",
+                                    expected_surface=captured["surface"],
+                                    send_recipe=captured["recipe"])
+        self.assertEqual(result["status"], "message-visible")
+        self.assertEqual(composer.keys, ["{ENTER}"])
+        self.assertEqual(button.clicks, 0)
+        self.assertEqual(result["send_action_evidence"]["mechanism"], "explicit-enter")
+
+    def test_a_button_recipe_without_its_button_holds_before_any_typing(self):
+        profile = self.profile()
+        window, composer, button = self.elements()
+        driver = uia3.Uia3Driver(min_elements=1)
+        captured = self.capture(driver, profile, window, "uia-button")
+        renamed, renamed_composer, _renamed_button = self.elements(button_name="Send it")
+        with patch.object(driver, "find_window", return_value=(renamed, {"handle": 77})), \
+                patch.object(uia3.process_info, "image_path", return_value=profile["exe"]):
+            result = driver.deliver(profile, "body EVT-ABCDEFG", "EVT-ABCDEFG",
+                                    expected_surface=captured["surface"],
+                                    send_recipe=captured["recipe"])
+        self.assertEqual(result["status"], "send-recipe-hold")
+        self.assertEqual(result["reason"], "CONTROL_NOT_UNIQUE")
+        # The hold happened before composer focus and before any write, and it
+        # never degrades into the profile's Enter mode.
+        self.assertEqual(renamed_composer.focused, 0)
+        self.assertEqual(renamed_composer.keys, [])
+        self.assertEqual(renamed_composer.value, "")
+        self.assertNotIn("send_action_evidence", result)
+
+    def test_a_drifted_surface_holds_even_when_the_control_still_matches(self):
+        profile = self.profile()
+        window, _composer, _button = self.elements()
+        driver = uia3.Uia3Driver(min_elements=1)
+        captured = self.capture(driver, profile, window, "uia-button")
+        moved = FakeWindow([FakeElement(control_type="Text", name="Task chat",
+                                        rect=FakeRect(420, 45, 700, 80)),
+                            FakeElement(control_type="Button", name="Model",
+                                        rect=FakeRect(950, 45, 1100, 80)),
+                            FakeElement(control_type="Edit", name="composer",
+                                        rect=FakeRect(420, 800, 1100, 870)),
+                            FakeElement(control_type="Button", name="Send",
+                                        rect=FakeRect(1120, 800, 1200, 880))],
+                           title="Another client")
+        with patch.object(driver, "find_window", return_value=(moved, {"handle": 77})), \
+                patch.object(uia3.process_info, "image_path", return_value=profile["exe"]):
+            result = driver.deliver(profile, "body EVT-ABCDEFG", "EVT-ABCDEFG",
+                                    expected_surface=captured["surface"],
+                                    send_recipe=captured["recipe"])
+        self.assertEqual(result["status"], "attestation-surface-changed")
+
+    def test_capture_refuses_an_ambiguous_send_button(self):
+        profile = self.profile()
+        window, _composer, _button = self.elements()
+        window._elements.append(FakeElement(control_type="Button", name="发送",
+                                            rect=FakeRect(1120, 700, 1200, 780)))
+        driver = uia3.Uia3Driver(min_elements=1)
+        result = self.capture(driver, profile, window, "uia-button")
+        self.assertEqual(result["status"], "RECIPE_NOT_CREATED")
+        self.assertEqual(result["reason"], "BUTTON_AMBIGUOUS")
+
+    def test_capture_without_strict_proof_regions_is_refused(self):
+        profile = _profile(transport="uia", workspace_id="ws-tests",
+                           require_strict_session_attestation=True)
+        profile["session_proof"] = {}
+        window, _composer, _button = self.elements()
+        driver = uia3.Uia3Driver(min_elements=1)
+        result = self.capture(driver, profile, window, "uia-button")
+        self.assertEqual(result["status"], "RECIPE_NOT_CREATED")
+
+    def test_recipe_without_an_attested_surface_holds_before_locating_a_window(self):
+        driver = uia3.Uia3Driver(min_elements=1)
+        with patch.object(driver, "find_window") as locate:
+            result = driver.deliver(_profile(), "body EVT-ABCDEFG", "EVT-ABCDEFG",
+                                    send_recipe={"schema": "placeholder"})
+        self.assertEqual(result["status"], "send-recipe-hold")
+        self.assertEqual(result["reason"], "RECIPE_REQUIRES_ATTESTED_SURFACE")
+        locate.assert_not_called()
+
+
 class FallbackDriver:
     """Minimal stand-in for the OCR adapter."""
 
@@ -590,6 +757,28 @@ class AutoDriverTests(unittest.TestCase):
         self.assertEqual(result["status"], "attestation-surface-changed")
         self.assertEqual(result["reason"], "ATTESTATION_UIA3_DELIVERY_UNAVAILABLE")
         self.assertNotIn("deliver", fallback.calls)
+
+    def test_recipe_without_a_tree_holds_instead_of_ocr_fallback(self):
+        fallback = FallbackDriver()
+        driver = uia3.AutoDriver(fallback=fallback)
+        recipe = {"schema": "aep-send-action-recipe-v1", "mechanism": "uia-button",
+                  "recipe_sha256": "sha256:" + "2" * 64, "send_once": True}
+        with patch.object(driver.uia3, "has_tree", return_value=False):
+            result = driver.deliver(_profile(prefer_uia3=True), "m", "EVT-1",
+                                    expected_surface={"kind": "desktop-uia3"},
+                                    send_recipe=recipe)
+        self.assertEqual(result["status"], "send-recipe-hold")
+        self.assertEqual(result["reason"], "SEND_RECIPE_REQUIRES_UIA3_TREE")
+        self.assertEqual(fallback.calls, [])
+
+    def test_recipe_never_authorizes_an_urgent_interject(self):
+        fallback = FallbackDriver()
+        driver = uia3.AutoDriver(fallback=fallback)
+        result = driver.deliver(_profile(prefer_uia3=True), "m", "EVT-1", urgent=True,
+                                send_recipe={"schema": "aep-send-action-recipe-v1"})
+        self.assertEqual(result["status"], "send-recipe-hold")
+        self.assertEqual(result["reason"], "SEND_RECIPE_URGENT_UNSUPPORTED")
+        self.assertEqual(fallback.calls, [])
 
     def test_busy_detection_is_overlaid_from_pixels(self):
         # The busy indicator is an animation with no accessible name; if the

@@ -5,6 +5,7 @@ import json
 
 from agent_evolution_protocol import cli
 from agent_evolution_protocol.coordination import send_action_recipe as recipe
+from agent_evolution_protocol.coordination import session_attestation
 
 
 SESSION_PROOF = {
@@ -45,6 +46,17 @@ BUTTON = {
     "name": "发送",
     "class_name": "Button",
     "normalized_bounds": {"left": 0.90, "top": 0.88, "right": 0.96, "bottom": 0.97},
+}
+
+
+SURFACE_REF = {
+    "kind": "desktop-uia3",
+    "pid": 4321,
+    "title": "Qoder CN",
+    "actual_exe": "D:\\Programs\\QoderCN\\QoderCN.exe",
+    "path_match_mode": "exact",
+    "path_policy_digest": "",
+    "target_id": "hwnd:77|runtime:42.77",
 }
 
 
@@ -175,6 +187,71 @@ def test_non_strict_profile_cannot_create_a_recipe_contract():
         assert "strict original-session" in str(exc)
     else:
         raise AssertionError("unexpected non-strict binding")
+
+
+def test_build_seals_a_recipe_from_a_read_only_observation():
+    built = recipe.build(PROFILE, mechanism="uia-button", surface=SURFACE_REF, control=BUTTON)
+    result = recipe.validate(built, profile=PROFILE)
+    assert result["status"] == "RECIPE_VALID"
+    assert built["surface_sha256"] == session_attestation.surface_digest(SURFACE_REF)
+    assert built["button"]["name"] == "发送"
+    attested = recipe.attest(built, profile=PROFILE,
+                             observed_surface_sha256=built["surface_sha256"],
+                             controls=[BUTTON])
+    assert attested["status"] == "RECIPE_ATTESTED"
+    assert attested["action_performed"] is False
+
+
+def test_cli_create_writes_the_sealed_recipe_without_touching_a_client(tmp_path, monkeypatch, capsys):
+    profile_path = tmp_path / "qoder_cn.json"
+    out_path = tmp_path / "send-recipe.json"
+    profile_path.write_text(json.dumps(PROFILE), encoding="utf-8")
+    sealed = _button_recipe()
+    calls = []
+
+    def fake_capture(profile, *, mechanism):
+        calls.append((profile["agent"], mechanism))
+        return {"status": "RECIPE_CREATED", "recipe": sealed,
+                "desktop_input_performed": False}
+
+    monkeypatch.setattr(cli.uia3, "capture_send_recipe", fake_capture)
+    args = cli.build_parser().parse_args([
+        "--coord-root", str(tmp_path / "coordination"), "coord-desktop", "send-recipe-create",
+        "--profile-file", str(profile_path), "--mechanism", "uia-button",
+        "--out", str(out_path),
+    ])
+    assert args.func(args) is None
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "RECIPE_CREATED"
+    assert result["recipe_file"] == str(out_path)
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert written["recipe_sha256"] == sealed["recipe_sha256"]
+    assert calls == [("qoder_cn", "uia-button")]
+    assert not (tmp_path / "coordination").exists()
+
+
+def test_cli_create_exits_nonzero_and_writes_nothing_without_a_recipe(tmp_path, monkeypatch, capsys):
+    profile_path = tmp_path / "qoder_cn.json"
+    out_path = tmp_path / "send-recipe.json"
+    profile_path.write_text(json.dumps(PROFILE), encoding="utf-8")
+    monkeypatch.setattr(cli.uia3, "capture_send_recipe",
+                        lambda profile, *, mechanism: {"status": "RECIPE_NOT_CREATED",
+                                                       "reason": "BUTTON_NOT_FOUND",
+                                                       "desktop_input_performed": False})
+    args = cli.build_parser().parse_args([
+        "--coord-root", str(tmp_path / "coordination"), "coord-desktop", "send-recipe-create",
+        "--profile-file", str(profile_path), "--mechanism", "uia-button",
+        "--out", str(out_path),
+    ])
+    try:
+        args.func(args)
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("unexpected recipe-create success")
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "RECIPE_NOT_CREATED"
+    assert not out_path.exists()
 
 
 def test_cli_validates_recipe_without_constructing_or_touching_a_desktop_driver(tmp_path, capsys):

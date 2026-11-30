@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -6,6 +7,7 @@ from unittest.mock import patch
 
 from agent_evolution_protocol.coordination import ui_fallback as ui
 from agent_evolution_protocol.coordination import session_fingerprint
+from agent_evolution_protocol.coordination import session_lease
 from agent_evolution_protocol.coordination import vision_grounding
 from agent_evolution_protocol.coordination import wake_daemon
 
@@ -136,6 +138,30 @@ class RecipeDriver(FakeDriver):
                                expected_surface=expected_surface)
 
 
+class RecipeEvidenceDriver(RecipeDriver):
+    """Recipe-aware double that also reports one executed send action."""
+
+    def __init__(self, *, recipe, **kwargs):
+        super().__init__(**kwargs)
+        self.recipe = recipe
+
+    def deliver(self, profile, message, event_id, *, urgent=False, composer_ratios=None,
+                expected_surface=None, send_recipe=None):
+        result = super().deliver(profile, message, event_id, urgent=urgent,
+                                 composer_ratios=composer_ratios,
+                                 expected_surface=expected_surface,
+                                 send_recipe=send_recipe)
+        result["send_action_evidence"] = {
+            "mechanism": self.recipe["mechanism"],
+            "recipe_sha256": self.recipe["recipe_sha256"],
+            "executed": True,
+            "action_count": 1,
+            "pre_surface_sha256": "sha256:" + "a" * 64,
+            "post_surface_sha256": "sha256:" + "b" * 64,
+        }
+        return result
+
+
 class UiFallbackTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
@@ -236,6 +262,47 @@ class UiFallbackTests(unittest.TestCase):
         self.assertFalse(proof["delivery_proven"])
         self.assertTrue(Path(proof["attestation_path"]).is_file())
         self.assertTrue(Path(proof["evidence_path"]).is_file())
+
+    def test_a_calibrated_send_becomes_one_lease_bound_send_action_record(self):
+        profile = self.strict_profile()
+        self.record_strict_fingerprint(profile)
+        recipe = {"schema": "aep-send-action-recipe-v1", "mechanism": "uia-button",
+                  "recipe_sha256": "sha256:" + "2" * 64, "send_once": True}
+        driver = RecipeEvidenceDriver(recipe=recipe, attestation=self.strict_attestation)
+        result = ui.run(profile, "Analyze the error", event_id="EVT-STRICT-RECIPE",
+                        receipt_path=self.receipt, lock_path=self.lock,
+                        driver=driver, poll_seconds=0.1, send_recipe=recipe)
+        self.assertEqual(result["state"], "AGENT_REPLY_VERIFIED")
+        record = result["send_action"]
+        self.assertEqual(record["schema"], "aep-send-action-execution-v1")
+        self.assertTrue(record["executed"])
+        self.assertTrue(record["input_submitted"])
+        self.assertEqual(record["action_count"], 1)
+        self.assertEqual(record["mechanism"], "uia-button")
+        self.assertEqual(record["message_sha256"],
+                         "sha256:" + sha256(b"Analyze the error").hexdigest())
+        self.assertEqual(record["event_id"], "EVT-STRICT-RECIPE")
+        self.assertEqual(record["recipe_sha256"], recipe["recipe_sha256"])
+        self.assertEqual(record["pre_surface_sha256"], "sha256:" + "a" * 64)
+        self.assertEqual(record["post_surface_sha256"], "sha256:" + "b" * 64)
+        binding = session_lease.binding(
+            workspace_id=str(self.folder.resolve()), provider="uia",
+            target_agent=profile["agent"], session_id=profile["session_marker"])
+        self.assertEqual(record["workspace_id"], binding["workspace_id"])
+        self.assertEqual(record["lease_binding_sha256"],
+                         "sha256:" + session_lease.digest(binding))
+
+    def test_a_recipe_hold_never_becomes_a_send_action_or_delivery_claim(self):
+        recipe = {"schema": "aep-send-action-recipe-v1", "mechanism": "uia-button",
+                  "recipe_sha256": "sha256:" + "2" * 64, "send_once": True}
+        driver = RecipeEvidenceDriver(recipe=recipe, send_status="send-recipe-hold")
+        result = self.run_relay(driver, send_recipe=recipe)
+        self.assertEqual(result["state"], "SEND_RECIPE_HOLD")
+        self.assertEqual(result["reason"], "SEND_RECIPE_NOT_ATTESTED")
+        self.assertFalse(result["task_delivered"])
+        self.assertTrue(ui._preinput_receipt_retryable(result))
+        self.assertEqual(result["send_report"]["status"], "send-recipe-hold")
+        self.assertNotIn("send_action", result)
 
     def test_strict_attestation_bounds_the_composer_when_the_full_tree_is_ambiguous(self):
         profile = self.strict_profile()

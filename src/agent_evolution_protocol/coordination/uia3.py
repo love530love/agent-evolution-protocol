@@ -27,6 +27,7 @@ profile that can silently go stale.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import os
 import subprocess
 import time
@@ -51,6 +52,7 @@ BUSY_EXACT = {"stop", "stop response", "stop generating", "停止", "停止生�
 READY_PATTERNS = ("发送", "send", "submit")
 
 EDITABLE_TYPES = {"Edit", "Document"}
+SEND_BUTTON_NAMES = {"send", "发送", "submit"}
 
 
 def available() -> bool:
@@ -596,8 +598,18 @@ class Uia3Driver:
 
     def deliver(self, profile: dict, message: str, event_id: str, *, urgent: bool = False,
                 composer_ratios: tuple[float, float] | None = None,
-                expected_surface: dict | None = None) -> dict:
-        """Type through the tree, verify it, then use the explicit send route."""
+                expected_surface: dict | None = None,
+                send_recipe: dict | None = None) -> dict:
+        """Type through the tree, verify it, then use the explicit send route.
+
+        With ``send_recipe`` the submission is bound to that calibration: the
+        exact recipe control must be re-attested on the current surface
+        immediately before the one action, the mechanism comes only from the
+        recipe, and no profile ``send_mode`` fallback (Enter vs button) exists.
+        """
+        if send_recipe is not None and expected_surface is None:
+            return {"status": "send-recipe-hold", "task_delivered": False,
+                    "reason": "RECIPE_REQUIRES_ATTESTED_SURFACE", "client": "uia3"}
         wrapper, info = self.find_window(profile)
         if wrapper is None:
             return {"status": "NO_WINDOW", "task_delivered": False, **info}
@@ -630,6 +642,15 @@ class Uia3Driver:
             return {"status": "NO_INPUT_CONTROL", "task_delivered": False,
                     "element_count": len(list(wrapper.descendants())), "client": "uia3"}
         composer = candidates[0]
+        if send_recipe is not None:
+            # Fail before any write when the recipe cannot be matched to this
+            # exact surface and control.  Nothing typed here is recoverable by
+            # a retry of the same event id.
+            pre_probe, _inventory = self._recipe_probe(profile, send_recipe, wrapper, info)
+            if pre_probe.get("status") != "RECIPE_ATTESTED":
+                return {"status": "send-recipe-hold", "task_delivered": False,
+                        "reason": str(pre_probe.get("reason") or "RECIPE_NOT_ATTESTED"),
+                        "recipe": pre_probe, "client": "uia3"}
         if expected_surface is not None:
             # The same HWND can retain its identity while its active chat pane
             # changes.  Focus the exact bounded composer, then re-read bounded
@@ -655,11 +676,22 @@ class Uia3Driver:
             return {"status": "input-not-confirmed", "task_delivered": False,
                     "write_method": write_method, "client": "uia3",
                     "typed_preview": self._value(composer)[:200]}
-        send_method, send_reason = self._send(composer, profile, wrapper=wrapper)
-        if not send_method:
-            return {"status": "send-control-not-found", "task_delivered": False,
-                    "write_method": write_method, "send_reason": send_reason,
-                    "client": "uia3"}
+        send_evidence: dict | None = None
+        if send_recipe is not None:
+            action = self._recipe_action(profile, send_recipe, wrapper, info, composer)
+            if not action.get("ok"):
+                return {"status": str(action.get("status") or "send-recipe-hold"),
+                        "task_delivered": False, "write_method": write_method,
+                        "reason": str(action.get("reason") or ""),
+                        "recipe": action.get("recipe", {}), "client": "uia3"}
+            send_method = action["send_method"]
+            send_evidence = action["evidence"]
+        else:
+            send_method, send_reason = self._send(composer, profile, wrapper=wrapper)
+            if not send_method:
+                return {"status": "send-control-not-found", "task_delivered": False,
+                        "write_method": write_method, "send_reason": send_reason,
+                        "client": "uia3"}
         # A read-back window, not a reply window: this only has to prove the
         # message left the composer and landed in the conversation.
         deadline = time.monotonic() + float(profile.get("readback_timeout_seconds", 10) or 10)
@@ -673,7 +705,7 @@ class Uia3Driver:
             if event_id in text and event_id not in self._value(composer):
                 visible = True
                 break
-        return {
+        result = {
             "status": "message-visible" if visible else "submitted-unconfirmed",
             "task_delivered": visible,
             "write_method": write_method,
@@ -682,6 +714,9 @@ class Uia3Driver:
             "event_id_visible": event_id in text,
             "client": "uia3",
         }
+        if send_evidence is not None and send_evidence.get("post_surface_sha256"):
+            result["send_action_evidence"] = send_evidence
+        return result
 
     # -- internals --------------------------------------------------------
     @staticmethod
@@ -840,19 +875,7 @@ class Uia3Driver:
         if mode == "button":
             if wrapper is None:
                 return "", "BUTTON_SURFACE_UNAVAILABLE"
-            candidates = []
-            for element in wrapper.descendants():
-                try:
-                    info = element.element_info
-                    name = (info.name or "").strip()
-                    ctype = info.control_type or ""
-                    enabled = bool(info.enabled)
-                    visible = element.is_visible()
-                except Exception:  # noqa: BLE001
-                    continue
-                if (ctype == "Button" and enabled and visible is not False
-                        and name.casefold() in {"send", "发送", "submit"}):
-                    candidates.append(element)
+            candidates = self._send_button_candidates(wrapper)
             if not candidates:
                 return "", "BUTTON_NOT_FOUND"
             if len(candidates) != 1:
@@ -869,6 +892,205 @@ class Uia3Driver:
             return "uia3-enter", ""
         except Exception:  # noqa: BLE001
             return "", "ENTER_SEND_FAILED"
+
+    @staticmethod
+    def _send_button_candidates(wrapper) -> list[Any]:
+        candidates: list[Any] = []
+        for element in wrapper.descendants():
+            try:
+                info = element.element_info
+                name = (info.name or "").strip()
+                ctype = info.control_type or ""
+                enabled = bool(info.enabled)
+                visible = element.is_visible()
+            except Exception:  # noqa: BLE001
+                continue
+            if (ctype == "Button" and enabled and visible is not False
+                    and name.casefold() in SEND_BUTTON_NAMES):
+                candidates.append(element)
+        return candidates
+
+    # -- calibrated send recipe -------------------------------------------
+    def _normalized_control(self, wrapper, element) -> dict | None:
+        """Describe one control in the recipe's exact five-field shape."""
+        try:
+            outer = wrapper.rectangle()
+            info = element.element_info
+            rect = element.rectangle()
+        except Exception:  # noqa: BLE001
+            return None
+        width = float(outer.width())
+        height = float(outer.height())
+        if width <= 0 or height <= 0:
+            return None
+        return {
+            "automation_id": str(info.automation_id or ""),
+            "control_type": str(info.control_type or ""),
+            "name": str(info.name or ""),
+            "class_name": str(info.class_name or ""),
+            "normalized_bounds": {
+                "left": round((float(rect.left) - float(outer.left)) / width, 6),
+                "top": round((float(rect.top) - float(outer.top)) / height, 6),
+                "right": round((float(rect.right) - float(outer.left)) / width, 6),
+                "bottom": round((float(rect.bottom) - float(outer.top)) / height, 6),
+            },
+        }
+
+    def _control_inventory(self, wrapper) -> list[tuple[dict, Any]]:
+        """Every live Button/Edit with geometry, paired with its element."""
+        inventory: list[tuple[dict, Any]] = []
+        for element in wrapper.descendants():
+            try:
+                if str(element.element_info.control_type or "") not in {"Button", "Edit"}:
+                    continue
+            except Exception:  # noqa: BLE001 - a stale node is simply not inventory
+                continue
+            control = self._normalized_control(wrapper, element)
+            if control is not None:
+                inventory.append((control, element))
+        return inventory
+
+    @staticmethod
+    def _element_identity(element) -> tuple:
+        try:
+            info = element.element_info
+            rect = element.rectangle()
+        except Exception:  # noqa: BLE001
+            return ()
+        return (str(info.automation_id or ""), str(info.control_type or ""),
+                str(info.name or ""), int(rect.left), int(rect.top),
+                int(rect.right), int(rect.bottom))
+
+    def _recipe_probe(self, profile: dict, send_recipe: dict, wrapper,
+                      info: dict) -> tuple[dict, list[tuple[dict, Any]]]:
+        """Attest the recipe against this exact live surface. Read-only."""
+        from agent_evolution_protocol.coordination import send_action_recipe
+
+        surface, reason = self._surface(profile, wrapper, info)
+        if surface is None:
+            return {"status": "RECIPE_HOLD", "reason": reason, "action_performed": False}, []
+        inventory = self._control_inventory(wrapper)
+        probe = send_action_recipe.attest(
+            send_recipe, profile=profile,
+            observed_surface_sha256=session_attestation.surface_digest(surface),
+            controls=[control for control, _element in inventory])
+        probe["observed_surface"] = surface
+        return probe, inventory
+
+    def _recipe_action(self, profile: dict, send_recipe: dict, wrapper, info: dict,
+                       composer) -> dict:
+        """Re-attest and then perform exactly the one recipe action.
+
+        The re-attestation is deliberate: the relay's preflight happened before
+        the write, and the surface can change while text is being entered.
+        """
+        probe, inventory = self._recipe_probe(profile, send_recipe, wrapper, info)
+        if probe.get("status") != "RECIPE_ATTESTED":
+            return {"ok": False, "status": "send-recipe-hold",
+                    "reason": str(probe.get("reason") or "RECIPE_NOT_ATTESTED"),
+                    "recipe": probe}
+        mechanism = send_recipe["mechanism"]
+        target = send_recipe["button"] if mechanism == "uia-button" else send_recipe["composer"]
+        matches = [element for control, element in inventory if control == target]
+        if len(matches) != 1:
+            return {"ok": False, "status": "send-recipe-hold",
+                    "reason": "CONTROL_NOT_UNIQUE", "recipe": probe}
+        element = matches[0]
+        try:
+            actionable = bool(element.element_info.enabled) and element.is_visible() is not False
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "status": "send-recipe-hold",
+                    "reason": "CONTROL_STATE_UNREADABLE", "recipe": probe}
+        if not actionable:
+            return {"ok": False, "status": "send-recipe-hold",
+                    "reason": "CONTROL_NOT_ACTIONABLE", "recipe": probe}
+        if mechanism == "explicit-enter":
+            # Enter goes to whatever holds focus, so the calibrated composer
+            # must be the exact control that was typed into.
+            if self._element_identity(element) != self._element_identity(composer):
+                return {"ok": False, "status": "send-recipe-hold",
+                        "reason": "COMPOSER_IDENTITY_CHANGED", "recipe": probe}
+            try:
+                composer.type_keys("{ENTER}")
+            except Exception as exc:  # noqa: BLE001 - the key may or may not have landed
+                return {"ok": False, "status": "send-action-uncertain",
+                        "reason": "ENTER_SEND_FAILED", "error": str(exc)[:400],
+                        "recipe": probe}
+            send_method = "uia3-enter"
+        else:
+            try:
+                element.click_input()
+            except Exception as exc:  # noqa: BLE001 - the click may or may not have landed
+                return {"ok": False, "status": "send-action-uncertain",
+                        "reason": "BUTTON_CLICK_FAILED", "error": str(exc)[:400],
+                        "recipe": probe}
+            send_method = "uia3-send-button"
+        post_surface, _reason = self._surface(profile, wrapper, info)
+        return {
+            "ok": True,
+            "send_method": send_method,
+            "evidence": {
+                "mechanism": mechanism,
+                "recipe_sha256": send_recipe["recipe_sha256"],
+                "executed": True,
+                "action_count": 1,
+                "pre_surface_sha256": str(probe.get("observed_surface_sha256") or ""),
+                "post_surface_sha256": (session_attestation.surface_digest(post_surface)
+                                        if post_surface is not None else ""),
+                "control": target,
+                "at": datetime.now(timezone.utc).isoformat(),
+            },
+        }
+
+    def recipe_capture(self, profile: dict, *, mechanism: str) -> dict:
+        """Observe one send control and seal a recipe without touching input."""
+        from agent_evolution_protocol.coordination import send_action_recipe
+
+        base = {
+            "desktop_input_performed": False,
+            "desktop_focus_changed": False,
+            "message_visible": False,
+            "agent_ack": False,
+            "task_result_readback": False,
+            "delivery_verified": False,
+            "runtime_attestation_required": True,
+        }
+        if mechanism not in send_action_recipe.MECHANISMS:
+            return {**base, "status": "RECIPE_NOT_CREATED",
+                    "reason": "RECIPE_MECHANISM_UNSUPPORTED"}
+        wrapper, info = self.find_window(profile)
+        if wrapper is None:
+            return {**base, "status": "RECIPE_NOT_CREATED", "reason": "NO_WINDOW", **info}
+        surface, reason = self._surface(profile, wrapper, info)
+        if surface is None:
+            return {**base, "status": "RECIPE_NOT_CREATED", "reason": reason}
+        proof, proof_reason = self._proof_regions(profile)
+        if proof_reason:
+            return {**base, "status": "RECIPE_NOT_CREATED", "reason": proof_reason}
+        if mechanism == "uia-button":
+            candidates = self._send_button_candidates(wrapper)
+            not_found, ambiguous = "BUTTON_NOT_FOUND", "BUTTON_AMBIGUOUS"
+        else:
+            candidates = self.composer_candidates(wrapper, region=proof["composer_region"])
+            not_found, ambiguous = "COMPOSER_NOT_FOUND", "COMPOSER_AMBIGUOUS"
+        if not candidates:
+            return {**base, "status": "RECIPE_NOT_CREATED", "reason": not_found}
+        if len(candidates) != 1:
+            return {**base, "status": "RECIPE_NOT_CREATED", "reason": ambiguous}
+        control = self._normalized_control(wrapper, candidates[0])
+        if control is None:
+            return {**base, "status": "RECIPE_NOT_CREATED", "reason": "CONTROL_UNREADABLE"}
+        if mechanism == "explicit-enter" and control["control_type"] != "Edit":
+            return {**base, "status": "RECIPE_NOT_CREATED",
+                    "reason": "COMPOSER_CONTROL_TYPE_UNSUPPORTED"}
+        try:
+            recipe = send_action_recipe.build(profile, mechanism=mechanism,
+                                              surface=surface, control=control)
+        except (TypeError, ValueError) as exc:
+            return {**base, "status": "RECIPE_NOT_CREATED",
+                    "reason": "RECIPE_BUILD_FAILED", "error": str(exc)[:800]}
+        return {**base, "status": "RECIPE_CREATED", "recipe": recipe,
+                "surface": surface, "control": control}
 
     @staticmethod
     def _set_clipboard(text: str) -> None:
@@ -968,7 +1190,30 @@ class AutoDriver:
 
     def deliver(self, profile: dict, message: str, event_id: str, *, urgent: bool = False,
                 composer_ratios: tuple[float, float] | None = None,
-                expected_surface: dict | None = None) -> dict:
+                expected_surface: dict | None = None,
+                send_recipe: dict | None = None) -> dict:
+        if send_recipe is not None:
+            # A calibrated recipe names one UIA control; neither the OCR
+            # adapter nor an urgent interjection can execute that primitive,
+            # and silently substituting a different send route would defeat
+            # the calibration.  Hold instead of falling back.
+            if urgent:
+                return {"status": "send-recipe-hold", "task_delivered": False,
+                        "reason": "SEND_RECIPE_URGENT_UNSUPPORTED"}
+            if not self._use_uia3(profile):
+                return {"status": "send-recipe-hold", "task_delivered": False,
+                        "reason": "SEND_RECIPE_REQUIRES_UIA3_TREE"}
+            result = self.uia3.deliver(profile, message, event_id,
+                                       composer_ratios=composer_ratios,
+                                       expected_surface=expected_surface,
+                                       send_recipe=send_recipe)
+            if result.get("status") in {"NO_WINDOW", "NO_INPUT_CONTROL", "uia3-write-failed"}:
+                # Nothing reached a send control; keep it a proven pre-input
+                # hold rather than the relay's generic uncertain bucket.
+                return {"status": "send-recipe-hold", "task_delivered": False,
+                        "reason": "SEND_RECIPE_SURFACE_UNAVAILABLE",
+                        "uia3_report": result}
+            return result
         if expected_surface is not None and (urgent or not self._use_uia3(profile)):
             return {"status": "attestation-surface-unsupported", "task_delivered": False}
         if not self._use_uia3(profile) or urgent:
@@ -989,6 +1234,19 @@ class AutoDriver:
             return self.fallback.deliver(profile, message, event_id, urgent=urgent,
                                          composer_ratios=composer_ratios)
         return result
+
+
+def capture_send_recipe(profile: dict, *, mechanism: str) -> dict:
+    """Create a send-action recipe from one read-only surface observation."""
+    if not available():
+        return {"status": "RECIPE_NOT_CREATED", "reason": "UIA3_UNAVAILABLE",
+                "desktop_input_performed": False, "delivery_verified": False}
+    try:
+        return Uia3Driver().recipe_capture(profile, mechanism=mechanism)
+    except Exception as exc:  # noqa: BLE001 - an unreadable surface is a refusal
+        return {"status": "RECIPE_NOT_CREATED", "reason": "RECIPE_CAPTURE_FAILED",
+                "error": str(exc)[:800],
+                "desktop_input_performed": False, "delivery_verified": False}
 
 
 def driver_for(profile: dict):
