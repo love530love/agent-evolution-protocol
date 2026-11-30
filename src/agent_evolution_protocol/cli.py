@@ -90,6 +90,8 @@ from agent_evolution_protocol.coordination import agent_identity
 from agent_evolution_protocol.coordination import capability_bridge
 from agent_evolution_protocol.coordination import uia3
 from agent_evolution_protocol.coordination import desktop_acceptance
+from agent_evolution_protocol.coordination import result_contract
+from agent_evolution_protocol.coordination import mission_intake
 from agent_evolution_protocol.routing import classify_intent, load_route_config
 from agent_evolution_protocol.route_state import analyze_route_state, continuation_from_events, select_resource_type
 
@@ -987,6 +989,23 @@ def coord_reasoning(args: argparse.Namespace) -> None:
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ProtocolError(str(exc)) from exc
     print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def coord_result_check(args: argparse.Namespace) -> None:
+    """Verify that declared deliverables exist and match their declared identity."""
+    try:
+        if args.contract:
+            contract = result_contract.load(args.contract)
+        else:
+            contract = result_contract.from_mission(mission_intake.load(coord_root(args), args.mission))
+        report = result_contract.verify(contract, root=args.root or Path.cwd())
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ProtocolError(str(exc)) from exc
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    failed = [item for item in report["deliverables"] if not item["verified"]]
+    if failed:
+        raise ProtocolError("result contract not verified: " + ", ".join(
+            f"{item['path']} ({item['status']})" for item in failed))
 
 
 def coord_desktop(args: argparse.Namespace) -> None:
@@ -4263,6 +4282,11 @@ def build_parser() -> argparse.ArgumentParser:
     changes.add_argument("--evidence", nargs="+", default=[])
     changes.set_defaults(func=coord_improvement)
     reasoning = commands.add_parser("coord-reasoning"); reasoning.add_argument("action", choices=("create", "status")); reasoning.add_argument("--request-file", type=Path); reasoning.add_argument("--task"); reasoning.set_defaults(func=coord_reasoning)
+    result_check = commands.add_parser("coord-result-check", help="verify declared task deliverables exist and match their declared path/hash/keys")
+    result_check_target = result_check.add_mutually_exclusive_group(required=True)
+    result_check_target.add_argument("--contract", type=Path)
+    result_check_target.add_argument("--mission")
+    result_check.add_argument("--root", type=Path); result_check.set_defaults(func=coord_result_check)
     desktop = commands.add_parser(
         "coord-desktop",
         help="register desktop providers and run read-only per-client capability probes before any UI input",

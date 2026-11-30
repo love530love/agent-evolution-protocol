@@ -4,10 +4,10 @@
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**106**
-- 风险分布：read-only 21、mutating 70、irreversible 15
-- 用途已记录：**43** / 106（未记录 63，只允许减少）
-- 清单摘要：`sha256:03ef23bd9100d22658e63267da06bf2ac5629ddf07e78f5d4d07b7091f15dd6b`
+- 命令总数：**107**
+- 风险分布：read-only 22、mutating 70、irreversible 15
+- 用途已记录：**44** / 107（未记录 63，只允许减少）
+- 清单摘要：`sha256:85084e015eda3ef8d2847c6008fa83b037cfea4fdf5fa08e9b0387c8affad182`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -103,6 +103,7 @@
 | `coord-reasoning` | mutating | `ACTION` | *未记录* |
 | `coord-relay-drill` | mutating | `—` | One-shot relay drill: plan or execute in-turn multi-agent dispatch. |
 | `coord-release` | mutating | `--agent --task` | *未记录* |
+| `coord-result-check` | read-only | `—` | Verify that declared deliverables exist and match their declared identity. |
 | `coord-route` | read-only | `--observation --window` | Replay a routing decision from recorded receipts, offline. |
 | `coord-send` | irreversible | `--from --to --topic --kind` | *未记录* |
 | `coord-session-set` | mutating | `--agent` | *未记录* |

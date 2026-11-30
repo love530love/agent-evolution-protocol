@@ -2,7 +2,7 @@
   "by_risk": {
     "irreversible": 15,
     "mutating": 70,
-    "read-only": 21
+    "read-only": 22
   },
   "commands": [
     {
@@ -4342,6 +4342,38 @@
     {
       "arguments": [
         {
+          "dest": "contract",
+          "flags": [
+            "--contract"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "mission",
+          "flags": [
+            "--mission"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "root",
+          "flags": [
+            "--root"
+          ],
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-result-check",
+      "purpose": "Verify that declared deliverables exist and match their declared identity.",
+      "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
           "dest": "observation",
           "flags": [
             "--observation"
@@ -7054,9 +7086,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 106,
-  "digest": "sha256:03ef23bd9100d22658e63267da06bf2ac5629ddf07e78f5d4d07b7091f15dd6b",
-  "documented": 43,
+  "count": 107,
+  "digest": "sha256:85084e015eda3ef8d2847c6008fa83b037cfea4fdf5fa08e9b0387c8affad182",
+  "documented": 44,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {
