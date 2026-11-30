@@ -5633,6 +5633,15 @@
           "required": false
         },
         {
+          "default": 24.0,
+          "dest": "expires_in_hours",
+          "flags": [
+            "--expires-in-hours"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
           "default": false,
           "dest": "dispatch",
           "flags": [
@@ -7046,7 +7055,7 @@
     }
   ],
   "count": 106,
-  "digest": "sha256:ef8c3db2bae682f341def783e691a4e5d31bcc6963d17bff099a1bd1ba17ed5b",
+  "digest": "sha256:03ef23bd9100d22658e63267da06bf2ac5629ddf07e78f5d4d07b7091f15dd6b",
   "documented": 43,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [

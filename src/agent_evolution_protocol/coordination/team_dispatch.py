@@ -130,6 +130,7 @@ def process_one(root: Path, bridge_root: Path, request_path: Path) -> dict:
         relay = ""
         if has_adapter:
             wake = {"id": event_id, "type": "wake_request", "at": request["created_at"],
+                    "expires_at": request["reply_due_at"],
                     "sender": sender, "to": target, "task": request["task"],
                     "reason": request["instruction"][:200], "entrypoint": str(request_path.resolve()),
                     "deliver_text": text, "no_polling": True, "dry_run": False,
@@ -165,7 +166,9 @@ def process_one(root: Path, bridge_root: Path, request_path: Path) -> dict:
                 relay_wake_path = bridge_root / "wake_queue" / f"{relay_id}.json"
                 if not relay_wake_path.exists():
                     bridge.write(relay_wake_path, {"id": relay_id, "type": "wake_request",
-                                                   "at": request["created_at"], "sender": sender,
+                                                   "at": request["created_at"],
+                                                   "expires_at": request["reply_due_at"],
+                                                   "sender": sender,
                                                    "to": relay, "task": request["task"],
                                                    "reason": f"relay to {target}", "entrypoint": str(request_path.resolve()),
                                                    "deliver_text": relay_text, "no_polling": True,
@@ -224,7 +227,9 @@ def acknowledge(root: Path, bridge_root: Path, *, event_id: str, agent: str,
             wake_path = Path(bridge_root) / "wake_queue" / f"{response_id}.json"
             if not wake_path.exists():
                 bridge.write(wake_path, {"id": response_id, "type": "wake_request",
-                                         "at": receipt["replied_at"], "sender": agent,
+                                         "at": receipt["replied_at"],
+                                         "expires_at": (_now() + timedelta(hours=24)).isoformat(),
+                                         "sender": agent,
                                          "to": receipt["from"], "task": receipt["task"],
                                          "reason": "collaboration reply available",
                                          "entrypoint": str(receipt_path),

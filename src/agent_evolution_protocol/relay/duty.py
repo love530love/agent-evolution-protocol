@@ -647,6 +647,7 @@ def _deliver(root, *, target, event_id, task, sender, topic, text, entrypoint,
     if has_adapter and not wake_path.exists():
         _atomic_write(wake_path, {
             "id": event_id, "type": "wake_request", "at": moment.isoformat(),
+            "expires_at": (moment + timedelta(hours=24)).isoformat(),
             "sender": sender, "to": target, "task": task,
             "reason": topic[:200], "entrypoint": str(Path(entrypoint).resolve()),
             "deliver_text": text, "no_polling": True, "dry_run": False,

@@ -169,7 +169,8 @@ def _notify(root: Path, bridge_root: Path, state: dict, item: dict) -> None:
     if not adapter.is_file() and not profile.is_file():
         item["wake_status"] = "NO_ADAPTER_MAILBOX_ONLY"
         return
-    wake = {"id": item["id"], "type": "wake_request", "at": stamp(), "sender": "campaign",
+    wake = {"id": item["id"], "type": "wake_request", "at": stamp(),
+            "expires_at": (now() + timedelta(hours=24)).isoformat(), "sender": "campaign",
             "to": agent, "task": state["task"], "reason": f"{item['role']}: {item['objective'][:100]}",
             "entrypoint": entry, "no_polling": True, "dry_run": False,
             "session": _session(bridge_root, agent), "allow_new_session": False,

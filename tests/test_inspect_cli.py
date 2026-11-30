@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from agent_evolution_protocol import cli
+from agent_evolution_protocol.coordination.cluster_kernel import ClusterKernel
 
 
 class InspectCliTest(unittest.TestCase):
@@ -94,6 +95,77 @@ class InspectCliTest(unittest.TestCase):
                     markdown=True,
                 ))
             self.assertIn("Agent Evolution Runbook", out.getvalue())
+
+    def test_claim_and_lease_expiry_classification(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            coord = root / "coord"
+            kernel_root = root / "kernel"
+            rows = {
+                "T1": {"task": "T1", "agent": "qoder", "at": "2026-01-01T00:00:00+00:00",
+                       "expires_at": "2099-01-01T00:00:00+00:00"},
+                "T2": {"task": "T2", "agent": "codex"},
+                "T3": {"task": "T3", "agent": "workbuddy", "at": "2026-01-01T00:00:00+00:00",
+                       "expires_at": "2026-01-02T00:00:00+00:00"},
+            }
+            for task, row in rows.items():
+                owner = coord / "claims" / task / "owner.json"
+                owner.parent.mkdir(parents=True)
+                owner.write_text(json.dumps(row), encoding="utf-8")
+            kernel = ClusterKernel(kernel_root)
+            kernel.append("LEASE_ACQUIRED", lease_type="TASK_WRITE_LEASE", resource="r-active",
+                          executor_id="qoder", lease_epoch=1, expires_at="2099-01-01T00:00:00+00:00")
+            kernel.append("LEASE_ACQUIRED", lease_type="TASK_WRITE_LEASE", resource="r-expired",
+                          executor_id="codex", lease_epoch=1, expires_at="2026-01-01T00:00:00+00:00")
+
+            out = StringIO()
+            with redirect_stdout(out):
+                cli.inspect_system(SimpleNamespace(
+                    coord_root=coord, kernel_root=kernel_root,
+                    stale_wake_hours=24, checkpoint_limit=5, markdown=False))
+            report = json.loads(out.getvalue())
+            self.assertEqual(1, report["summary"]["active_leases"])
+            self.assertEqual(1, report["summary"]["expired_leases"])
+            self.assertEqual(1, report["summary"]["active_claims"])
+            self.assertEqual(1, report["summary"]["expired_claims"])
+            self.assertEqual(1, report["summary"]["undated_claims"])
+            states = {item["task"]: item["claim_state"] for item in report["claims"]}
+            self.assertEqual({"T1": "ACTIVE", "T2": "UNDATED", "T3": "EXPIRED"}, states)
+            self.assertTrue(any("Expired leases" in item for item in report["recommendations"]))
+            self.assertTrue(any("renewed or released" in item for item in report["recommendations"]))
+
+    def test_wake_requests_carry_deadlines(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            coord = root / "coord"
+            cli.coord_bootstrap(SimpleNamespace(coord_root=coord))
+            out = StringIO()
+            with redirect_stdout(out):
+                cli.coord_wake(SimpleNamespace(
+                    coord_root=coord, sender="codex", to="qoder", task="T126",
+                    reason="deadline test", budget="one-shot", entrypoint="",
+                    requires_user_auth=False, dry_run=False, allow_new_session=False,
+                    claim_timeout_seconds=600))
+            event = json.loads(out.getvalue())
+            self.assertTrue(event["expires_at"])
+            legacy = coord / "wake_queue" / "legacy-stale.json"
+            legacy.write_text(json.dumps({"id": "legacy-stale", "type": "wake_request",
+                                          "at": "2026-01-01T00:00:00+00:00",
+                                          "sender": "codex", "to": "qoder",
+                                          "task": "T127", "reason": "old"}), encoding="utf-8")
+
+            out = StringIO()
+            with redirect_stdout(out):
+                cli.inspect_system(SimpleNamespace(
+                    coord_root=coord, kernel_root=root / "kernel",
+                    stale_wake_hours=24, checkpoint_limit=5, markdown=False))
+            report = json.loads(out.getvalue())
+            by_id = {item["id"]: item for item in report["wake_queue"]}
+            self.assertFalse(by_id[event["id"]]["expired"])
+            self.assertFalse(by_id[event["id"]]["expiry_assumed"])
+            self.assertTrue(by_id["legacy-stale"]["expired"])
+            self.assertTrue(by_id["legacy-stale"]["expiry_assumed"])
+            self.assertEqual(1, report["summary"]["expired_wake"])
 
 
 if __name__ == "__main__":

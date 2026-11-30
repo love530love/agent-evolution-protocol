@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 
@@ -16,6 +17,41 @@ from .battle_orders import _task_writer_lock
 
 EVENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 FOLDERS = ("wake_queue", "wake_processing", "wake_pending", "wake_done", "wake_failed")
+DEFAULT_WAKE_TTL_HOURS = 24.0
+
+
+def _moment(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def expiry_info(event: dict, *, ttl_hours: float = DEFAULT_WAKE_TTL_HOURS) -> dict:
+    """Report the effective deadline of a wake request and who declared it.
+
+    An explicit ``expires_at`` is honoured as written.  A legacy request with
+    only ``at`` inherits ``at + ttl_hours`` and is flagged ``assumed`` so a
+    computed deadline is never presented as a declared one.  A request with
+    neither stamp has no deadline; it stays dispatchable but is reported as
+    undated instead of pending forever without notice.
+    """
+    explicit = _moment(event.get("expires_at"))
+    if explicit is not None:
+        return {"expires_at": explicit, "assumed": False, "undated": False}
+    at = _moment(event.get("at"))
+    if at is not None:
+        return {"expires_at": at + timedelta(hours=ttl_hours), "assumed": True, "undated": False}
+    return {"expires_at": None, "assumed": False, "undated": True}
+
+
+def expired(event: dict, *, now: datetime | None = None,
+            ttl_hours: float = DEFAULT_WAKE_TTL_HOURS) -> bool:
+    deadline = expiry_info(event, ttl_hours=ttl_hours)["expires_at"]
+    return bool(deadline is not None and deadline <= (now or datetime.now(timezone.utc)))
 
 
 def valid_event_id(value: str) -> str:
@@ -86,9 +122,13 @@ def _preview(root: Path, event: dict, order: dict | None) -> dict:
         state = "AUTHORIZATION_REQUIRED"
     elif event.get("allow_new_session"):
         state = "NEW_SESSION_UNSUPPORTED"
+    deadline = expiry_info(event)
     return {"id": event["id"], "event_id": "WAKE-" + event["id"],
             "coord_root": str(root), "target": event["to"], "task": event["task"],
             "order_id": (order or {}).get("id"), "state": state,
+            "expires_at": deadline["expires_at"].isoformat() if deadline["expires_at"] else "",
+            "expiry_assumed": deadline["assumed"], "undated_expiry": deadline["undated"],
+            "expired": expired(event),
             "dispatch_attempted": False,
             "task_delivered": state in {"MESSAGE_VISIBLE", "AGENT_ACK"},
             "agent_accepted": state == "AGENT_ACK"}
@@ -113,6 +153,10 @@ def dispatch_wake(root: Path, event_id: str, *, apply: bool = False,
         result = _preview(root, event, order)
         if result["state"] in {"DRY_RUN", "AUTHORIZATION_REQUIRED", "NEW_SESSION_UNSUPPORTED",
                                 "CANCELLED_BEFORE_CONSUMPTION"}:
+            return result
+        if order is None and path.parent.name in {"wake_queue", "wake_processing"} and result["expired"]:
+            result.update(state="EXPIRED_BEFORE_CONSUMPTION", dispatch_attempted=False,
+                          task_delivered=False, agent_accepted=False)
             return result
         if path.parent.name in {"wake_done", "wake_failed", "wake_pending"} and order is None:
             raise ValueError("legacy wake already consumed; delivery unknown, no automatic replay")

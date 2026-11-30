@@ -8,7 +8,7 @@ worker with no model-token polling.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -26,6 +26,24 @@ PENDING = ROOT / "wake_pending"
 LOG = ROOT / "wake_log.jsonl"
 ADAPTERS = ROOT / "wake_adapters"
 COOLDOWN_SECONDS = 30
+DEFAULT_WAKE_TTL_HOURS = 24.0
+
+
+def _wake_deadline(event: dict) -> datetime | None:
+    """Mirror wake_ingress.expiry_info: declared expires_at, else at + ttl."""
+    def moment(value):
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    explicit = moment(event.get("expires_at"))
+    if explicit is not None:
+        return explicit
+    at = moment(event.get("at"))
+    return at + timedelta(hours=DEFAULT_WAKE_TTL_HOURS) if at is not None else None
 
 
 def stamp() -> str:
@@ -144,6 +162,13 @@ def _consume_unlocked(path: Path, *, dry_run: bool = False) -> int:
     aid = event.get("id", path.stem)
     adapter = adapter_for(target)
     effective_dry_run = dry_run or bool(event.get("dry_run"))
+
+    deadline = _wake_deadline(event)
+    if deadline is not None and deadline <= datetime.now(timezone.utc):
+        append_log(dict(at=stamp(), status="expired-wake", id=aid, to=target,
+                        task=event.get("task"), expires_at=deadline.isoformat(), monotonic=now))
+        move_atomic(path, FAILED)
+        return 1
 
     duplicate_of = recent_success(target, str(event.get("task", "")), now)
     if duplicate_of:

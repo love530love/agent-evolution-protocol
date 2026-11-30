@@ -57,6 +57,34 @@ class WakeIngressTests(unittest.TestCase):
             self.assertEqual(1, len(list((root / "commander" / "inbox").glob("*.json"))))
             self.assertEqual("MESSAGE_VISIBLE", second["state"])
 
+    def test_expired_legacy_wake_refuses_dispatch(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            event = self._event(root)
+            event["at"] = "2020-01-01T00:00:00+00:00"
+            (root / "wake_queue" / f"{event['id']}.json").write_text(json.dumps(event), encoding="utf-8")
+            with patch.object(cli.commander, "dispatch",
+                              side_effect=AssertionError("expired wake must not dispatch")):
+                preview = wake_ingress.dispatch_wake(root, event["id"])
+                self.assertTrue(preview["expired"])
+                self.assertTrue(preview["expiry_assumed"])
+                result = wake_ingress.dispatch_wake(root, event["id"], apply=True)
+            self.assertEqual("EXPIRED_BEFORE_CONSUMPTION", result["state"])
+            self.assertFalse(result["dispatch_attempted"])
+            self.assertTrue((root / "wake_queue" / f"{event['id']}.json").exists())
+            self.assertFalse(list((root / "commander").glob("**/*.json")))
+
+    def test_declared_future_expiry_overrides_old_stamp(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            event = self._event(root)
+            event["at"] = "2020-01-01T00:00:00+00:00"
+            event["expires_at"] = "2099-01-01T00:00:00+00:00"
+            (root / "wake_queue" / f"{event['id']}.json").write_text(json.dumps(event), encoding="utf-8")
+            preview = wake_ingress.dispatch_wake(root, event["id"])
+            self.assertFalse(preview["expired"])
+            self.assertFalse(preview["expiry_assumed"])
+
     def test_cancel_and_apply_share_root_lifecycle(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

@@ -1357,11 +1357,16 @@ def coord_wake(args: argparse.Namespace) -> None:
     task_name = valid_task(args.task)
     if not args.reason.strip():
         raise ProtocolError("wake reason is empty")
+    expires_in_hours = float(getattr(args, "expires_in_hours", wake_ingress.DEFAULT_WAKE_TTL_HOURS))
+    if expires_in_hours <= 0:
+        raise ProtocolError("expires-in-hours must be positive")
     wid = wake_id()
+    created = utc_now()
     event = {
         "id": wid,
         "type": "wake_request",
-        "at": utc_now(),
+        "at": created,
+        "expires_at": (parse_iso(created) + timedelta(hours=expires_in_hours)).isoformat(),
         "sender": sender,
         "to": receiver,
         "task": task_name,
@@ -1696,9 +1701,14 @@ def inspect_system(args: argparse.Namespace) -> None:
                 continue
             at = parse_time(str(event.get("at", "")))
             age_hours = round((now - at).total_seconds() / 3600, 2) if at else None
+            deadline = wake_ingress.expiry_info(event)
             event["_file"] = str(path)
             event["age_hours"] = age_hours
             event["stale"] = bool(age_hours is not None and age_hours > args.stale_wake_hours)
+            event["expires_at_effective"] = deadline["expires_at"].isoformat() if deadline["expires_at"] else ""
+            event["expiry_assumed"] = deadline["assumed"]
+            event["undated_expiry"] = deadline["undated"]
+            event["expired"] = bool(deadline["expires_at"] is not None and deadline["expires_at"] <= now)
             wake_queue.append(event)
 
     tasks = []
@@ -1724,9 +1734,22 @@ def inspect_system(args: argparse.Namespace) -> None:
     if claims_dir.exists():
         for owner in sorted(claims_dir.glob("*/owner.json")):
             try:
-                claims.append(read_json(owner))
+                item = read_json(owner)
             except ProtocolError:
-                pass
+                continue
+            explicit = parse_time(str(item.get("expires_at", "")))
+            claimed_at = parse_time(str(item.get("at", "")))
+            expiry = explicit or (claimed_at + timedelta(hours=claim_conflicts.DEFAULT_CLAIM_TTL_HOURS)
+                                  if claimed_at else None)
+            if expiry is None:
+                item["claim_state"] = "UNDATED"
+            elif expiry <= now:
+                item["claim_state"] = "EXPIRED"
+            else:
+                item["claim_state"] = "ACTIVE"
+            item["expires_at_effective"] = expiry.isoformat() if expiry else ""
+            item["expiry_assumed"] = explicit is None and expiry is not None
+            claims.append(item)
     tasks_by_id = {str(item.get("task")): item for item in tasks}
     claim_state_conflicts = [
         {"task": claim.get("task"), "claim_owner": claim.get("agent"), "state_owner": tasks_by_id[str(claim.get("task"))].get("owner")}
@@ -1761,19 +1784,32 @@ def inspect_system(args: argparse.Namespace) -> None:
             kernel_sessions[(event.get("agent"), event.get("workspace"))] = event
         elif kind == "CHECKPOINT_WRITTEN":
             checkpoints.append(event)
-    active_leases = [event for event in latest_leases.values() if event.get("kind") in {"LEASE_ACQUIRED", "LEASE_RENEWED"}]
+    active_leases = []
+    expired_leases = []
+    for event in latest_leases.values():
+        if event.get("kind") not in {"LEASE_ACQUIRED", "LEASE_RENEWED"}:
+            continue
+        expiry = parse_time(str(event.get("expires_at", "")))
+        if expiry is not None and expiry <= now:
+            expired_leases.append(event)
+        else:
+            active_leases.append(event)
     unknown_ops = [event for event in latest_ops.values() if event.get("state") == "UNKNOWN"]
     reserved_ops = [event for event in latest_ops.values() if event.get("state") in {"RESERVED", "STARTED"}]
 
     recommendations = []
     if missing_sessions:
         recommendations.append("Bind sticky session IDs or keep those agents digest-only: " + ", ".join(missing_sessions))
-    if any(item.get("stale") for item in wake_queue):
-        recommendations.append("Archive stale wake requests before executing new work.")
+    if any(item.get("stale") or item.get("expired") for item in wake_queue):
+        recommendations.append("Archive stale/expired wake requests before executing new work; expired requests refuse dispatch.")
     if unknown_ops:
         recommendations.append("Resolve UNKNOWN operations before retrying related external writes.")
     if active_leases:
         recommendations.append("Respect active leases; do not bypass owners.")
+    if expired_leases:
+        recommendations.append("Expired leases no longer block their resources; inspect the owner and evidence before takeover.")
+    if any(item.get("claim_state") in {"EXPIRED", "UNDATED"} for item in claims):
+        recommendations.append("Expired or undated claims must be renewed or released by their owners; do not assume them.")
     if stale_tasks:
         recommendations.append("Refresh stale task states or mark them blocked/abandoned/done.")
     if claim_state_conflicts:
@@ -1800,6 +1836,11 @@ def inspect_system(args: argparse.Namespace) -> None:
             "kernel_events": len(events),
             "kernel_chain_valid": kernel.verify_chain(),
             "active_leases": len(active_leases),
+            "expired_leases": len(expired_leases),
+            "active_claims": sum(1 for item in claims if item.get("claim_state") == "ACTIVE"),
+            "expired_claims": sum(1 for item in claims if item.get("claim_state") == "EXPIRED"),
+            "undated_claims": sum(1 for item in claims if item.get("claim_state") == "UNDATED"),
+            "expired_wake": sum(1 for item in wake_queue if item.get("expired")),
             "unknown_operations": len(unknown_ops),
             "inflight_operations": len(reserved_ops),
             "missing_sticky_session_ids": missing_sessions,
@@ -1811,6 +1852,7 @@ def inspect_system(args: argparse.Namespace) -> None:
         "pending_wakes": pending_wakes,
         "wake_queue": wake_queue,
         "active_leases": active_leases,
+        "expired_leases": expired_leases,
         "unknown_operations": unknown_ops,
         "inflight_operations": reserved_ops,
         "kernel_sessions": list(kernel_sessions.values()),
@@ -4284,7 +4326,7 @@ def build_parser() -> argparse.ArgumentParser:
     chat_read = commands.add_parser("coord-chat-read"); chat_read.add_argument("--agent", required=True); chat_read.add_argument("--after"); chat_read.add_argument("--limit", type=int, default=50); chat_read.add_argument("--include-raw", action="store_true"); chat_read.set_defaults(func=coord_chat_read)
     chat_ack = commands.add_parser("coord-chat-ack"); chat_ack.add_argument("--agent", required=True); chat_ack.add_argument("--through", required=True); chat_ack.set_defaults(func=coord_chat_ack)
     session = commands.add_parser("coord-session-set"); session.add_argument("--agent", required=True); session.add_argument("--mode", choices=("sticky", "manual", "spawn-allowed"), default="sticky"); session.add_argument("--thread-id"); session.add_argument("--new-session-policy", choices=SESSION_POLICIES, default="forbid-by-default"); session.add_argument("--handoff-style", choices=HANDOFF_STYLES, default="digest-first"); session.add_argument("--notes"); session.set_defaults(func=coord_session_set)
-    wake = commands.add_parser("coord-wake"); wake.add_argument("--from", dest="sender", required=True); wake.add_argument("--to", required=True); wake.add_argument("--task", required=True); wake.add_argument("--reason", required=True); wake.add_argument("--budget", choices=WAKE_BUDGETS, default="one-shot"); wake.add_argument("--entrypoint"); wake.add_argument("--requires-user-auth", action="store_true"); wake.add_argument("--dry-run", action="store_true"); wake.add_argument("--allow-new-session", action="store_true"); wake.add_argument("--claim-timeout-seconds", type=int, default=600); wake.add_argument("--deliver-text"); wake.set_defaults(func=coord_wake)
+    wake = commands.add_parser("coord-wake"); wake.add_argument("--from", dest="sender", required=True); wake.add_argument("--to", required=True); wake.add_argument("--task", required=True); wake.add_argument("--reason", required=True); wake.add_argument("--budget", choices=WAKE_BUDGETS, default="one-shot"); wake.add_argument("--entrypoint"); wake.add_argument("--requires-user-auth", action="store_true"); wake.add_argument("--dry-run", action="store_true"); wake.add_argument("--allow-new-session", action="store_true"); wake.add_argument("--claim-timeout-seconds", type=int, default=600); wake.add_argument("--deliver-text"); wake.add_argument("--expires-in-hours", type=float, default=24.0); wake.set_defaults(func=coord_wake)
     wake.add_argument("--dispatch", action="store_true", help="hand only this wake to commander now")
     wake_dispatch = commands.add_parser("coord-wake-dispatch", help="preview/dispatch one queued wake; never tick unrelated orders")
     wake_dispatch.add_argument("--id", required=True)

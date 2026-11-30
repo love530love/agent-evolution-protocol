@@ -2,7 +2,7 @@
 import argparse
 from agent_evolution_protocol.coordination import agent_identity
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -379,6 +379,7 @@ def execute(a):
             id=wid,
             type="wake_request",
             at=stamp(),
+            expires_at=(datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
             sender=sender,
             to=receiver,
             task=name,
