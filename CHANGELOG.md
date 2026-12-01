@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.63 — Autonomous coordinator duty layer
+
+- Add `coordination.autonomous_coordinator` and `aep coord-autonomous`: one bounded sense -> judge -> decide -> act -> loop pass that turns the existing four chains (campaign_tick, mission_pulse, coordinator_tick, loop_verdict/closure_audit) into an auditable duty officer. It answers what was seen, what is blocked, what the next action is, and why nothing was sent.
+- Read-only by default; `--apply` is the only write path and calls `coordinator_tick.tick` at most once. A failed dispatch is recorded, never retried in the same pass because a send may already have happened. ACK/VERIFIED are only read from existing receipts and recomputing modules, never minted here. `stale` seats are retained but block dispatch; no fresh presence means HOLD, not "offline". Loop completion requires recomputed `closure.all_closed`, not a successful write.
+- Real dry-run on the live coordination root: `HOLD` with `NO_FRESH_PRESENCE`, `NO_DEPOSITED_ORDER`, `UNVERIFIED_HANDOFF_LOOP`; zero writes, zero dispatch, zero fabricated ACK. Add `docs/AUTONOMOUS_COORDINATOR.zh-CN.md` with the design and evidence boundaries.
+- Add 15 tests; regenerate `docs/coordination/skill-manifest.json` and `SKILL.md` (108 commands).
+
 ## 0.6.62 — Time-bounded wakes, verified deliverables, and observed replies
 
 - Wakes, claims, and leases now carry explicit time criteria. `coord-wake` writes `expires_at` (`--expires-in-hours`, default 24 h); `wake_ingress.dispatch_wake` and the legacy daemon refuse to dispatch an unconsumed expired wake (`EXPIRED_BEFORE_CONSUMPTION` / `expired-wake`, the queue file stays quarantined instead of replayed); a legacy wake with only `at` inherits `at + 24 h` and is flagged `expiry_assumed`, and an undated wake stays dispatchable but is reported as undated. `aep inspect` now splits active/expired leases and ACTIVE/EXPIRED/UNDATED claims and counts `expired_wake`, so "expired" is visible instead of silently reusable.

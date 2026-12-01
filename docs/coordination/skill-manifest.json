@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 15,
-    "mutating": 70,
+    "mutating": 71,
     "read-only": 22
   },
   "commands": [
@@ -571,6 +571,69 @@
       "name": "coord-assign",
       "purpose": "One call that writes a DAG node, takes the lease and deposits the order.",
       "risk": "irreversible"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "bridge_root",
+          "flags": [
+            "--bridge-root"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "kernel_root",
+          "flags": [
+            "--kernel-root"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "agents",
+          "flags": [
+            "--agents"
+          ],
+          "help": "comma-separated agent names",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "coordinator",
+          "dest": "sender",
+          "flags": [
+            "--sender"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "apply",
+          "flags": [
+            "--apply"
+          ],
+          "help": "allow the single existing dispatch path to run",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-autonomous",
+      "purpose": "One bounded duty-officer pass: sense, judge, decide, optional act, loop.",
+      "risk": "mutating"
     },
     {
       "arguments": [
@@ -7105,9 +7168,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 107,
-  "digest": "sha256:1564e73a4fa2d40b44ebd2f24e656a606ce3b372f57b1bdb7f4c50f3e795e763",
-  "documented": 44,
+  "count": 108,
+  "digest": "sha256:eed7fa059ea4c1c0bccf5615e4ddea567ece6af955cffbdec463fd55a04fd142",
+  "documented": 45,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

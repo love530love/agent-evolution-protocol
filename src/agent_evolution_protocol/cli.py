@@ -3664,6 +3664,24 @@ def coord_closure_audit(args: argparse.Namespace) -> None:
     print(json.dumps(closure_audit.audit(root, bridge), ensure_ascii=False, indent=2))
 
 
+def coord_autonomous(args: argparse.Namespace) -> None:
+    """One bounded duty-officer pass: sense, judge, decide, optional act, loop."""
+    from agent_evolution_protocol.coordination import autonomous_coordinator
+    root = coord_root(args)
+    bridge = args.bridge_root if getattr(args, "bridge_root", None) else root
+    names = [part.strip() for part in str(getattr(args, "agents", "") or "").split(",")
+             if part.strip()]
+    try:
+        payload = autonomous_coordinator.cycle(
+            root, apply=bool(getattr(args, "apply", False)),
+            bridge_root=bridge, kernel_root=getattr(args, "kernel_root", None),
+            workspace_id=getattr(args, "workspace", "") or "",
+            agents=names, sender=getattr(args, "sender", "") or "coordinator")
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        raise ProtocolError(f"autonomous coordinator failed: {exc}") from exc
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
 def coord_deploy_check(args: argparse.Namespace) -> None:
     """Read-only deployment readiness check; never installs or writes."""
     from agent_evolution_protocol.coordination import deploy_check
@@ -4627,6 +4645,17 @@ def build_parser() -> argparse.ArgumentParser:
     rollout.add_argument("--since", help="ignore events older than this ISO time")
     rollout.add_argument("--limit", type=int, default=20)
     rollout.set_defaults(func=coord_codex_rollout)
+    autonomous = commands.add_parser(
+        "coord-autonomous",
+        help="one bounded duty-officer pass: read-only sense/judge/decide by default")
+    autonomous.add_argument("--bridge-root", type=Path)
+    autonomous.add_argument("--kernel-root", type=Path)
+    autonomous.add_argument("--workspace", default="")
+    autonomous.add_argument("--agents", default="", help="comma-separated agent names")
+    autonomous.add_argument("--sender", default="coordinator")
+    autonomous.add_argument("--apply", action="store_true",
+                            help="allow the single existing dispatch path to run")
+    autonomous.set_defaults(func=coord_autonomous)
     nightly = commands.add_parser(
         "coord-nightly-loop",
         help="bounded unattended relay loop: one deliver or one readback per tick")

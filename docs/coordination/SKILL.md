@@ -4,10 +4,10 @@
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**107**
-- 风险分布：read-only 22、mutating 70、irreversible 15
-- 用途已记录：**44** / 107（未记录 63，只允许减少）
-- 清单摘要：`sha256:1564e73a4fa2d40b44ebd2f24e656a606ce3b372f57b1bdb7f4c50f3e795e763`
+- 命令总数：**108**
+- 风险分布：read-only 22、mutating 71、irreversible 15
+- 用途已记录：**45** / 108（未记录 63，只允许减少）
+- 清单摘要：`sha256:eed7fa059ea4c1c0bccf5615e4ddea567ece6af955cffbdec463fd55a04fd142`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -51,6 +51,7 @@
 | `coord-agent-mcp` | mutating | `ACTION` | Manage per-Agent MCP bundles without claiming delivery or ACK. |
 | `coord-archive-stale` | irreversible | `—` | *未记录* |
 | `coord-assign` | irreversible | `--workspace --task --target` | One call that writes a DAG node, takes the lease and deposits the order. |
+| `coord-autonomous` | mutating | `—` | One bounded duty-officer pass: sense, judge, decide, optional act, loop. |
 | `coord-battle-order` | irreversible | `—` | *未记录* |
 | `coord-bootstrap` | mutating | `—` | *未记录* |
 | `coord-capabilities` | mutating | `ACTION` | *未记录* |
