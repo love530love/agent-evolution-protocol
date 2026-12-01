@@ -64,6 +64,33 @@ class ReadinessTests(unittest.TestCase):
         self.assertIn("FINGERPRINT_MISSING", row["missing"])
         self.assertIn("ANCHOR_MISSING", row["missing"])
 
+    def test_ocr_only_client_reports_strict_unsupported_but_ocr_available(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root / "clients" / "fingerprints" / "wb.json",
+                   {"agent": "wb", "schema": "aep-session-fingerprint-v1"})
+            _write(root / "clients" / "anchors" / "wb.json",
+                   {"anchored_at": "2026-12-01T00:00:00+00:00"})
+            _write(root / "clients" / "wb.json", {"agent": "wb"})
+            _write(root / "ui_profiles" / "wb.json",
+                   {"agent": "wb", "transport": "ocr",
+                    "session_marker": "会话", "composer_hint": "今天帮你做些什么"})
+            report = sr.report(root, agents=["wb"])
+        row = report["agents"][0]
+        self.assertEqual(row["strict_route"], "UNSUPPORTED_OCR_ONLY")
+        self.assertEqual(row["ocr_route"], "AVAILABLE_NON_STRICT")
+        self.assertIn("STRICT_ROUTE_UNSUPPORTED", row["missing"])
+        self.assertEqual(row["status"], sr.BLOCKED,
+                         "OCR is not a strict-attestation substitute")
+
+    def test_no_route_at_all_is_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root / "clients" / "fingerprints" / "x.json", {"agent": "x"})
+            report = sr.report(root, agents=["x"])
+        row = report["agents"][0]
+        self.assertIn("NO_DELIVERY_ROUTE", row["missing"])
+
     def test_live_report_has_no_ready_agent(self):
         root = Path(__file__).resolve().parents[1] / "coordination"
         report = sr.report(root)

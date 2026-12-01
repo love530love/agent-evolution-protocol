@@ -110,18 +110,42 @@ def report(root, *, agents=None, now: datetime | None = None,
         if not anchor:
             missing.append("ANCHOR_MISSING")
         elif anchor.get("stale") is True or not _fresh(
-                anchor.get("observed_at") or anchor.get("at"),
+                anchor.get("observed_at") or anchor.get("anchored_at")
+                or anchor.get("at"),
                 hours=fresh_hours, now=now):
             missing.append("ANCHOR_STALE")
 
         profile = data.get("profile") or {}
+        ui = _read(root / "ui_profiles" / f"{agent}.json") or {}
         strict = profile.get("require_strict_session_attestation") is True
-        if not strict:
+        reference = profile.get("route_calibration")
+        transport = str(ui.get("transport") or "").strip().lower()
+
+        # A strict route needs a UIA3-capable profile plus a calibration
+        # artifact.  An OCR-only client cannot satisfy it by definition: the
+        # project explicitly refuses OCR as a strict-attestation substitute.
+        if strict and reference:
+            strict_route = "CONFIGURED"
+        elif transport in {"ocr", "ocr-paste"}:
+            strict_route = "UNSUPPORTED_OCR_ONLY"
+            missing.append("STRICT_ROUTE_UNSUPPORTED")
+        else:
+            strict_route = "NOT_CONFIGURED"
             missing.append("STRICT_ATTESTATION_DISABLED")
 
-        reference = profile.get("route_calibration")
-        if not reference:
+        if not reference and strict_route != "UNSUPPORTED_OCR_ONLY":
             missing.append("ROUTE_CALIBRATION_MISSING")
+
+        # The OCR fallback is a real delivery route, but never an ACK or
+        # completion proof.  Report it separately so a caller can choose it
+        # knowingly instead of mistaking it for the strict route.
+        ocr_ready = bool(
+            transport in {"ocr", "ocr-paste"}
+            and str(ui.get("session_marker") or "").strip()
+            and (ui.get("composer_hint") or ui.get("composer_hints")))
+        ocr_route = "AVAILABLE_NON_STRICT" if ocr_ready else "UNAVAILABLE"
+        if strict_route != "CONFIGURED" and not ocr_ready:
+            missing.append("NO_DELIVERY_ROUTE")
 
         session = data.get("session") or {}
         if not str(session.get("thread_id") or "").strip():
@@ -139,6 +163,8 @@ def report(root, *, agents=None, now: datetime | None = None,
                      "status": READY if not missing else BLOCKED,
                      "missing": missing,
                      "strict_attestation": strict,
+                     "strict_route": strict_route,
+                     "ocr_route": ocr_route,
                      "has_fingerprint": fingerprint is not None,
                      "session_bound": bool(str(session.get("thread_id") or "").strip()),
                      "presence_fresh": agent in fresh_agents})

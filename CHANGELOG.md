@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.66 — Dual-route session readiness and a real anchor attempt
+
+- `session_readiness` now separates the strict UIA3 route from the OCR fallback: `strict_route` reports `CONFIGURED` / `UNSUPPORTED_OCR_ONLY` / `NOT_CONFIGURED`, and `ocr_route` reports `AVAILABLE_NON_STRICT` when a client has an OCR profile with session and composer markers. OCR is never treated as a strict-attestation substitute, and a client with neither route is named `NO_DELIVERY_ROUTE`.
+- Fix anchor freshness: readiness read only `observed_at`/`at`, so a freshly written anchor using `anchored_at` was misreported as `ANCHOR_STALE`.
+- Led a real anchor attempt on WorkBuddyAI: recorded its fingerprint (`session_marker=协作唤醒机制`, `model_marker=Hy4 flash`) and anchor (`pid=11560`). Strict calibration then failed with `ATTESTATION_TREE_TOO_SMALL`: pywinauto reads 9 unnamed elements while the .NET MCP reads 152 refs, with the screen-reader flag already on and both processes at standard integrity. No threshold was loosened and no implementation was swapped to force a pass.
+- Foreground OCR capture did verify the original session (`session_marker_seen=true`, 969 chars) with `task_delivered=false` and `agent_accepted=false`; background OCR remains gated by `BACKGROUND_CAPTURE_UNVERIFIED`. No message was sent. Evidence in `docs/AUTONOMOUS_DRILL_EVIDENCE.zh-CN.md` section 6.
+- Add readiness tests for both routes; regenerate the command manifest.
+
 ## 0.6.65 — Session-anchor readiness enters the duty loop
 
 - Add `coordination.session_readiness` and `aep coord-session-readiness`: a read-only report that turns strict original-session prerequisites (fingerprint, non-stale anchor, strict attestation, route calibration, session binding, fresh presence, attestation record) into per-agent `missing` lists. `READY` is explicitly NOT a delivery, message-visible, ACK, or result claim.

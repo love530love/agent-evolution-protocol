@@ -110,7 +110,49 @@ WorkBuddyAI 完整状态：
 "ready_agents": []
 ```
 
-## 6. 结论与下一步
+## 6. 锚点攻坚结果（同日 20:55 本地）
+
+在 WorkBuddyAI 上实际完成了两步登记（写的是 AEP 自己的 `clients/` 登记目录，不触碰会话）：
+
+```json
+{"agent":"workbuddy_ai","session_marker":"协作唤醒机制","model_marker":"Hy4 flash",
+ "fingerprint":"a2c5c96ffe0484e1278931a01f26a0bf4caea9c56aa9282d085a4396a86c8a61",
+ "exe":"D:\\Programs\\WorkBuddyAI\\WorkBuddyAI.exe","pid":11560}
+```
+
+`coord-client anchor` 同步记录了 `pid=11560`、`session_id=协作唤醒机制`。
+
+但严格路线在标定这一步被物理挡住：
+
+```json
+{"action":"calibrate","status":"CALIBRATION_NOT_READY",
+ "reason":"ATTESTATION_TREE_TOO_SMALL","profile_written":false}
+```
+
+实测对比同一窗口：`pywinauto`（uia3 使用的后端）读到 **9 个元素且全无名称**；`agent_desktop` MCP 的 .NET UIA 读到 **152 refs、1 个输入框**。`coord-a11y status` 显示 `screen_reader=true`、目标与执行器均为 `standard`、`drivable=true`，所以不是权限或系统开关问题，而是 pywinauto 对 Electron 的树覆盖不足。项目规范明确 OCR/CDP 不能替代严格证明，因此**没有放宽门槛、没有换实现蒙混过关**。
+
+可用的替代路线经实测成立：
+
+```json
+{"mode":"capture","status":"transcript-captured","transcript_chars":969,
+ "session_marker":"协作唤醒机制","session_marker_seen":true,
+ "input_found":false,"task_delivered":false,"agent_accepted":false}
+```
+
+前台 OCR 明确看到了原会话标记，且 `task_delivered=false` / `agent_accepted=false`——只读，没有发送。后台 `observe --ocr` 仍返回 `BACKGROUND_CAPTURE_UNVERIFIED`，这是既有的安全门，不放宽。
+
+据此把 `session_readiness` 升级为双路线判定：
+
+| 字段 | WorkBuddyAI 实测 |
+|---|---|
+| `strict_route` | `UNSUPPORTED_OCR_ONLY` |
+| `ocr_route` | `AVAILABLE_NON_STRICT` |
+| `has_fingerprint` | `true`（本轮新增） |
+| 仍缺 | `SESSION_NOT_BOUND`、`PRESENCE_NOT_FRESH`、`ATTESTATION_MISSING` |
+
+含义：WorkBuddyAI 可以做**非严格**的 OCR 投递，但不能作为严格闭环主体；`READY` 仍要求严格路线齐备。
+
+## 7. 结论与下一步
 
 协调者已经能做到“不会骗人的值班人”：会研判、会停手、会在授权时单次派工、会复核闭环、失败不重放。
 
