@@ -278,6 +278,43 @@ def cycle(root, *, apply: bool = False, bridge_root=None, kernel_root=None,
     return report
 
 
+def serve(root, *, apply: bool = False, bridge_root=None, kernel_root=None,
+          workspace_id: str = "", agents=None, sender: str = "coordinator",
+          interval: float = 30.0, max_ticks: int = 0, stop_file: Path | None = None,
+          now_fn=None, sleep_fn=None) -> dict:
+    """Bounded值守 loop over :func:`cycle`.  Read-only unless explicitly applied.
+
+    ``max_ticks<=0`` means unlimited, matching the other AEP loop commands; a
+    stop file ends the loop between ticks.  A failed dispatch stops the loop: a
+    send may already have happened, so no further tick may retry it here.
+    """
+    root = Path(root)
+    now_fn = now_fn or _utcnow
+    sleep_fn = sleep_fn or (lambda _seconds: None)
+    ticks = 0
+    history: list[dict] = []
+    stop = Path(stop_file) if stop_file is not None else None
+    while True:
+        if stop is not None and stop.exists():
+            return {"schema": SCHEMA, "mode": "serve", "ticks": ticks,
+                    "stopped": "STOP_FILE", "history": history}
+        report = cycle(root, apply=apply, bridge_root=bridge_root,
+                       kernel_root=kernel_root, workspace_id=workspace_id,
+                       agents=agents, sender=sender, now=now_fn())
+        ticks += 1
+        history.append({"at": report["at"], "judge": report["judge"]["status"],
+                        "action": report["decide"]["action"],
+                        "act": report["act"]["status"],
+                        "loop": report["loop"]["verdict"]})
+        if report["act"]["status"] == "failed":
+            return {"schema": SCHEMA, "mode": "serve", "ticks": ticks,
+                    "stopped": "DISPATCH_FAILED_NO_RETRY", "history": history}
+        if max_ticks > 0 and ticks >= max_ticks:
+            return {"schema": SCHEMA, "mode": "serve", "ticks": ticks,
+                    "stopped": "MAX_TICKS", "history": history}
+        sleep_fn(interval)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="One bounded autonomous coordinator pass")
     parser.add_argument("--coord-root", type=Path, default=Path(".") / "coordination")
@@ -287,14 +324,27 @@ def main(argv=None) -> int:
     parser.add_argument("--agents", default="")
     parser.add_argument("--sender", default="coordinator")
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--serve", action="store_true",
+                        help="run bounded repeated passes instead of one pass")
+    parser.add_argument("--interval", type=float, default=30.0)
+    parser.add_argument("--max-ticks", type=int, default=1)
+    parser.add_argument("--stop-file", type=Path, default=None)
     args = parser.parse_args(argv)
     names = [part.strip() for part in args.agents.split(",") if part.strip()]
-    print(json.dumps(cycle(args.coord_root, apply=args.apply,
-                           bridge_root=args.bridge_root,
-                           kernel_root=args.kernel_root,
-                           workspace_id=args.workspace, agents=names,
-                           sender=args.sender),
-                     ensure_ascii=False, indent=2))
+    if args.serve:
+        payload = serve(args.coord_root, apply=args.apply,
+                        bridge_root=args.bridge_root,
+                        kernel_root=args.kernel_root,
+                        workspace_id=args.workspace, agents=names,
+                        sender=args.sender, interval=args.interval,
+                        max_ticks=args.max_ticks, stop_file=args.stop_file)
+    else:
+        payload = cycle(args.coord_root, apply=args.apply,
+                        bridge_root=args.bridge_root,
+                        kernel_root=args.kernel_root,
+                        workspace_id=args.workspace, agents=names,
+                        sender=args.sender)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 
 

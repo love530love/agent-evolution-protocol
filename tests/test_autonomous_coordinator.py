@@ -161,6 +161,27 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(report["loop"]["verdict"], "COMPLETE")
         self.assertEqual(report["loop"]["reason"], "CLOSURE_ALL_CLOSED")
 
+    def test_serve_is_bounded_and_stops_on_failed_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ac, "sense", return_value=_snapshot(
+                    online=1, deposited=1)), self._no_dispatch() as dispatch:
+                dispatch.return_value = {"dispatch_path": "commander_tick",
+                                         "writes_performed": 1, "stages": []}
+                report = ac.serve(Path(tmp), apply=True, max_ticks=3,
+                                  interval=0, sleep_fn=lambda _s: None)
+            self.assertEqual(report["ticks"], 3)
+            self.assertEqual(report["stopped"], "MAX_TICKS")
+            self.assertEqual(dispatch.call_count, 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ac, "sense", return_value=_snapshot(
+                    online=1, deposited=1)), self._no_dispatch() as dispatch:
+                dispatch.side_effect = RuntimeError("possible send")
+                report = ac.serve(Path(tmp), apply=True, max_ticks=5,
+                                  interval=0, sleep_fn=lambda _s: None)
+            self.assertEqual(report["ticks"], 1)
+            self.assertEqual(report["stopped"], "DISPATCH_FAILED_NO_RETRY")
+
     def test_no_ack_is_minted_by_this_module(self):
         """A pass may only write through the existing dispatch path.
 

@@ -3672,11 +3672,17 @@ def coord_autonomous(args: argparse.Namespace) -> None:
     names = [part.strip() for part in str(getattr(args, "agents", "") or "").split(",")
              if part.strip()]
     try:
-        payload = autonomous_coordinator.cycle(
-            root, apply=bool(getattr(args, "apply", False)),
-            bridge_root=bridge, kernel_root=getattr(args, "kernel_root", None),
-            workspace_id=getattr(args, "workspace", "") or "",
-            agents=names, sender=getattr(args, "sender", "") or "coordinator")
+        params = dict(root=root, apply=bool(getattr(args, "apply", False)),
+                      bridge_root=bridge, kernel_root=getattr(args, "kernel_root", None),
+                      workspace_id=getattr(args, "workspace", "") or "",
+                      agents=names, sender=getattr(args, "sender", "") or "coordinator")
+        if getattr(args, "serve", False):
+            params.update(interval=float(getattr(args, "interval", 30.0)),
+                          max_ticks=int(getattr(args, "max_ticks", 1)),
+                          stop_file=getattr(args, "stop_file", None))
+            payload = autonomous_coordinator.serve(**params)
+        else:
+            payload = autonomous_coordinator.cycle(**params)
     except (OSError, ValueError, TypeError, RuntimeError) as exc:
         raise ProtocolError(f"autonomous coordinator failed: {exc}") from exc
     print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -3769,6 +3775,15 @@ def coord_relay_drill(args: argparse.Namespace) -> None:
                                apply=getattr(args, "apply", False),
                                now=None)
     print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def coord_autonomous_drill(args: argparse.Namespace) -> None:
+    """Fault-injection drill for the autonomous coordinator, isolated by default."""
+    from agent_evolution_protocol.coordination import autonomous_drill
+    result = autonomous_drill.run(getattr(args, "drill_root", None))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if result.get("verdict") != "PASS":
+        raise ProtocolError(f"autonomous drill failed: {result.get('error', 'checks failed')}")
 
 def coord_cdp(args: argparse.Namespace) -> None:
     """Chrome DevTools Protocol transport with lease-bound original-session writes."""
@@ -4655,7 +4670,18 @@ def build_parser() -> argparse.ArgumentParser:
     autonomous.add_argument("--sender", default="coordinator")
     autonomous.add_argument("--apply", action="store_true",
                             help="allow the single existing dispatch path to run")
+    autonomous.add_argument("--serve", action="store_true",
+                            help="run bounded repeated passes instead of one pass")
+    autonomous.add_argument("--interval", type=float, default=30.0)
+    autonomous.add_argument("--max-ticks", type=int, default=1)
+    autonomous.add_argument("--stop-file", type=Path, default=None)
     autonomous.set_defaults(func=coord_autonomous)
+    autodrill = commands.add_parser(
+        "coord-autonomous-drill",
+        help="fault-injection drill for the duty loop: isolated, no real ACK")
+    autodrill.add_argument("--drill-root", type=Path,
+                           help="replay in a specific isolated root instead of a temp dir")
+    autodrill.set_defaults(func=coord_autonomous_drill)
     nightly = commands.add_parser(
         "coord-nightly-loop",
         help="bounded unattended relay loop: one deliver or one readback per tick")

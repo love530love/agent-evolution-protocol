@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 15,
-    "mutating": 71,
+    "mutating": 72,
     "read-only": 22
   },
   "commands": [
@@ -628,11 +628,65 @@
           "kind": "flag",
           "nargs": 0,
           "required": false
+        },
+        {
+          "default": false,
+          "dest": "serve",
+          "flags": [
+            "--serve"
+          ],
+          "help": "run bounded repeated passes instead of one pass",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": 30.0,
+          "dest": "interval",
+          "flags": [
+            "--interval"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 1,
+          "dest": "max_ticks",
+          "flags": [
+            "--max-ticks"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "stop_file",
+          "flags": [
+            "--stop-file"
+          ],
+          "kind": "option",
+          "required": false
         }
       ],
       "documented": true,
       "name": "coord-autonomous",
       "purpose": "One bounded duty-officer pass: sense, judge, decide, optional act, loop.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "drill_root",
+          "flags": [
+            "--drill-root"
+          ],
+          "help": "replay in a specific isolated root instead of a temp dir",
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-autonomous-drill",
+      "purpose": "Fault-injection drill for the autonomous coordinator, isolated by default.",
       "risk": "mutating"
     },
     {
@@ -7168,9 +7222,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 108,
-  "digest": "sha256:eed7fa059ea4c1c0bccf5615e4ddea567ece6af955cffbdec463fd55a04fd142",
-  "documented": 45,
+  "count": 109,
+  "digest": "sha256:eb46d33cdffb37489487ead65b4ad945e924e9d9db6a1baf8e46a152fae211e3",
+  "documented": 46,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

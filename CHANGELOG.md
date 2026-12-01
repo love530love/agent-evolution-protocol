@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.64 — Ledged duty drill and bounded值守 loop
+
+- Add `coordination.autonomous_drill` and `aep coord-autonomous-drill`: 18-point fault-injection drill exercising the real decision layer in an isolated root, with a deterministic dispatch ledger. It proves empty/stale HOLD, dry-run no-dispatch, one-call apply, failure-no-retry, closure-gated COMPLETE, and zero self-written ACK files. It never touches the live coordination root or sends desktop input.
+- Add bounded `serve` mode to `coord-autonomous` (`--serve --max-ticks --interval --stop-file`). Each tick is a read-only pass by default; `--apply` still allows at most one dispatch, and a failed dispatch stops the loop so a possible send is never retried. Real two-tick run stayed HOLD with zero writes.
+- Led the real environment probe: Qoder/WorkBuddy UIA trees are opaque, GitHub Copilot has no visible window, and WorkBuddyAI has a usable UIA tree but `SESSION_UNATTESTED` with no anchor. No client had message-visible, ACK, or result evidence, so the drill is explicitly a state-machine rehearsal, not a real delivery. Record the evidence in `docs/AUTONOMOUS_DRILL_EVIDENCE.zh-CN.md`.
+- Regenerate `docs/coordination/skill-manifest.json` and `SKILL.md` (109 commands).
+
 ## 0.6.63 — Autonomous coordinator duty layer
 
 - Add `coordination.autonomous_coordinator` and `aep coord-autonomous`: one bounded sense -> judge -> decide -> act -> loop pass that turns the existing four chains (campaign_tick, mission_pulse, coordinator_tick, loop_verdict/closure_audit) into an auditable duty officer. It answers what was seen, what is blocked, what the next action is, and why nothing was sent.
