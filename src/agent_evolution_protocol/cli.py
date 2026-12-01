@@ -3777,6 +3777,16 @@ def coord_relay_drill(args: argparse.Namespace) -> None:
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def coord_session_readiness(args: argparse.Namespace) -> None:
+    """Read-only original-session anchor readiness; not a delivery or ACK claim."""
+    from agent_evolution_protocol.coordination import session_readiness
+    root = coord_root(args)
+    print(json.dumps(session_readiness.report(
+        root, agents=list(getattr(args, "agent", None) or []),
+        fresh_hours=float(getattr(args, "fresh_hours", 2.0))),
+        ensure_ascii=False, indent=2))
+
+
 def coord_autonomous_drill(args: argparse.Namespace) -> None:
     """Fault-injection drill for the autonomous coordinator, isolated by default."""
     from agent_evolution_protocol.coordination import autonomous_drill
@@ -4682,6 +4692,12 @@ def build_parser() -> argparse.ArgumentParser:
     autodrill.add_argument("--drill-root", type=Path,
                            help="replay in a specific isolated root instead of a temp dir")
     autodrill.set_defaults(func=coord_autonomous_drill)
+    readiness = commands.add_parser(
+        "coord-session-readiness",
+        help="read-only original-session anchor readiness; READY is not a delivery claim")
+    readiness.add_argument("--agent", action="append", default=None)
+    readiness.add_argument("--fresh-hours", type=float, default=2.0)
+    readiness.set_defaults(func=coord_session_readiness)
     nightly = commands.add_parser(
         "coord-nightly-loop",
         help="bounded unattended relay loop: one deliver or one readback per tick")

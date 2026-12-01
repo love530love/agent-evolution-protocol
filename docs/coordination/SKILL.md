@@ -4,10 +4,10 @@
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**109**
-- 风险分布：read-only 22、mutating 72、irreversible 15
-- 用途已记录：**46** / 109（未记录 63，只允许减少）
-- 清单摘要：`sha256:eb46d33cdffb37489487ead65b4ad945e924e9d9db6a1baf8e46a152fae211e3`
+- 命令总数：**110**
+- 风险分布：read-only 22、mutating 73、irreversible 15
+- 用途已记录：**47** / 110（未记录 63，只允许减少）
+- 清单摘要：`sha256:0af559131264b607a37d208c511b55c8c608d66869a1483238365beaf8da4020`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -108,6 +108,7 @@
 | `coord-result-check` | read-only | `—` | Verify that declared deliverables exist and match their declared identity. |
 | `coord-route` | read-only | `--observation --window` | Replay a routing decision from recorded receipts, offline. |
 | `coord-send` | irreversible | `--from --to --topic --kind` | *未记录* |
+| `coord-session-readiness` | mutating | `—` | Read-only original-session anchor readiness; not a delivery or ACK claim. |
 | `coord-session-set` | mutating | `--agent` | *未记录* |
 | `coord-skill-manifest` | mutating | `—` | Describe the command surface from the parser that defines it. |
 | `coord-status` | read-only | `—` | *未记录* |

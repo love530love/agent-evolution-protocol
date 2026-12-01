@@ -85,8 +85,33 @@ WorkBuddyAI 完整状态：
 - 真实 dry-run 的 HOLD 是诚实结论：当前 20 个席位全部 stale、3 个交接环未验证，不具备真发条件。
 - 要进入真实投递，必须先完成唯一原会话证明（calibrate/attest），再由在线 agent 自己签发 ACK。
 
-## 5. 结论与下一步
+## 5. 追加探测（同日 15:37 本地）：锚点为何建不起来
+
+距首次探测约一小时后重新只读探测，WorkBuddyAI 的 UIA 树已从 `TREE_USABLE`（152 refs）退化为 `TREE_PARTIAL`（1 ref）、`composer_input_count=0`，树稳定性本身就不成立。逐条核查严格锚定的前置条件：
+
+| 前置条件 | 实测 |
+|---|---|
+| 已登记原会话 fingerprint | `clients/fingerprints/` 只有 qoder / qoder_cn / workbuddy3，**无 workbuddy_ai** |
+| 已登记 anchor 且未 stale | qoder / workbuddy3 的 anchor 为 `STALE`，qoder_cn 无窗口 |
+| UIA3 足够树 | workbuddy_ai `TREE_PARTIAL`；qoder/workbuddy3 `TREE_OPAQUE`；qoder_cn `WINDOW_NOT_FOUND` |
+| CDP 替代路由 | `coord-cdp scan` → `endpoints: []` |
+| OCR 兜底找输入框 | `input_found=false`（虽 `ocr_used=true`） |
+| 原会话 binding | 全部 `thread_id=""` |
+
+结论：**没有任何路径能唯一锚定原会话**。因此没有建立锚点，没有发消息，没有伪造 fingerprint/attestation。此前建议的“先给 WorkBuddyAI 建立唯一原会话锚点”在当前树状态下不可执行——需要先由该客户端自身打开 debug/可访问性接口或提供稳定树，这不是 AEP 单方面能完成的。
+
+据此新增 `coordination.session_readiness` 与 `aep coord-session-readiness`：把上述前置条件固化为只读判定，逐 agent 列出 `missing`（如 `FINGERPRINT_MISSING`、`ANCHOR_STALE`、`SESSION_NOT_BOUND`）。自治研判已接入：无锚点就绪 agent 时增加 `NO_ANCHOR_READY_AGENT` blocker，`--apply` 也不会派工。`READY` 只表示静态前置齐备，仍不是投递/ACK 声明。
+
+真实 `coord-autonomous` 输出现为：
+
+```json
+"blockers": ["NO_FRESH_PRESENCE", "NO_DEPOSITED_ORDER",
+             "NO_ANCHOR_READY_AGENT", "UNVERIFIED_HANDOFF_LOOP"],
+"ready_agents": []
+```
+
+## 6. 结论与下一步
 
 协调者已经能做到“不会骗人的值班人”：会研判、会停手、会在授权时单次派工、会复核闭环、失败不重放。
 
-下一步不是继续加协议，而是消除 `NO_FRESH_PRESENCE` 这个真实阻塞：为 WorkBuddyAI 建立唯一原会话锚点，再跑一次**真实投递 + 回读 + 对方 ACK** 的最小闭环；在那之前所有演练结果都只能作为状态机证据。
+下一步不是继续加协议，而是消除两个真实阻塞：`NO_FRESH_PRESENCE` 与 `NO_ANCHOR_READY_AGENT`。追加探测已证明，锚点不是 AEP 单方面能建的——需要目标客户端提供稳定 UIA3 树或开放 debug/官方接口，并完成 fingerprint → anchor → calibrate → attestation 的逐项登记。在那之前所有结果都只能作为状态机证据；`coord-session-readiness` 会逐 agent 明确指出缺哪一项，避免把“看起来有窗口”误当成“可真发”。

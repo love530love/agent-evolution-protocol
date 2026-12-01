@@ -76,6 +76,21 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(verdict["status"], "READY")
         self.assertEqual(verdict["blockers"], [])
 
+    def test_no_anchor_ready_agent_blocks_dispatch(self):
+        snap = _snapshot(online=2, deposited=1)
+        snap["session_readiness"] = {"ready": [], "blocked_agents": 5}
+        verdict = ac.judge(snap)
+        self.assertEqual(verdict["status"], "HOLD")
+        self.assertIn("NO_ANCHOR_READY_AGENT", verdict["blockers"])
+        self.assertEqual(ac.decide(verdict, apply=True)["action"], "hold")
+
+    def test_anchor_ready_agent_allows_dispatch(self):
+        snap = _snapshot(online=2, deposited=1)
+        snap["session_readiness"] = {"ready": ["qoder"], "blocked_agents": 4}
+        verdict = ac.judge(snap)
+        self.assertEqual(verdict["status"], "READY")
+        self.assertNotIn("NO_ANCHOR_READY_AGENT", verdict["blockers"])
+
     def test_unverified_loop_blocks_dispatch(self):
         verdict = ac.judge(_snapshot(
             online=2, deposited=1,

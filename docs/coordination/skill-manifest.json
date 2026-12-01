@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 15,
-    "mutating": 72,
+    "mutating": 73,
     "read-only": 22
   },
   "commands": [
@@ -4698,6 +4698,31 @@
             "--agent"
           ],
           "kind": "option",
+          "required": false
+        },
+        {
+          "default": 2.0,
+          "dest": "fresh_hours",
+          "flags": [
+            "--fresh-hours"
+          ],
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-session-readiness",
+      "purpose": "Read-only original-session anchor readiness; not a delivery or ACK claim.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "agent",
+          "flags": [
+            "--agent"
+          ],
+          "kind": "option",
           "required": true
         },
         {
@@ -7222,9 +7247,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 109,
-  "digest": "sha256:eb46d33cdffb37489487ead65b4ad945e924e9d9db6a1baf8e46a152fae211e3",
-  "documented": 46,
+  "count": 110,
+  "digest": "sha256:0af559131264b607a37d208c511b55c8c608d66869a1483238365beaf8da4020",
+  "documented": 47,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

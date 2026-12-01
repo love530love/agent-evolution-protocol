@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from . import bridge, campaign_tick, closure_audit, commander, coordinator_tick
-from . import loop_verdict, presence, unattended_queue
+from . import loop_verdict, presence, session_readiness, unattended_queue
 
 SCHEMA = "aep-autonomous-coordinator-v1"
 NOTE = (
@@ -98,6 +98,8 @@ def sense(root: Path, *, bridge_root: Path | None = None,
     orders = _safe("commander", lambda: commander.status(root), unavailable)
     queue = _safe("unattended", lambda: unattended_queue.status(root), unavailable)
     due = _safe("campaign_due", lambda: campaign_tick.next_due(root), unavailable)
+    readiness = _safe("session_readiness", lambda: session_readiness.report(root),
+                      unavailable)
 
     events = _delegation_events(root)
     verdicts: list[dict] = []
@@ -139,6 +141,8 @@ def sense(root: Path, *, bridge_root: Path | None = None,
         "next_due_at": (due or {}).get("next_due_at") or "",
         "loop_verdicts": verdicts,
         "closure": closure,
+        "session_readiness": {"ready": (readiness or {}).get("ready") or [],
+                              "blocked_agents": len((readiness or {}).get("agents") or [])},
         "unavailable": unavailable,
     }
 
@@ -159,6 +163,12 @@ def judge(snapshot: dict) -> dict:
         blockers.append("NO_FRESH_PRESENCE")
     if by_state.get("DEPOSITED", 0) <= 0:
         blockers.append("NO_DEPOSITED_ORDER")
+    if "session_readiness" in snapshot:
+        readiness = snapshot.get("session_readiness") or {}
+        if "session_readiness" in unavailable:
+            blockers.append("SESSION_READINESS_UNAVAILABLE")
+        elif not readiness.get("ready"):
+            blockers.append("NO_ANCHOR_READY_AGENT")
     if any(key.startswith("loop_verdict:") for key in unavailable):
         blockers.append("LOOP_VERDICT_UNAVAILABLE")
     if "closure_audit" in unavailable:

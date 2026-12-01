@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.65 — Session-anchor readiness enters the duty loop
+
+- Add `coordination.session_readiness` and `aep coord-session-readiness`: a read-only report that turns strict original-session prerequisites (fingerprint, non-stale anchor, strict attestation, route calibration, session binding, fresh presence, attestation record) into per-agent `missing` lists. `READY` is explicitly NOT a delivery, message-visible, ACK, or result claim.
+- Wire readiness into the autonomous coordinator: `sense` records it and `judge` adds `NO_ANCHOR_READY_AGENT` when no agent has a complete anchor, so `--apply` cannot dispatch into an unanchored session.
+- Led a second live probe: WorkBuddyAI's UIA tree had degraded from 152 refs to `TREE_PARTIAL` (1 ref) within an hour; CDP scan returned no endpoints; OCR found no input; qoder/workbuddy3 anchors are STALE with opaque trees; qoder_cn has no window. No fingerprint exists for workbuddy_ai. No anchor was created and no message was sent — the prerequisites are not under AEP's sole control. Record all of it in `docs/AUTONOMOUS_DRILL_EVIDENCE.zh-CN.md`.
+- Add tests for readiness and anchor-gated dispatch; regenerate the command manifest (110 commands).
+
 ## 0.6.64 — Ledged duty drill and bounded值守 loop
 
 - Add `coordination.autonomous_drill` and `aep coord-autonomous-drill`: 18-point fault-injection drill exercising the real decision layer in an isolated root, with a deterministic dispatch ledger. It proves empty/stale HOLD, dry-run no-dispatch, one-call apply, failure-no-retry, closure-gated COMPLETE, and zero self-written ACK files. It never touches the live coordination root or sends desktop input.
