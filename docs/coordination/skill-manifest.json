@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 15,
-    "mutating": 73,
+    "mutating": 74,
     "read-only": 22
   },
   "commands": [
@@ -2226,6 +2226,22 @@
       "name": "coord-delivery-audit",
       "purpose": "Read-only evidence ladder for all locally recorded deliveries.",
       "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "agent",
+          "flags": [
+            "--agent"
+          ],
+          "kind": "option",
+          "required": true
+        }
+      ],
+      "documented": true,
+      "name": "coord-delivery-readiness",
+      "purpose": "Read-only delivery preflight: can this agent receive a message right now?",
+      "risk": "mutating"
     },
     {
       "arguments": [
@@ -7247,9 +7263,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 110,
-  "digest": "sha256:0af559131264b607a37d208c511b55c8c608d66869a1483238365beaf8da4020",
-  "documented": 47,
+  "count": 111,
+  "digest": "sha256:2b5046ec7203bfaa4b472b669b85ff4c7369b21abc5aee841ac227da2a286527",
+  "documented": 48,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

@@ -4,10 +4,10 @@
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**110**
-- 风险分布：read-only 22、mutating 73、irreversible 15
-- 用途已记录：**47** / 110（未记录 63，只允许减少）
-- 清单摘要：`sha256:0af559131264b607a37d208c511b55c8c608d66869a1483238365beaf8da4020`
+- 命令总数：**111**
+- 风险分布：read-only 22、mutating 74、irreversible 15
+- 用途已记录：**48** / 111（未记录 63，只允许减少）
+- 清单摘要：`sha256:2b5046ec7203bfaa4b472b669b85ff4c7369b21abc5aee841ac227da2a286527`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -71,6 +71,7 @@
 | `coord-codex-rollout` | mutating | `ACTION` | Read a Codex Desktop thread result from its local rollout, read-only. |
 | `coord-commander` | irreversible | `ACTION` | Queue directives, run the unattended loop, and prove every transition. |
 | `coord-delivery-audit` | read-only | `—` | Read-only evidence ladder for all locally recorded deliveries. |
+| `coord-delivery-readiness` | mutating | `--agent` | Read-only delivery preflight: can this agent receive a message right now? |
 | `coord-delivery-status` | read-only | `--to --id` | Report observed mailbox state; never infer model receipt from file presence. |
 | `coord-dependencies` | read-only | `--baseline --wheelhouse --output` | *未记录* |
 | `coord-dependency-audit` | read-only | `--lock --output` | *未记录* |

@@ -152,7 +152,31 @@ WorkBuddyAI 完整状态：
 
 含义：WorkBuddyAI 可以做**非严格**的 OCR 投递，但不能作为严格闭环主体；`READY` 仍要求严格路线齐备。
 
-## 7. 结论与下一步
+## 7. 真实投递尝试：自指死锁（同日 21:52 本地）
+
+用户选择“发一条无害测试消息”，于是执行真实投递尝试：
+
+1. 生成事件 `EVT-83AD81AD02`，消息明确标注 `[AEP-TEST]`，并说明“收到请忽略”。
+2. 只读预检 `delivery_preflight.preflight` 返回 `DEFERRED`：`TRANSCRIPT_UNREADABLE`、`INPUT_NOT_FOUND`、`INPUT_REGION_MISSING`、`ACTIVITY_UNKNOWN`。
+3. 将 WorkBuddyAI 窗口前台化后重新观察：`ocr_skipped_reason=""`（OCR 已执行）、`activity_state="busy"`、`busy_hits=["正在执行"]`、`ready_hits=["发送"]`、`input_found=false`。
+4. 起后台守候脚本，每 4 秒轮询一次，要求 `input_found=true` 且 `state!=busy` 才发送一次。**27 次轮询全部 busy，0 次发送**，脚本按设计超时退出，没有硬发。
+
+原因不是工具坏了，而是结构性自指死锁：
+
+> 目标会话就是协调者（本 Agent）正在回复的会话。只要协调者在工作，该会话就处于“正在执行”，永远不会 `ready`。
+
+换目标也未能绕开：
+
+| 目标 | 结果 |
+|---|---|
+| WorkBuddyAI | `busy`（自指死锁） |
+| Qoder | 前台化后仍 `busy`，`input_found=false` |
+| WorkBuddy（国内版） | `LAUNCH_FORBIDDEN: no window for this agent`，注册 exe 与实际进程不匹配 |
+| GitHub Copilot | 无可见窗口 |
+
+据此新增 `aep coord-delivery-readiness --agent <name>`：把只读投递预检暴露成命令，派工前就能知道目标“现在能不能收”，而不是等 `commander` 发不出去才发现。该命令只读，`ui_input_performed=false`，`advisory_only=true`。
+
+## 8. 结论与下一步
 
 协调者已经能做到“不会骗人的值班人”：会研判、会停手、会在授权时单次派工、会复核闭环、失败不重放。
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.67 — Explicit delivery preflight and a self-session deadlock finding
+
+- Add `aep coord-delivery-readiness --agent <name>`: exposes the existing read-only `delivery_preflight.preflight` so a caller can ask whether an agent can receive right now. It never focuses, types, or sends, and reports `advisory_only=true`.
+- Led a real delivery attempt to WorkBuddyAI with `EVT-83AD81AD02` and a harmless `[AEP-TEST]` message. Preflight returned `DEFERRED` (`TRANSCRIPT_UNREADABLE`, `INPUT_NOT_FOUND`); after foregrounding, OCR ran but reported `activity_state=busy` (`busy_hits=["正在执行"]`). A background waiter polled 27 times, saw `busy` every time, and sent nothing. Qoder was also busy with no located input, WorkBuddy (CN) had no matching window, and GitHub Copilot had no visible window.
+- The root cause is a structural self-reference deadlock: the target session is the one the coordinator is replying in, so it never becomes `ready` while the coordinator works. This is recorded as an evidence boundary, not papered over; no message was sent and no ACK was minted.
+- Add preflight tests and regenerate the command manifest (111 commands).
+
 ## 0.6.66 — Dual-route session readiness and a real anchor attempt
 
 - `session_readiness` now separates the strict UIA3 route from the OCR fallback: `strict_route` reports `CONFIGURED` / `UNSUPPORTED_OCR_ONLY` / `NOT_CONFIGURED`, and `ocr_route` reports `AVAILABLE_NON_STRICT` when a client has an OCR profile with session and composer markers. OCR is never treated as a strict-attestation substitute, and a client with neither route is named `NO_DELIVERY_ROUTE`.

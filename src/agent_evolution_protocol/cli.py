@@ -3777,6 +3777,14 @@ def coord_relay_drill(args: argparse.Namespace) -> None:
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def coord_delivery_readiness(args: argparse.Namespace) -> None:
+    """Read-only delivery preflight: can this agent receive a message right now?"""
+    from agent_evolution_protocol.coordination import delivery_preflight
+    root = coord_root(args)
+    print(json.dumps(delivery_preflight.preflight(root, valid_agent(args.agent)),
+                     ensure_ascii=False, indent=2))
+
+
 def coord_session_readiness(args: argparse.Namespace) -> None:
     """Read-only original-session anchor readiness; not a delivery or ACK claim."""
     from agent_evolution_protocol.coordination import session_readiness
@@ -4698,6 +4706,11 @@ def build_parser() -> argparse.ArgumentParser:
     readiness.add_argument("--agent", action="append", default=None)
     readiness.add_argument("--fresh-hours", type=float, default=2.0)
     readiness.set_defaults(func=coord_session_readiness)
+    delivery = commands.add_parser(
+        "coord-delivery-readiness",
+        help="read-only delivery preflight for one agent; never types or focuses")
+    delivery.add_argument("--agent", required=True)
+    delivery.set_defaults(func=coord_delivery_readiness)
     nightly = commands.add_parser(
         "coord-nightly-loop",
         help="bounded unattended relay loop: one deliver or one readback per tick")
