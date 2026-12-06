@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.71 — AEP to agentmesh protocol mapping
+
+- Add `docs/AGENTMESH_PROTOCOL_MAPPING_20261206.zh-CN.md`: a read-only mapping of agentmesh concepts onto AEP's existing schemas and code.
+- Decision: `service` does NOT enter `dispatch-envelope-v1`. `target` + `task` + `capability_bridge.eligibility(role, declared)` already cover selection and capability checks; a new field would duplicate the federation truth source and break a published v1.
+- Adopt the "default unreachable" idea without a schema change: use the existing `preconditions` array with a `capability:<name>` prefix, interpreted by `dispatch_contract.validate(strict=True)` against the target's capability bundle. Older orders without the prefix keep current behaviour.
+- Do not adopt signed offline-verifiable credentials or ACP yet: both require identity infrastructure or a client that cannot use the existing CLI-native route. Recorded as known gaps, not landed.
+- No agentmesh runtime was introduced; no schema or code changed.
+
 ## 0.6.70 — Third-party facility evaluation
 
 - Add `docs/THIRD_PARTY_EVALUATION_20261206.zh-CN.md`: a factual evaluation of three candidate repositories against AEP's "adopt protocols, not runtimes" rule.
