@@ -71,3 +71,13 @@ $env:PYTHONPATH = Join-Path (Get-Location) 'src'
 - **`taskkill /F` 释放端口可能要十几秒**：实测从 `taskkill` 返回到 8791 真正不再 LISTENING 用了约 17 秒（本次杀的是 venv 里的 `python.exe`）。因此“杀完立刻探测端口”会得到假阴性；判断服务死没死必须同时看心跳和端口，且不要用 1~2 秒的等待窗口。
 - **venv 启动器 pid ≠ 服务 pid**：`subprocess.Popen([sys.executable, "-m", ...])` 拿到的 pid 与子进程自己写进 `heartbeat.json` 的 `os.getpid()` 不同（实测 51904 vs 59692）。要杀真正的服务进程，读 `agentd/heartbeat.json` 的 `pid`，不要用 `restarts.jsonl` 里记录的启动 pid。
 
+
+## 2026-12-06：ep03 画面收口与 comfyui-studio 0.5.17 发布时的实测坑
+
+- **`coord-send --kind` 没有 `request`**：传 `--kind request` 直接 `argument --kind: invalid choice: 'request' (choose from update, proposal, question, result, warning, context)`，消息没发出去（退出码 2）。要对方拍板就用 `question`，提方案用 `proposal`。`coord-chat-publish` 的必填是 `--source`/`--role`，`--room agent-legion` 本次实测可用，返回 `{id, recorded_at, source}`。
+- **发完不等于送达**：`coord-delivery-status --to workbuddyai --id <event>` 实测 `DEPOSITED_UNCONFIRMED / acknowledged_at: null / execution_proven: false`。按既有约定这既不是送达也不是 ACK，禁止改通道盲重发。
+- **Qoder 本地插件安装器会裁掉上一版缓存目录**：装完 `comfyui-studio-0.5.17.zip` 后 `plugins/cache/local/comfyui-studio/` 只剩 `0.5.17/`，`0.5.16/` 直接消失。凡在记录/脚本里写死 `.../0.5.16/skills/...` 绝对路径的，发布后必须改，否则下一条命令以"文件不存在"失败。已用 0.5.17 的 `delivery_qc.py` 重跑并覆盖同名报告（判据一致：PASS 7 / WARN 0 / FAIL 1 / SKIP 1）。
+- **`unittest discover` 的两种静默假绿**（`K:\PythonProjects5\comfyui-studio`）：`-s tests -t .` 报 `ImportError: Start directory is not importable`（tests 无 `__init__.py`）；`-s . -p "test_*.py"` 更坏——`Ran 0 tests … NO TESTS RAN` 且没有非零退出提示。唯一正确形态是 `python -m unittest discover -s tests -t tests`，本次 `Ran 168 tests … OK`。
+- **ffmpeg 输出侧色彩标签会改像素**：重编码时加 `-colorspace bt709 -color_primaries bt709 -color_trc bt709`，ep03 全片 `framemd5` 对齐比较显示 **1920 帧里 167 帧变化**（连续 n1–n167），单帧 99.4% 像素位移、最大差 26/255，而 ffprobe 只显示"标签齐了"。只写 VUI 的正确形态是 `-x264-params colorprim=bt709:transfer=bt709:colormatrix=bt709`（实测前后 0 帧差异）。`-c:v copy` 不走帧处理链，输出侧 `-color*` 只让 muxer 写 `colr` box，像素不动（`delivery_master.py` 因此无需改）。判据固化为：**任何"只改元数据"的重编码，交付前必须跑前后两版全片 `framemd5` 且差异帧数为 0**。
+- **图像处理只在项目 `.venv` 里可用**：`H:/PythonProjects3/Win_ComfyUI/.venv/Scripts/python.exe` 有 cv2/PIL，Anaconda base `D:/A/python.exe` 没有 cv2。Windows 版 python 不认 git-bash 的 `/d/...` 形式路径（报 can't open file），必须传 `D:/...`；脚本里有中文 `print` 时要 `PYTHONIOENCODING=utf-8`，否则 GBK 控制台直接崩。
+- **`git push` 到 GitHub 偶发 TLS 失败**：`fatal: unable to access 'https://github.com/...': TLS connect error: error:0A000126:SSL routines::unexpected eof while reading`。本次立即重试第 1 次即成功（`0e4ad64..056a12f main -> main`）。这是代理/链路抖动，先重试一次再谈凭据或仓库配置；改完 `git status --short --branch` 确认 `main...origin/main` 无 ahead。
