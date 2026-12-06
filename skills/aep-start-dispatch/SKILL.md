@@ -131,7 +131,8 @@ model_required: false
 | 目标状态 | `activity_state=busy` | `AGENT_BUSY/DEFERRED` | 保持原 `event_id`，等下一次只读 readiness probe；不得换通道重发 |
 | `coord-guided-retry` | `uncertain-outcome` | 写结果未知 | 停止；不得重放写操作，必要时标 `UNKNOWN` |
 | `coord-delivery-status` | 无该 `id` 记录 | 没有可证明的投递 | 停止，不要推断「对方应该收到了」 |
-| `coord-delivery-status` | `desktop=NOT_ATTEMPTED` | 只落了信箱，**从未唤醒** | 这是发送方缺动作：补 `coord-send --dispatch` 或 `coord-wake`，不得写「已送达待回复」 |
+| `coord-delivery-status` | `desktop=NOT_ATTEMPTED` + `wake_route=available` | 只落了信箱，**从未唤醒**，但目标可唤醒 | 这是发送方缺动作：补 `coord-send --dispatch` 或 `coord-wake`，不得写「已送达待回复」 |
+| `coord-delivery-status` | `wake_route=none` | 目标既无 `wake_adapters/<agent>.ps1` 也无 `ui_profiles/<agent>.json`，唤醒平面不可达 | **禁止再补投递**（只会停在 `MAILBOX_ONLY`）；改走军团房间或用户转达，并在结论里写明通道限制 |
 | `coord-delivery-status` | `target_presence=stale` / `unknown` | 目标无新鲜在线证据 | 唤醒会被闸门拒；只能由目标自己在原会话续租（`join-agent.ps1`），不得代报 |
 
 ## 失败处置

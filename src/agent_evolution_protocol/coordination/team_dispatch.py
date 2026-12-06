@@ -25,6 +25,16 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def has_wake_route(root: Path, agent: str) -> bool:
+    """Whether an adapter or UI profile exists that could wake ``agent``.
+
+    Absence here is structural, not a matter of presence: a delegation to such an
+    agent can only ever reach its mailbox, so no ACK can arrive by waiting.
+    """
+    adapters = Path(__file__).resolve().parent / "wake_adapters"
+    return (adapters / f"{agent}.ps1").is_file() or (Path(root) / "ui_profiles" / f"{agent}.json").is_file()
+
+
 def _path(root: Path, group: str, name: str) -> Path:
     return Path(root) / "delegation" / group / f"{name}.json"
 
@@ -124,9 +134,7 @@ def process_one(root: Path, bridge_root: Path, request_path: Path) -> dict:
         message_path = bridge_root / "messages" / target / f"{event_id}.json"
         if not message_path.exists():
             bridge.write(message_path, mailbox)
-        adapter = Path(__file__).resolve().parent / "wake_adapters" / f"{target}.ps1"
-        profile = root / "ui_profiles" / f"{target}.json"
-        has_adapter = adapter.is_file() or profile.is_file()
+        has_adapter = has_wake_route(root, target)
         relay = ""
         if has_adapter:
             wake = {"id": event_id, "type": "wake_request", "at": request["created_at"],
@@ -148,9 +156,7 @@ def process_one(root: Path, bridge_root: Path, request_path: Path) -> dict:
                 name = candidate["agent"]
                 if name in {sender, target} or candidate["state"] != "online":
                     continue
-                candidate_adapter = adapter.with_name(f"{name}.ps1")
-                candidate_profile = root / "ui_profiles" / f"{name}.json"
-                if candidate_adapter.is_file() or candidate_profile.is_file():
+                if has_wake_route(root, name):
                     relay = name
                     break
             if relay:
@@ -221,9 +227,7 @@ def acknowledge(root: Path, bridge_root: Path, *, event_id: str, agent: str,
         response_path = Path(bridge_root) / "messages" / receipt["from"] / f"{response_id}.json"
         if not response_path.exists():
             bridge.write(response_path, response)
-        sender_adapter = Path(__file__).resolve().parent / "wake_adapters" / f"{receipt['from']}.ps1"
-        sender_profile = Path(root) / "ui_profiles" / f"{receipt['from']}.json"
-        if sender_adapter.is_file() or sender_profile.is_file():
+        if has_wake_route(root, receipt["from"]):
             wake_path = Path(bridge_root) / "wake_queue" / f"{response_id}.json"
             if not wake_path.exists():
                 bridge.write(wake_path, {"id": response_id, "type": "wake_request",

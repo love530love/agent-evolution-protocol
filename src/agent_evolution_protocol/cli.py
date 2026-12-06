@@ -85,6 +85,7 @@ from agent_evolution_protocol.coordination import wheel_compare
 from agent_evolution_protocol.coordination import dependency_gate
 from agent_evolution_protocol.coordination import delivery_audit
 from agent_evolution_protocol.coordination import presence
+from agent_evolution_protocol.coordination import team_dispatch
 from agent_evolution_protocol.coordination import claim_conflicts
 from agent_evolution_protocol.coordination import process_probe
 from agent_evolution_protocol.coordination import agent_identity
@@ -741,7 +742,13 @@ def coord_delivery_status(args: argparse.Namespace) -> None:
                 if item.get("id") == args.id), {})
     desktop = row.get("desktop", "NOT_ATTEMPTED")
     target_presence = presence.state(root, who)
-    if desktop == "NOT_ATTEMPTED":
+    wake_route = "available" if team_dispatch.has_wake_route(root, who) else "none"
+    if desktop == "NOT_ATTEMPTED" and wake_route == "none":
+        note = ("No desktop order was recorded, so the recipient was never woken; a mailbox file "
+                f"is not a reply pending. Presence of {who}: {target_presence}. {who} has no wake "
+                "adapter or UI profile, so coord-send --dispatch would also stop at MAILBOX_ONLY. "
+                "Route through the legion room or the user instead.")
+    elif desktop == "NOT_ATTEMPTED":
         note = ("No desktop order was recorded, so the recipient was never woken; a mailbox file "
                 f"is not a reply pending. Presence of {who}: {target_presence}. Use "
                 "coord-send --dispatch or coord-wake to attempt delivery, then re-check.")
@@ -752,6 +759,7 @@ def coord_delivery_status(args: argparse.Namespace) -> None:
                       "state": "ACKNOWLEDGED" if ack else "DEPOSITED_UNCONFIRMED",
                       "deposited_at": message.get("at"), "acknowledged_at": ack.get("at") if ack else None,
                       "desktop": desktop,
+                      "wake_route": wake_route,
                       "next_required": row.get("next_required", "CLIENT_BOUND"),
                       "target_presence": target_presence,
                       "execution_proven": False, "note": note}, ensure_ascii=False, indent=2))

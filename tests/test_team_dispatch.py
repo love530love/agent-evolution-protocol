@@ -92,3 +92,14 @@ def test_file_only_request_is_validated_and_rejected_without_online_sender():
         receipt = team_dispatch.process_one(root, bridge, path)
         assert receipt["state"] == "REJECTED"
         assert not (bridge / "wake_queue" / (id_ + ".json")).exists()
+
+
+def test_wake_route_is_one_rule_covering_adapters_and_profiles():
+    with tempfile.TemporaryDirectory() as folder:
+        root, _ = _roots(folder)
+        assert team_dispatch.has_wake_route(root, "unadapted_agent") is False
+        assert team_dispatch.has_wake_route(root, "workbuddy") is True
+        profile = root / "ui_profiles" / "profiled_agent.json"
+        profile.parent.mkdir(parents=True)
+        profile.write_text(json.dumps({"transport": "uia"}), encoding="utf-8")
+        assert team_dispatch.has_wake_route(root, "profiled_agent") is True

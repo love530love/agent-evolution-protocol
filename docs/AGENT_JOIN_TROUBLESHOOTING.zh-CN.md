@@ -81,6 +81,9 @@ if presence.effective(row) != "online":
    0.6.76 起同一条回执还直接给 `desktop` 与 `target_presence`：`desktop=NOT_ATTEMPTED`
    意味着 `commander/state/` 里没有这条订单，**发送方从未尝试唤醒**——那是自己的动作缺失，
    不是对方沉默；`target_presence=stale`/`unknown` 时唤醒会被 `SENDER_NOT_ONLINE` 一类的闸门拒掉。
+   0.6.77 起再看 `wake_route`：`none` 表示目标既没有 `wake_adapters/<agent>.ps1` 也没有
+   `ui_profiles/<agent>.json`，**这个身份在唤醒平面里不可达**（如只有协作信箱的 `workbuddyai`），
+   此时补 `--dispatch` 只会再落一个 `MAILBOX_ONLY`；换军团房间或用户转达，不要把它记成对方失约。
 6. **`--coord-root` 指到仓库根 = 静默空答**（2026-12-06 实测踩过，见
    `docs/LEGION_ANNOUNCE.zh-CN.md` 坑 4）—— `coord-status` 仍会回一份完整 JSON，
    但 `sessions` 来自内置名单、`unread` 全 0、`tasks: []`，`coord-chat-read --latest`

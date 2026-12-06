@@ -320,6 +320,43 @@ class CoordinationCliTest(unittest.TestCase):
                 cli.coord_delivery_status(SimpleNamespace(coord_root=root, to="workbuddyai", id=mid))
             self.assertEqual("online", json.loads(output.getvalue())["target_presence"])
 
+    def test_delivery_status_says_when_a_dispatch_could_never_wake_the_target(self):
+        # Telling a sender to run --dispatch for an identity with no adapter and
+        # no profile only produces another MAILBOX_ONLY, which is how a handoff
+        # sat unanswered for hours while everyone waited for an ACK.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with redirect_stdout(StringIO()) as output:
+                cli.coord_send(SimpleNamespace(coord_root=root, sender="qoder", to="workbuddyai",
+                                               topic="AUDIO", kind="question", text="handoff",
+                                               text_file=None, dispatch=False, mailbox_only=True,
+                                               allow_launch=False))
+            mid = json.loads(output.getvalue())["id"]
+            with redirect_stdout(StringIO()) as output:
+                cli.coord_delivery_status(SimpleNamespace(coord_root=root, to="workbuddyai", id=mid))
+            status = json.loads(output.getvalue())
+            self.assertEqual("none", status["wake_route"])
+            self.assertIn("MAILBOX_ONLY", status["note"])
+
+    def test_delivery_status_recommends_dispatch_only_when_a_route_exists(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            profile = root / "ui_profiles" / "workbuddyai.json"
+            profile.parent.mkdir(parents=True)
+            profile.write_text(json.dumps({"transport": "uia"}), encoding="utf-8")
+            with redirect_stdout(StringIO()) as output:
+                cli.coord_send(SimpleNamespace(coord_root=root, sender="qoder", to="workbuddyai",
+                                               topic="AUDIO", kind="question", text="handoff",
+                                               text_file=None, dispatch=False, mailbox_only=True,
+                                               allow_launch=False))
+            mid = json.loads(output.getvalue())["id"]
+            with redirect_stdout(StringIO()) as output:
+                cli.coord_delivery_status(SimpleNamespace(coord_root=root, to="workbuddyai", id=mid))
+            status = json.loads(output.getvalue())
+            self.assertEqual("available", status["wake_route"])
+            self.assertIn("coord-send --dispatch", status["note"])
+            self.assertNotIn("MAILBOX_ONLY", status["note"])
+
 
 if __name__ == "__main__":
     unittest.main()

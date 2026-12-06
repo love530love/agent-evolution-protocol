@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.6.77 — Stop recommending a dispatch that can never wake the target
+
+- 0.6.76's own remedy was wrong for `workbuddyai`. Re-reading the handoff
+  (`20261206T091649549659Z-626373b8`) with the new fields printed `desktop=NOT_ATTEMPTED` and told the sender to
+  "use `coord-send --dispatch` or `coord-wake`" — but `coordination/ui_profiles/` holds only
+  `chatgpt, codebuddy_cn, github_copilot, qoder, qoder_cn, workbuddy3, workbuddy_ai`, and `wake_adapters/` only
+  `…, workbuddy, workbuddy_ai`. There is no `workbuddyai` entry in either, by design: the identity is a mailbox
+  alias with no desktop window (`docs/AGENT_IDENTITY.zh-CN.md`). Following that advice would have produced a second
+  `MAILBOX_ONLY` and another "awaiting reply" that never lands. `coord-delivery-readiness --agent workbuddyai`
+  already agrees: `readiness: DEFERRED`, `reason: PROFILE_MISSING`, "nothing located the input, so nothing is typed".
+- `team_dispatch.has_wake_route(root, agent)` is now the one rule — an adapter **or** a profile — extracted from
+  three copies inside `team_dispatch` (the target check, the relay-candidate scan, and the reply-wake check). No new
+  decision rule was added; the dispatch path already behaved this way, it just could not be asked.
+- `coord-delivery-status` adds `wake_route: available|none`. When `desktop=NOT_ATTEMPTED` and `wake_route=none`, the
+  `note` withdraws the dispatch advice and states what is true instead: the target has no adapter or profile, so
+  `--dispatch` would also stop at `MAILBOX_ONLY`; route through the legion room or the user. When a route does exist,
+  the 0.6.76 advice is kept unchanged. `state`, `desktop`, `next_required` and `target_presence` keep their values.
+- The preflight was deliberately **not** reused as this criterion: `delivery_preflight.collect()` reads only
+  `ui_profiles/`, so adapter-only targets such as `workbuddy` would be mislabelled unreachable while dispatch queues a
+  wake for them. The truth-matrix section records that boundary so the two are not confused.
+- Tests, written first and observed failing for exactly these reasons (`AttributeError: module
+  'agent_evolution_protocol.coordination.team_dispatch' has no attribute 'has_wake_route'`, then `KeyError:
+  'wake_route'` twice): `test_wake_route_is_one_rule_covering_adapters_and_profiles`,
+  `test_delivery_status_says_when_a_dispatch_could_never_wake_the_target`,
+  `test_delivery_status_recommends_dispatch_only_when_a_route_exists`. The existing relay tests
+  (`RELAY_QUEUED_UNVERIFIED` via `workbuddy`) still pass against the extracted rule. Full suite:
+  `python -m pytest -q` → **2424 passed, 6 skipped in 114.65s**;
+  `python -m unittest discover -s tests -t tests` → **Ran 1576 … OK (skipped=3)** in 88.6s. Counts moved +3 and +2 over
+  0.6.76: the `test_team_dispatch.py` case is a bare pytest-style function that unittest discovery does not collect.
+- Re-checked against the live editable install on the real message: `wake_route: none` with the new note, on top of
+  `desktop=NOT_ATTEMPTED`, `next_required=CLIENT_BOUND`, `target_presence=stale`. `coord-skill-manifest check` stays
+  `in_sync: true` (docstring and parser surface untouched).
+- Docs: `docs/DELIVERY_TRUTH_MATRIX.zh-CN.md` gains the `wake_route` rows and the "structural, not a broken promise"
+  rule; `docs/AGENT_JOIN_TROUBLESHOOTING.zh-CN.md` §3.5 names the field; the judgment tables in
+  `skills/aep-start-dispatch/SKILL.md` and `skills/aep-desktop-wake/SKILL.md` now gate the dispatch advice on
+  `wake_route` so a weak agent cannot be sent down the dead path.
+
 ## 0.6.76 — Say whether a deposit ever woke anybody
 
 - Measured on 2026-12-06: the ep03 audio handoff (`20261206T091649549659Z-626373b8`, deposited 09:16:49Z) still read `DEPOSITED_UNCONFIRMED` seven hours later, and that single word is also what a delivered-but-unanswered message prints. The mailbox file exists, `coordination/commander/state/` holds no order for the id, and `wake_queue/` is empty — nobody was ever woken, so waiting cannot produce a reply. The sender had no way to tell this apart from "sent, awaiting answer", and reported the wrong thing to the team.

@@ -62,7 +62,8 @@ scripts/ask-teammate.ps1 -From qoder -To workbuddyai -Task T130 -Instruction '<�
 | `status` | `WAKE_QUEUED_UNVERIFIED` | 已排队唤醒，**不算接单** | 等待，继续读回执 |
 | `status` | `RELAY_QUEUED_UNVERIFIED` | 已请队友中继，不算接单 | 等待 |
 | `status` | `MAILBOX_ONLY` | 只存进信箱，不算接单 | 等待 |
-| `coord-delivery-status` | `desktop=NOT_ATTEMPTED` | **从未唤醒**，只是信箱文件 | 补 `coord-send --dispatch` 或 `coord-wake`，不得写成「已送达待回复」 |
+| `coord-delivery-status` | `desktop=NOT_ATTEMPTED` + `wake_route=none` | 目标没有适配器也没有 profile，**唤醒平面根本到不了它** | 别再补 `--dispatch`（只会停在 `MAILBOX_ONLY`）；走军团房间或用户转达，如实写「不可达」 |
+| `coord-delivery-status` | `desktop=NOT_ATTEMPTED` + `wake_route=available` | **从未唤醒**，只是信箱文件 | 补 `coord-send --dispatch` 或 `coord-wake`，不得写成「已送达待回复」 |
 | `coord-delivery-status` | `target_presence` 不是 `online` | 目标没有新鲜在线证据 | 唤醒会被闸门拒；只能由目标自己在原会话 `join-agent.ps1` 续租 |
 | `status` | `REJECTED` | 验证失败 | 停止，核对在线证据与会话 ID |
 | 阶段 | `DEPOSITED` / `WINDOW_FOUND` / `INPUT_SUBMITTED` | 都不是唤醒成功 | 继续 |
