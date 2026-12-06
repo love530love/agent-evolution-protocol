@@ -35,9 +35,8 @@ SCHEMA = "aep-legion-announce-v1"
 NOTE = ("One-shot announcement into the shared agent-legion timeline. "
         "DEPOSITED is not delivery; a wake or an ACK needs its own evidence.")
 READ_GUIDANCE = (
-    "coord-chat-read --limit N 按游标正序翻页（取 after 之后最早 N 条），不是取最新 N 条；"
-    "刚发的通报通常不在前几条。验证请用 "
-    "conversation_journal.read_events(root, after='<当日零时事件 id>', limit=500) "
+    "coord-chat-read --limit N 默认按游标正序翻页（取 after 之后最早 N 条），不是取最新 N 条；"
+    "刚发的通报通常不在前几条。验证请用 coord-chat-read --latest（取最新 N 条，忽略游标）"
     "或直接读 private_conversations/events/<event_id>.json。"
 )
 ANNOUNCE_TRAP = (

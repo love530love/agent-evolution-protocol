@@ -1225,6 +1225,17 @@
           "required": false
         },
         {
+          "default": false,
+          "dest": "latest",
+          "flags": [
+            "--latest"
+          ],
+          "help": "read the newest N events instead of paging forward from the cursor",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
           "default": 50,
           "dest": "limit",
           "flags": [
@@ -1244,8 +1255,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-chat-read",
+      "purpose": "Read journal events for an agent; --latest returns the newest matches instead of forward paging.",
       "risk": "mutating"
     },
     {
@@ -3629,6 +3641,17 @@
             "--after"
           ],
           "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "latest",
+          "flags": [
+            "--latest"
+          ],
+          "help": "return the newest matches instead of paging forward from --after",
+          "kind": "flag",
+          "nargs": 0,
           "required": false
         },
         {
@@ -7264,8 +7287,8 @@
     }
   ],
   "count": 111,
-  "digest": "sha256:2b5046ec7203bfaa4b472b669b85ff4c7369b21abc5aee841ac227da2a286527",
-  "documented": 48,
+  "digest": "sha256:1193d9cf6eefe8507b526218ca454f3113124fec07c19dcd16e782334ddde852",
+  "documented": 49,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {
@@ -7307,5 +7330,5 @@
     }
   ],
   "schema": "aep-skill-manifest-v1",
-  "undocumented": 63
+  "undocumented": 62
 }

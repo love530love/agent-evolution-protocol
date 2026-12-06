@@ -47,10 +47,10 @@ model_required: false
    python -m agent_evolution_protocol.coordination.legion_announce --coord-root coordination --source workbuddyai --text-file NOTICE_FILE --apply
    ```
 
-4. **验证新事件**：不要只看 `coord-chat-read --limit N`。它是**按游标正序翻页**，
-   返回 `after` 之后最早的 N 条，刚发的通报通常不在前几条。用
-   `conversation_journal.read_events(root, after='<当日零时事件 id>', limit=500)`
-   或直接读 `private_conversations/events/<event_id>.json`。
+4. **验证新事件**：用 `coord-chat-read --latest --limit N`（取最新 N 条，忽略游标）。
+   不带 `--latest` 时它是**按游标正序翻页**，返回 `after` 之后最早的 N 条，
+   刚发的通报通常不在前几条——那不是「没发出去」。也可直接读
+   `private_conversations/events/<event_id>.json`。
 
 5. **可选：同步各 Agent 信箱**。按 `plan.mailbox_commands` 逐条执行既有
    `coord-send --topic legion-announcement --kind context --mailbox-only`

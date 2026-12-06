@@ -53,5 +53,39 @@ class ConversationJournalTests(unittest.TestCase):
             self.assertEqual([], json.loads(output.getvalue())["events"])
 
 
+    def test_latest_returns_newest_events_in_order(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ids = [append_event(root, room="agent-legion", actor="qoder", source="qoder",
+                                kind="result", text=f"通报 {i}", session_id="", cwd=temporary)["id"]
+                   for i in range(4)]
+            self.assertEqual(ids[-2:], [e["id"] for e in read_events(root, limit=2, latest=True)])
+            self.assertEqual(ids, [e["id"] for e in read_events(root, limit=50, latest=True)])
+            with self.assertRaisesRegex(ValueError, "latest cannot be combined with after"):
+                read_events(root, after=ids[0], latest=True)
+
+    def test_cli_latest_does_not_report_acked_events_as_unread(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with redirect_stdout(StringIO()):
+                cli.coord_chat_publish(SimpleNamespace(coord_root=root, source="qoder", role="assistant",
+                    room="agent-legion", session_id="", text="最新一条", text_file=None, workspace=temporary))
+            with redirect_stdout(output := StringIO()):
+                cli.coord_chat_read(SimpleNamespace(coord_root=root, agent="workbuddyai", after=None,
+                    limit=50, include_raw=False, latest=True))
+            packet = json.loads(output.getvalue())
+            self.assertTrue(packet["latest"])
+            self.assertTrue(packet["ack_required"])
+            self.assertEqual("", packet["after"])
+            with redirect_stdout(StringIO()):
+                cli.coord_chat_ack(SimpleNamespace(coord_root=root, agent="workbuddyai", through=packet["next_cursor"]))
+            with redirect_stdout(output := StringIO()):
+                cli.coord_chat_read(SimpleNamespace(coord_root=root, agent="workbuddyai", after=None,
+                    limit=50, include_raw=False, latest=True))
+            acked = json.loads(output.getvalue())
+            self.assertEqual(packet["events"][0]["id"], acked["events"][-1]["id"])
+            self.assertFalse(acked["ack_required"])
+
+
 if __name__ == "__main__":
     unittest.main()

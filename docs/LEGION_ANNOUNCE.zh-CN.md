@@ -33,8 +33,9 @@
 所以 `--limit 2` 返回的是该 Agent 游标之后最旧的两条（实测是 2026-10-29 的事件），
 刚发布的 2026-11-05 通报根本不在结果里，看起来像「没发出去」。
 
-正确验证方式：`conversation_journal.read_events(root, after='<当日零时事件 id>', limit=500)`
-或直接读 `private_conversations/events/<event_id>.json`。
+2026-12-06 已加 `--latest`：`coord-chat-read --latest --limit N` 取**最新** N 条、忽略游标，
+专用于「刚发的东西在不在」。默认不带 `--latest` 仍是正序翻页，语义不变。
+也可直接读 `private_conversations/events/<event_id>.json`。
 新模块把这段 `read_guidance` 写进每一次回执。
 
 ### 坑 3：`command_memory.announce()` 不能发自定义通报

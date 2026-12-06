@@ -1333,16 +1333,26 @@ def chat_dispatch(args: argparse.Namespace) -> None:
 
 
 def coord_chat_read(args: argparse.Namespace) -> None:
+    """Read journal events for an agent; --latest returns the newest matches instead of forward paging.
+
+    Forward paging from a cursor hides a just-published bulletin, which reads as
+    "nothing was sent"; --latest ignores the cursor and takes the newest rows.
+    """
     root = coord_root(args)
     who = valid_agent(args.agent)
-    after = args.after if args.after is not None else chat_cursor_for(root, who)
+    latest = bool(getattr(args, "latest", False))
+    after = "" if latest else (args.after if args.after is not None else chat_cursor_for(root, who))
     try:
-        events = read_chat_events(root, after=after, limit=args.limit, include_raw=args.include_raw)
+        events = read_chat_events(root, after=after, limit=args.limit,
+                                  include_raw=args.include_raw, latest=latest)
     except ValueError as exc:
         raise ProtocolError(str(exc)) from exc
-    print(json.dumps({"agent": who, "after": after, "events": events,
+    cursor = chat_cursor_for(root, who)
+    # --latest ignores the cursor, so "unread" has to be compared against it.
+    print(json.dumps({"agent": who, "after": after, "latest": latest, "events": events,
                       "next_cursor": events[-1]["id"] if events else after,
-                      "ack_required": bool(events)}, ensure_ascii=False, indent=2))
+                      "ack_required": bool(events) and (not latest or events[-1]["id"] > cursor)},
+                     ensure_ascii=False, indent=2))
 
 
 def coord_chat_ack(args: argparse.Namespace) -> None:
@@ -3750,7 +3760,9 @@ def coord_journal_index(args: argparse.Namespace) -> None:
     from agent_evolution_protocol.coordination import journal_projection
     root = coord_root(args)
     db = args.db or (root / "journal-index.sqlite3")
-    if args.action != "search" and (args.workspace_id or args.unbound or args.room or args.contains or args.after):
+    latest = bool(getattr(args, "latest", False))
+    if args.action != "search" and (args.workspace_id or args.unbound or args.room or args.contains
+                                    or args.after or latest):
         raise ProtocolError("workspace and text filters are only supported for journal-index search")
     try:
         if args.action == "rebuild":
@@ -3761,7 +3773,7 @@ def coord_journal_index(args: argparse.Namespace) -> None:
             value = journal_projection.search(db, workspace_id=args.workspace_id,
                                               unbound=args.unbound, room=args.room,
                                               contains=args.contains, after=args.after,
-                                              limit=args.limit)
+                                              limit=args.limit, latest=latest)
     except ValueError as exc:
         raise ProtocolError(str(exc)) from exc
     print(json.dumps(value, ensure_ascii=False, indent=2))
@@ -4420,7 +4432,7 @@ def build_parser() -> argparse.ArgumentParser:
     battle = commands.add_parser("coord-battle-order"); battle.add_argument("--agent"); battle.add_argument("--text"); battle.add_argument("--to", nargs="*", default=[]); battle.add_argument("--deputy"); battle.add_argument("--evidence", nargs="*", default=[]); battle.add_argument("--reviewer"); battle.add_argument("--fix-author"); battle.add_argument("--status-task"); battle.set_defaults(func=coord_battle_order)
     chat_publish = commands.add_parser("coord-chat-publish"); chat_publish.add_argument("--source", required=True); chat_publish.add_argument("--role", choices=("user", "assistant"), required=True); chat_publish.add_argument("--room", default="workspace"); chat_publish.add_argument("--session-id"); chat_publish.add_argument("--workspace"); chat_body = chat_publish.add_mutually_exclusive_group(required=True); chat_body.add_argument("--text"); chat_body.add_argument("--text-file"); chat_publish.set_defaults(func=coord_chat_publish)
     chat_publish.add_argument("--workspace-id", help="bind the journal event to an AEP workspace")
-    chat_read = commands.add_parser("coord-chat-read"); chat_read.add_argument("--agent", required=True); chat_read.add_argument("--after"); chat_read.add_argument("--limit", type=int, default=50); chat_read.add_argument("--include-raw", action="store_true"); chat_read.set_defaults(func=coord_chat_read)
+    chat_read = commands.add_parser("coord-chat-read"); chat_read.add_argument("--agent", required=True); chat_read.add_argument("--after"); chat_read.add_argument("--latest", action="store_true", help="read the newest N events instead of paging forward from the cursor"); chat_read.add_argument("--limit", type=int, default=50); chat_read.add_argument("--include-raw", action="store_true"); chat_read.set_defaults(func=coord_chat_read)
     chat_ack = commands.add_parser("coord-chat-ack"); chat_ack.add_argument("--agent", required=True); chat_ack.add_argument("--through", required=True); chat_ack.set_defaults(func=coord_chat_ack)
     session = commands.add_parser("coord-session-set"); session.add_argument("--agent", required=True); session.add_argument("--mode", choices=("sticky", "manual", "spawn-allowed"), default="sticky"); session.add_argument("--thread-id"); session.add_argument("--new-session-policy", choices=SESSION_POLICIES, default="forbid-by-default"); session.add_argument("--handoff-style", choices=HANDOFF_STYLES, default="digest-first"); session.add_argument("--notes"); session.set_defaults(func=coord_session_set)
     wake = commands.add_parser("coord-wake"); wake.add_argument("--from", dest="sender", required=True); wake.add_argument("--to", required=True); wake.add_argument("--task", required=True); wake.add_argument("--reason", required=True); wake.add_argument("--budget", choices=WAKE_BUDGETS, default="one-shot"); wake.add_argument("--entrypoint"); wake.add_argument("--requires-user-auth", action="store_true"); wake.add_argument("--dry-run", action="store_true"); wake.add_argument("--allow-new-session", action="store_true"); wake.add_argument("--claim-timeout-seconds", type=int, default=600); wake.add_argument("--deliver-text"); wake.add_argument("--expires-in-hours", type=float, default=24.0); wake.add_argument("--defer-until"); wake.add_argument("--defer-on-exhaustion", action=argparse.BooleanOptionalAction, default=True); wake.set_defaults(func=coord_wake)
@@ -4652,6 +4664,8 @@ def build_parser() -> argparse.ArgumentParser:
     jindex.add_argument("--room", default="")
     jindex.add_argument("--contains", default="")
     jindex.add_argument("--after", default="")
+    jindex.add_argument("--latest", action="store_true",
+                        help="return the newest matches instead of paging forward from --after")
     jindex.add_argument("--limit", type=int, default=50)
     jindex.set_defaults(func=coord_journal_index)
     pe = commands.add_parser("coord-project-evidence",

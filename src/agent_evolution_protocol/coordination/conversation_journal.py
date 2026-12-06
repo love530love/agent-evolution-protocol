@@ -67,24 +67,24 @@ def cursor_for(coord_root: Path, agent: str) -> str:
 
 
 def read_events(coord_root: Path, *, after: str = "", limit: int = 50,
-                include_raw: bool = False) -> list[dict]:
+                include_raw: bool = False, latest: bool = False) -> list[dict]:
     if after and not SAFE_EVENT.fullmatch(after):
         raise ValueError("invalid cursor")
     if not 1 <= limit <= 500:
         raise ValueError("limit must be between 1 and 500")
+    if latest and after:
+        raise ValueError("latest cannot be combined with after")
     folder = archive_root(coord_root) / "events"
     if not folder.exists():
         return []
+    paths = [path for path in sorted(folder.glob("*.json")) if SAFE_EVENT.fullmatch(path.stem)]
+    paths = paths[-limit:] if latest else [path for path in paths if path.stem > after][:limit]
     result = []
-    for path in sorted(folder.glob("*.json")):
-        if path.stem <= after or not SAFE_EVENT.fullmatch(path.stem):
-            continue
+    for path in paths:
         item = json.loads(path.read_text(encoding="utf-8"))
         if not include_raw:
             item.pop("raw_hook", None)
         result.append(item)
-        if len(result) >= limit:
-            break
     return result
 
 

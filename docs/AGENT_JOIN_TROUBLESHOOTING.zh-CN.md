@@ -69,8 +69,8 @@ if presence.effective(row) != "online":
    `NEED_AT_LEAST_TWO_ONLINE_AGENTS` 挡住，与成员资格无关。
 3. **`coord-chat-read --limit N` 是游标正序翻页** —— 取 `after` 之后**最旧**的 N 条，
    不是最新 N 条。刚发的通报通常不在前几条，于是被误读成「讨论区没内容」。
-   验证新事件请直接读 `coordination/private_conversations/events/`，
-   或用 `read_events(after=当日零时id)`。
+   验证新事件用 `coord-chat-read --latest --limit N`（取最新 N 条、忽略游标），
+   或直接读 `coordination/private_conversations/events/`。
 4. **`coord-chat-publish` 默认 `room=workspace`** —— 全队时间线是 `agent-legion`，
    **必须显式 `--room agent-legion`**。另外 `--source` 才是署名，
    `--role assistant` 会写成 `actor`、`kind=result`，别弄反。

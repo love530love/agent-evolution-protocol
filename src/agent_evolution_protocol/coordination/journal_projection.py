@@ -131,12 +131,15 @@ def rebuild(coord_root: Path, db_path: Path) -> dict:
 
 
 def search(db_path: Path, *, workspace_id: str = "", unbound: bool = False,
-           contains: str = "", room: str = "", after: str = "", limit: int = 50) -> dict:
+           contains: str = "", room: str = "", after: str = "", limit: int = 50,
+           latest: bool = False) -> dict:
     if unbound and workspace_id:
         raise ValueError("UNBOUND_WORKSPACE_CONFLICT")
     if not unbound:
         validate_workspace_id(workspace_id)
     if after and not SAFE_EVENT.fullmatch(after):
+        raise ValueError("INVALID_CURSOR")
+    if latest and after:
         raise ValueError("INVALID_CURSOR")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
         raise ValueError("limit must be between 1 and 500")
@@ -150,20 +153,28 @@ def search(db_path: Path, *, workspace_id: str = "", unbound: bool = False,
         if meta.get("schema") != SCHEMA:
             raise ValueError("DATABASE_NOT_JOURNAL_PROJECTION")
         scope = "workspace_id IS NULL" if unbound else "workspace_id=?"
-        params = ([] if unbound else [workspace_id]) + [after, room, room, contains, limit]
+        order = "ORDER BY event_id DESC" if latest else "ORDER BY event_id"
+        params = ([] if unbound else [workspace_id]) + (
+            [room, room, contains, limit] if latest else
+            [after, room, room, contains, limit])
+        cursor_filter = "1" if latest else "event_id>?"
         rows = db.execute("SELECT * FROM events WHERE " + scope +
-                          " AND event_id>? AND (?='' OR room=?) AND instr(lower(text),lower(?))>0 ORDER BY event_id LIMIT ?",
+                          f" AND {cursor_filter} AND (?='' OR room=?) AND instr(lower(text),lower(?))>0 {order} LIMIT ?",
                           params).fetchall()
         events = [dict(row) for row in rows]
+        if latest:
+            events.reverse()
         issues = db.execute("SELECT COUNT(*) FROM projection_errors").fetchone()[0]
     finally:
         db.close()
     return {"schema": SCHEMA, "status": "OK", "workspace_id": workspace_id or None,
             "scope": "unbound" if unbound else "workspace",
             "indexed_at": meta.get("indexed_at", ""), "source": meta.get("source", ""),
+            "latest": bool(latest),
             "events": events, "next_cursor": events[-1]["event_id"] if events else after,
             "projection_error_count": issues,
-            "note": "Results are a snapshot; JSON source is authoritative. Visibility is not an ACK."}
+            "note": ("Results are a snapshot; JSON source is authoritative. Visibility is not an ACK. "
+                     "rebuild first if source events are newer than indexed_at.")}
 
 
 def status(db_path: Path, *, error_limit: int = 50) -> dict:
@@ -201,6 +212,8 @@ def main() -> int:
     parser.add_argument("--room", default="")
     parser.add_argument("--contains", default="")
     parser.add_argument("--after", default="")
+    parser.add_argument("--latest", action="store_true",
+                        help="return the newest matches instead of paging forward from --after")
     parser.add_argument("--limit", type=int, default=50)
     args = parser.parse_args()
     path = args.db or args.coord_root / "journal-index.sqlite3"
@@ -210,7 +223,7 @@ def main() -> int:
         result = status(path, error_limit=args.limit)
     else:
         result = search(path, workspace_id=args.workspace_id, unbound=args.unbound, contains=args.contains,
-                        room=args.room, after=args.after, limit=args.limit)
+                        room=args.room, after=args.after, limit=args.limit, latest=args.latest)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 

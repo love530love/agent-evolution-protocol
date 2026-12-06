@@ -134,6 +134,21 @@ def test_query_pagination_and_workspace_validation(tmp_path):
         projection.search(db, workspace_id=WORK_A, limit=0)
 
 
+def test_latest_returns_newest_matches_without_a_cursor(tmp_path):
+    ids = [event(tmp_path, f"通报 {i}", WORK_A, room="agent-legion")["id"] for i in range(4)]
+    event(tmp_path, "别的房间", WORK_A, room="other")
+    db = tmp_path / "index.sqlite3"
+    projection.rebuild(tmp_path, db)
+    newest = projection.search(db, workspace_id=WORK_A, room="agent-legion", limit=2, latest=True)
+    assert [row["event_id"] for row in newest["events"]] == sorted(ids)[-2:]
+    assert newest["latest"] is True
+    assert newest["next_cursor"] == newest["events"][-1]["event_id"]
+    resume = projection.search(db, workspace_id=WORK_A, room="agent-legion", after=newest["next_cursor"])
+    assert [row["event_id"] for row in resume["events"]] == []
+    with pytest.raises(ValueError):
+        projection.search(db, workspace_id=WORK_A, after=ids[0], latest=True)
+
+
 def test_invalid_event_id_or_workspace_is_reported_not_indexed(tmp_path):
     item = event(tmp_path, "hello", WORK_A)
     path = tmp_path / "private_conversations" / "events" / (item["id"] + ".json")

@@ -6,8 +6,8 @@
 
 - 命令总数：**111**
 - 风险分布：read-only 22、mutating 74、irreversible 15
-- 用途已记录：**48** / 111（未记录 63，只允许减少）
-- 清单摘要：`sha256:2b5046ec7203bfaa4b472b669b85ff4c7369b21abc5aee841ac227da2a286527`
+- 用途已记录：**49** / 111（未记录 62，只允许减少）
+- 清单摘要：`sha256:1193d9cf6eefe8507b526218ca454f3113124fec07c19dcd16e782334ddde852`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -61,7 +61,7 @@
 | `coord-chat-ack` | mutating | `--agent --through` | *未记录* |
 | `coord-chat-digest` | mutating | `--agent` | What has the rest of the legion said recently, for an agent just joining. |
 | `coord-chat-publish` | irreversible | `--source --role` | *未记录* |
-| `coord-chat-read` | mutating | `--agent` | *未记录* |
+| `coord-chat-read` | mutating | `--agent` | Read journal events for an agent; --latest returns the newest matches instead of forward paging. |
 | `coord-claim` | mutating | `--agent --task` | *未记录* |
 | `coord-claim-renew` | mutating | `--agent --task` | Extend the caller's claim lease through the normal ``aep`` entrypoint. |
 | `coord-clawchat` | irreversible | `--sender --target --event-id` | *未记录* |
