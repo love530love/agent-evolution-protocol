@@ -1,0 +1,319 @@
+"""Resident local service so any agent can drive the others over HTTP.
+
+This is the "hands and feet" layer: a long-running process that exposes the
+existing AEP capabilities (readiness, dispatch queue, order state) on
+``127.0.0.1`` so a caller does not need to know CLI flags or file layouts.
+
+Safety properties, all enforced here rather than documented and hoped for:
+
+* Binds loopback only; a non-loopback bind is refused.
+* Read endpoints (``/health``, ``/agents``, ``/readiness``, ``/orders/<id>``)
+  never write.  Write endpoints (``/dispatch``, ``/tick``) require both
+  ``--apply`` and the shared token, and are refused otherwise.
+* ``/dispatch`` only *queues* an order (``DEPOSITED``); it never types into a
+  client.  Sending still happens through the one existing tick path.
+* Dispatch is idempotent on ``event_id``: a repeated request returns the
+  existing order instead of creating a second one.
+* Every request is appended to ``agentd/requests.jsonl``; failures return JSON
+  and do not kill the process.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import secrets
+import signal
+import threading
+from urllib.parse import parse_qs, urlparse
+
+from . import commander, commander_base, delivery_preflight, presence, session_readiness
+
+SCHEMA = "aep-agentd-v1"
+DEFAULT_PORT = 8791
+DEFAULT_BIND = "127.0.0.1"
+MAX_BODY = 1_048_576
+WRITE_PATHS = {"/dispatch", "/tick"}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+class Agentd:
+    """State shared by every request handler."""
+
+    def __init__(self, root: Path, *, apply: bool = False, token: str = "",
+                 bind: str = DEFAULT_BIND, port: int = DEFAULT_PORT) -> None:
+        if bind not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("agentd binds loopback only; refusing non-local bind")
+        self.root = Path(root)
+        self.apply = bool(apply)
+        self.bind = bind
+        self.port = int(port)
+        self.state_dir = self.root / "agentd"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.token = token or self._load_or_create_token()
+
+    # -- auth -------------------------------------------------------------
+    def _token_path(self) -> Path:
+        return self.state_dir / "token.txt"
+
+    def _load_or_create_token(self) -> str:
+        path = self._token_path()
+        existing = ""
+        try:
+            existing = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            existing = ""
+        if existing:
+            return existing
+        fresh = secrets.token_urlsafe(24)
+        try:
+            path.write_text(fresh + "\n", encoding="utf-8")
+        except OSError:
+            return fresh
+        return fresh
+
+    def token_ok(self, supplied: str) -> bool:
+        return bool(supplied) and secrets.compare_digest(supplied, self.token)
+
+    # -- audit ------------------------------------------------------------
+    def audit(self, method: str, path: str, status: int, detail: str = "") -> None:
+        row = {"at": _now(), "method": method, "path": path,
+               "status": int(status), "detail": detail[:300]}
+        try:
+            with (self.state_dir / "requests.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    # -- read endpoints ---------------------------------------------------
+    def health(self) -> dict:
+        runtime = self.root / "runtime"
+        beats = {}
+        for name in ("core-host", "supervisor", "desktop-guardian"):
+            beats[name] = _read_json(runtime / f"aep-{name}.heartbeat.json")
+        return {"schema": SCHEMA, "at": _now(), "mode": "apply" if self.apply else "read-only",
+                "bind": self.bind, "port": self.port, "heartbeats": beats}
+
+    def agents(self) -> dict:
+        readiness = session_readiness.report(self.root)
+        try:
+            signals = presence.snapshot(self.root)
+        except (OSError, ValueError, TypeError):
+            signals = {"agents": []}
+        return {"schema": SCHEMA, "at": _now(),
+                "agents": readiness.get("agents", []),
+                "ready": readiness.get("ready", []),
+                "presence": signals.get("agents", []),
+                "note": readiness.get("note", "")}
+
+    def readiness(self, agent: str) -> dict:
+        session = session_readiness.report(self.root, agents=[agent])
+        delivery = delivery_preflight.preflight(self.root, agent)
+        return {"schema": SCHEMA, "at": _now(), "agent": agent,
+                "session": session.get("agents", []),
+                "delivery": delivery}
+
+    def order(self, order_id: str) -> dict | None:
+        if not order_id or "/" in order_id or "\\" in order_id:
+            return None
+        return _read_json(self.root / "commander" / "inbox" / f"{order_id}.json")
+
+    # -- write endpoints --------------------------------------------------
+    def _find_by_event(self, event_id: str) -> dict | None:
+        for path in sorted((self.root / "commander" / "inbox").glob("*.json"), reverse=True):
+            row = _read_json(path)
+            if row and row.get("event_id") == event_id:
+                return row
+        return None
+
+    def dispatch(self, payload: dict) -> dict:
+        target = str(payload.get("target") or "").strip()
+        task = str(payload.get("task") or "GENERAL").strip()
+        text = str(payload.get("text") or "").strip()
+        sender = str(payload.get("sender") or "agentd").strip()
+        if not target or not text:
+            raise ValueError("target and text are required")
+        event_id = str(payload.get("event_id") or "").strip()
+        if event_id:
+            existing = self._find_by_event(event_id)
+            if existing:
+                return {"schema": SCHEMA, "status": "ALREADY_QUEUED",
+                        "order_id": existing.get("id"), "event_id": event_id,
+                        "state": existing.get("state")}
+        order = commander_base.submit_order(
+            self.root, target=target, task=task, text=text, sender=sender,
+            priority=str(payload.get("priority") or "normal"),
+            event_id=event_id,
+            allow_launch=bool(payload.get("allow_launch", False)),
+            transport=str(payload.get("transport") or "auto"),
+            expires_minutes=int(payload.get("expires_minutes") or 120),
+            workspace_id=str(payload.get("workspace_id") or ""),
+            urgent_interject=bool(payload.get("urgent_interject", False)),
+        )
+        return {"schema": SCHEMA, "status": "QUEUED", "order_id": order["id"],
+                "event_id": order["event_id"], "state": order["state"],
+                "target": order["target"], "dispatch": order.get("dispatch")}
+
+    def tick(self) -> dict:
+        result = commander.tick(self.root)
+        return {"schema": SCHEMA, "status": "TICKED", "result": result}
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "aep-agentd/1"
+    agentd: Agentd  # injected by serve()
+
+    def log_message(self, fmt: str, *args) -> None:  # quiet by default
+        return
+
+    # -- helpers ----------------------------------------------------------
+    def _send(self, status: int, body: dict) -> None:
+        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+        self.agentd.audit(self.command, self.path, status,
+                          str(body.get("status") or body.get("error") or ""))
+
+    def _supplied_token(self, query: dict) -> str:
+        header = self.headers.get("X-AEP-Token", "")
+        if header:
+            return header.strip()
+        return str((query.get("token") or [""])[0]).strip()
+
+    def _guard_write(self, query: dict) -> dict | None:
+        if not self.agentd.apply:
+            return {"schema": SCHEMA, "status": "READ_ONLY",
+                    "error": "AGENTD_READ_ONLY: start with --apply to allow writes"}
+        if not self.agentd.token_ok(self._supplied_token(query)):
+            return {"schema": SCHEMA, "status": "UNAUTHORIZED",
+                    "error": "AGENTD_TOKEN_REQUIRED: supply X-AEP-Token"}
+        return None
+
+    def _body(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > MAX_BODY:
+            raise ValueError("request body missing or too large")
+        raw = self.rfile.read(length)
+        value = json.loads(raw.decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("request body must be a JSON object")
+        return value
+
+    # -- routes -----------------------------------------------------------
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        try:
+            if parsed.path == "/health":
+                self._send(HTTPStatus.OK, self.agentd.health())
+            elif parsed.path == "/agents":
+                self._send(HTTPStatus.OK, self.agentd.agents())
+            elif parsed.path == "/readiness":
+                agent = str((query.get("agent") or [""])[0]).strip()
+                if not agent:
+                    self._send(HTTPStatus.BAD_REQUEST,
+                               {"schema": SCHEMA, "error": "agent query parameter required"})
+                    return
+                self._send(HTTPStatus.OK, self.agentd.readiness(agent))
+            elif parsed.path.startswith("/orders/"):
+                order = self.agentd.order(parsed.path[len("/orders/"):])
+                if order is None:
+                    self._send(HTTPStatus.NOT_FOUND,
+                               {"schema": SCHEMA, "error": "order not found"})
+                else:
+                    self._send(HTTPStatus.OK, order)
+            else:
+                self._send(HTTPStatus.NOT_FOUND, {"schema": SCHEMA, "error": "unknown path"})
+        except (OSError, ValueError, TypeError) as exc:
+            self._send(HTTPStatus.INTERNAL_SERVER_ERROR,
+                       {"schema": SCHEMA, "error": f"{type(exc).__name__}: {exc}"})
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        try:
+            if parsed.path not in WRITE_PATHS:
+                self._send(HTTPStatus.NOT_FOUND, {"schema": SCHEMA, "error": "unknown path"})
+                return
+            refusal = self._guard_write(query)
+            if refusal is not None:
+                status = (HTTPStatus.FORBIDDEN if refusal["status"] == "READ_ONLY"
+                          else HTTPStatus.UNAUTHORIZED)
+                self._send(status, refusal)
+                return
+            if parsed.path == "/dispatch":
+                self._send(HTTPStatus.OK, self.agentd.dispatch(self._body()))
+            else:
+                self._send(HTTPStatus.OK, self.agentd.tick())
+        except ValueError as exc:
+            self._send(HTTPStatus.BAD_REQUEST, {"schema": SCHEMA, "error": str(exc)})
+        except (OSError, TypeError) as exc:
+            self._send(HTTPStatus.INTERNAL_SERVER_ERROR,
+                       {"schema": SCHEMA, "error": f"{type(exc).__name__}: {exc}"})
+
+
+def build_server(agentd: Agentd) -> ThreadingHTTPServer:
+    handler = type("BoundHandler", (_Handler,), {"agentd": agentd})
+    server = ThreadingHTTPServer((agentd.bind, agentd.port), handler)
+    agentd.port = server.server_address[1]
+    return server
+
+
+def serve(root, *, apply: bool = False, token: str = "", bind: str = DEFAULT_BIND,
+          port: int = DEFAULT_PORT) -> dict:
+    agentd = Agentd(Path(root), apply=apply, token=token, bind=bind, port=port)
+    server = build_server(agentd)
+    stop = threading.Event()
+
+    def _stop(*_args) -> None:
+        stop.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _stop)
+        except (ValueError, OSError):
+            pass
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        server.server_close()
+    return {"schema": SCHEMA, "status": "STOPPED", "port": agentd.port}
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Resident local AEP service")
+    parser.add_argument("--coord-root", type=Path, required=True)
+    parser.add_argument("--apply", action="store_true",
+                        help="allow /dispatch and /tick; read endpoints always work")
+    parser.add_argument("--token", default="", help="shared token; default reads/creates agentd/token.txt")
+    parser.add_argument("--bind", default=DEFAULT_BIND)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    args = parser.parse_args(argv)
+    result = serve(args.coord_root, apply=args.apply, token=args.token,
+                   bind=args.bind, port=args.port)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

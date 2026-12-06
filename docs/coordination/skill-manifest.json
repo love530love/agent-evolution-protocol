@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 15,
-    "mutating": 74,
+    "mutating": 75,
     "read-only": 22
   },
   "commands": [
@@ -397,6 +397,53 @@
       "documented": true,
       "name": "coord-agent-mcp",
       "purpose": "Manage per-Agent MCP bundles without claiming delivery or ACK.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "default": false,
+          "dest": "apply",
+          "flags": [
+            "--apply"
+          ],
+          "help": "allow /dispatch and /tick; read endpoints always work",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "token",
+          "flags": [
+            "--token"
+          ],
+          "help": "shared token; default reads/creates agentd/token.txt",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "127.0.0.1",
+          "dest": "bind",
+          "flags": [
+            "--bind"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 8791,
+          "dest": "port",
+          "flags": [
+            "--port"
+          ],
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-agentd",
+      "purpose": "Resident loopback service: readiness, dispatch queue and order state.",
       "risk": "mutating"
     },
     {
@@ -7286,9 +7333,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 111,
-  "digest": "sha256:1193d9cf6eefe8507b526218ca454f3113124fec07c19dcd16e782334ddde852",
-  "documented": 49,
+  "count": 112,
+  "digest": "sha256:67b370fb9af76896697979d452805558617d0588375a75a8e68f5eeec4f46b21",
+  "documented": 50,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

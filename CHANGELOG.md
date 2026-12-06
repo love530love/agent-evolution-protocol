@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.72 — Resident agentd service and development launcher
+
+- Add `coordination/agentd.py` and `aep coord-agentd`: a loopback-only resident service exposing the existing capabilities over HTTP — `GET /health`, `/agents`, `/readiness`, `/orders/<id>` and `POST /dispatch`, `/tick`. It adds no database, order format, or state machine; it calls `session_readiness`, `delivery_preflight`, `commander_base.submit_order` and `commander.tick`.
+- Safety is enforced in code: non-loopback binds are refused; writes require both `--apply` and the shared token (`X-AEP-Token`, default `coordination/agentd/token.txt`); `/dispatch` only queues a `DEPOSITED` order and never types into a client; the same `event_id` returns `ALREADY_QUEUED`; every request is appended to `agentd/requests.jsonl`; a failing request returns JSON and keeps serving.
+- Add `aep-dev.ps1`: the development-runtime launcher. It uses `.tools/agent-runtime` only, verifies `pytest` imports, and never falls back to system Python. `--doctor` reports the runtime and pytest versions.
+- Add `docs/AGENTD_SERVICE.zh-CN.md` with the endpoint table, security model, Power Automate mapping, and the three remaining gaps (guardian supervision, multi-target orchestration, service-name authorization).
+- Add 7 agentd tests; regenerate the command manifest (112 commands).
+
 ## 0.6.71 — AEP to agentmesh protocol mapping
 
 - Add `docs/AGENTMESH_PROTOCOL_MAPPING_20261206.zh-CN.md`: a read-only mapping of agentmesh concepts onto AEP's existing schemas and code.

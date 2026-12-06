@@ -3789,6 +3789,16 @@ def coord_relay_drill(args: argparse.Namespace) -> None:
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def coord_agentd(args: argparse.Namespace) -> None:
+    """Resident loopback service: readiness, dispatch queue and order state."""
+    from agent_evolution_protocol.coordination import agentd
+    print(json.dumps(agentd.serve(
+        coord_root(args), apply=bool(getattr(args, "apply", False)),
+        token=getattr(args, "token", "") or "",
+        bind=getattr(args, "bind", "127.0.0.1"),
+        port=int(getattr(args, "port", 8791))), ensure_ascii=False))
+
+
 def coord_delivery_readiness(args: argparse.Namespace) -> None:
     """Read-only delivery preflight: can this agent receive a message right now?"""
     from agent_evolution_protocol.coordination import delivery_preflight
@@ -4725,6 +4735,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="read-only delivery preflight for one agent; never types or focuses")
     delivery.add_argument("--agent", required=True)
     delivery.set_defaults(func=coord_delivery_readiness)
+    agentd_cmd = commands.add_parser(
+        "coord-agentd",
+        help="resident loopback service: readiness, dispatch queue, order state")
+    agentd_cmd.add_argument("--apply", action="store_true",
+                            help="allow /dispatch and /tick; read endpoints always work")
+    agentd_cmd.add_argument("--token", default="",
+                            help="shared token; default reads/creates agentd/token.txt")
+    agentd_cmd.add_argument("--bind", default="127.0.0.1")
+    agentd_cmd.add_argument("--port", type=int, default=8791)
+    agentd_cmd.set_defaults(func=coord_agentd)
     nightly = commands.add_parser(
         "coord-nightly-loop",
         help="bounded unattended relay loop: one deliver or one readback per tick")
