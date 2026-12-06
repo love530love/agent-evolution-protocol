@@ -366,6 +366,27 @@ def test_repeated_preflight_failure_stops_on_budget(tmp_path):
                for row in state["history"])
 
 
+def test_finished_run_does_not_rewrite_report_every_tick(tmp_path):
+    """A completed run is a record; repeated ticks must not refresh it."""
+    adapter = FakeAdapter(receipt={"report": {
+        "status": "composer-not-empty", "task_delivered": False,
+        "existing_len": 523, "requested_len": 480,
+        "existing_sha256": "aaa", "requested_sha256": "bbb"}})
+    config = _config(tmp_path)
+    start = _now()
+    first = nightly_loop.tick(tmp_path, config, now=start, adapter=adapter)
+    assert first["finished"] is True
+    report = tmp_path / "nightly_loop" / "report.md"
+    status = tmp_path / "nightly_loop" / "status.json"
+    before_report = report.read_text(encoding="utf-8")
+    before_status = status.read_text(encoding="utf-8")
+    second = nightly_loop.tick(tmp_path, config,
+                               now=start + timedelta(minutes=30), adapter=adapter)
+    assert second["status"] == first["status"]
+    assert report.read_text(encoding="utf-8") == before_report
+    assert status.read_text(encoding="utf-8") == before_status
+
+
 def test_report_includes_original_deadline_after_resume(tmp_path):
     adapter = FakeAdapter()
     config = _config(tmp_path)

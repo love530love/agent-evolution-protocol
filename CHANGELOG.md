@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.68 — Stop rewriting finished nightly reports
+
+- `nightly_loop._finalize_report` no longer rewrites `report.md` and `status.json` on every scheduled tick once a run is terminal. Observed on 2026-12-05 at 19:30/20:00/20:30: the same `FINISHED_QUEUE` state was written three times with a refreshed `updated_at`, making a completed run look active. A finished run is now a historical record; repeated ticks return the persisted status unchanged.
+- Add a regression test that pins byte-identical report/status across a second tick after completion.
+- Record the 2026-12-06 runtime incident in `docs/RUNTIME_INCIDENT_20261206.zh-CN.md`: `AEP-DesktopHost` exited with `0xC000013A` after a session switch, `KILL_ON_JOB_CLOSE` terminated the supervisor child, and the logon-only trigger did not restart it. Disabled the idle `AEP-Nightly-Codex` task, restarted `AEP-DesktopHost` (guardian pid 59688 / supervisor pid 48640, tick 1), and refreshed ACK judgement (`checked=54`, `acked=[]`).
+- Document why qoder's five `batch:true` topic receipts are not AGENT_ACK (no `AEP-ACK:<event_id>` token) and why doubao's profile cannot be completed without a real window; no ACK or presence evidence was fabricated.
+
 ## 0.6.67 — Explicit delivery preflight and a self-session deadlock finding
 
 - Add `aep coord-delivery-readiness --agent <name>`: exposes the existing read-only `delivery_preflight.preflight` so a caller can ask whether an agent can receive right now. It never focuses, types, or sends, and reports `advisory_only=true`.

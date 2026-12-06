@@ -445,6 +445,22 @@ def _settle_session(adapter: Any, state: dict[str, Any], event_id: str,
 def _finalize_report(root: Path, state: dict[str, Any], adapter: Any,
                      now: datetime) -> dict[str, Any]:
     target = paths(root)
+    # A finished run is a historical record, not a live dashboard.  Rewriting
+    # report.md and status.json on every scheduled tick produced identical
+    # files every 30 minutes (observed 2026-12-05 19:30/20:00/20:30) and made
+    # a completed run look active.  Once the persisted status already matches
+    # this run's terminal state, return it unchanged.
+    if state.get("finished"):
+        try:
+            existing = _read_json(target["status"])
+        except (OSError, ValueError, TypeError):
+            existing = None
+        if (isinstance(existing, dict)
+                and existing.get("run_id") == state.get("run_id")
+                and existing.get("status") == state.get("status")
+                and existing.get("finished") is True):
+            state["report"] = existing.get("report") or str(target["report"])
+            return existing
     aep = adapter.git_snapshot(Path(root))
     peer = adapter.git_snapshot(Path(state.get("peer_repo") or ""))
     lines = [
