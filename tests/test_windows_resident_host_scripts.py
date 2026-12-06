@@ -33,3 +33,20 @@ def test_registration_runs_a_direct_base_python_guardian_in_the_interactive_logo
     for token in ("site.addsitedir", "agent_evolution_protocol.coordination.resident_guardian",
                   "agent-runtime", "raise SystemExit(main())"):
         assert token in runner
+
+
+def test_the_logon_only_trigger_is_backed_by_a_separate_keep_alive_task():
+    keepalive = (REPO / "scripts" / "register-keepalive-task.ps1").read_text(encoding="utf-8")
+    # The host task is created elevated, so rewriting it is denied to a normal
+    # user; self-healing therefore lives in a second task that only starts it.
+    assert "[string]$TaskName = \"AEP-DesktopHost-Keepalive\"" in keepalive
+    assert "[string]$HostTaskName = \"AEP-DesktopHost\"" in keepalive
+    assert "[int]$IntervalMinutes = 5" in keepalive
+    assert "<Repetition><Interval>PT$($IntervalMinutes)M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>" in keepalive
+    assert "schtasks /Run /TN $HostTaskName &gt;nul 2&gt;&amp;1 &amp; exit /b 0" in keepalive
+    # It must never own a host of its own, and must never fail the task when the
+    # host is already running.
+    assert "agent_evolution_protocol" not in keepalive
+    assert "exit /b 0" in keepalive
+    assert "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>" in keepalive
+    assert "<RunLevel>LeastPrivilege</RunLevel>" in keepalive

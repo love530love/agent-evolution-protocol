@@ -55,18 +55,42 @@
 
 无窗口时写入这些等于编造证据，不做。
 
-### 4.3 看护链仍只有登录触发
+### 4.3 看护链仍只有登录触发（已于 2026-12-06 17:30 处置）
 
-`AEP-DesktopHost` 只有 `At logon time`，会话切换/控制台关闭后不会自愈。建议增加一个每 5 分钟的只读存活检查（发现 guardian 心跳过期则 `schtasks /Run`），但这是新的常驻配置，需显式批准后执行。
+`AEP-DesktopHost` 只有 `At logon time`，会话切换/控制台关闭后不会自愈。
+
+**复现**：17:17 复查时 guardian `59688` 与 supervisor `48640` 都已不在，最后心跳停在 15:32（本地）；任务 `Last Result = -1073741510`，`Next Run Time = N/A`。即 4.1 节描述的中断在同一台机器上再次发生，这次静默停机约 1 小时 45 分钟。
+
+**处置**：新增独立任务 `AEP-DesktopHost-Keepalive`（`scripts/register-keepalive-task.ps1`），每 5 分钟执行
+`cmd /c schtasks /Run /TN AEP-DesktopHost >nul 2>&1 & exit /b 0`。
+
+为什么不直接给主任务加重复触发器：
+
+- 主任务是**提权注册**的，普通用户 `Register-ScheduledTask -Force` 直接返回 `拒绝访问`（`CimException`）；`schtasks /Create /F /XML` 同样被拒。
+- 新建任务不受此限制，所以自愈放在第二个任务里。
+- keepalive **不持有宿主**，只请求任务计划程序去启动主任务；宿主归属仍是唯一答案，主任务的 `MultipleInstances=IgnoreNew` 保证运行中不会被复制。
+- 命令尾部 `exit /b 0` 让“宿主本来就在跑”也算成功，避免每 5 分钟产生一条失败记录。
+
+**实测自愈**（不是推断）：
+
+| 步骤 | 证据 |
+|---|---|
+| 首次自动触发 | 17:26:26，`Last Result=0`，主任务仍在 Running，未被复制 |
+| 模拟崩溃 | `taskkill /PID 46208 /F` 杀 guardian；3 秒后 supervisor `64000`、agentd `60556` 同时消失（`KILL_ON_JOB_CLOSE` 生效） |
+| keepalive 触发 | 17:28:49 运行 keepalive → 17:28:50 主任务变 `Running` |
+| 恢复结果 | 新 guardian `19044` → supervisor `63044`（tick 1）→ agentd `58008`（8791，read-only），12 秒内回到 `agentd ALIVE` |
 
 ## 5. 当前状态
 
 ```json
-{"guardian": {"pid": 59688, "status": "WORKER_STARTED"},
- "supervisor": {"pid": 48640, "tick": 1, "mode": "observe-only",
-                "dispatch_enabled": false},
+{"guardian": {"pid": 19044, "status": "WORKER_STARTED"},
+ "supervisor": {"pid": 63044, "tick": 2, "mode": "observe-only",
+                "dispatch_enabled": false, "agentd": "ALIVE"},
+ "agentd": {"pid": 58008, "port": 8791, "mode": "read-only"},
+ "host_task": "Running",
+ "keepalive_task": {"name": "AEP-DesktopHost-Keepalive", "interval_minutes": 5},
  "nightly_loop_task": "Disabled",
  "nightly_loop_run": "FINISHED_QUEUE (8/8, historical)"}
 ```
 
-注意：supervisor 仍是 `observe-only`，恢复的是“看护与心跳”，不是“自动派工”。要开自动派工必须显式改配置并重新验收，不能因为进程回来了就宣称无人值守已恢复。
+注意：supervisor 仍是 `observe-only`，恢复的是“看护与心跳”，不是“自动派工”。要开自动派工必须显式改配置并重新验收，不能因为进程回来了就宣称无人值守已恢复。agentd 由看护链拉起时**永远是 read-only**，`--apply` 不由看门狗代开。

@@ -31,6 +31,12 @@ Agent intent -> durable order -> Core Host lease -> Desktop Host
 - `wake_daemon`：事件队列、每事件锁、去重、冷却、审计；
 - `scripts/aep-supervisor.ps1`：PowerShell 7 登录会话包装；
 - `scripts/register-supervisor-task.ps1`：注册 `AEP-DesktopHost` 登录任务；
+- `scripts/register-keepalive-task.ps1`：注册 `AEP-DesktopHost-Keepalive`，每 5 分钟
+  在宿主未运行时请求任务计划程序启动 `AEP-DesktopHost`。它不持有宿主，也不重复
+  拉起已在运行的宿主（主任务 `MultipleInstances=IgnoreNew`）。登录触发无法覆盖
+  会话切换/控制台关闭导致的 `0xC000013A` 退出，这一层就是补那个缺口；
+- `coordination/agentd_guard.py`：由 supervisor 每 tick 保活 loopback 的 `agentd`
+  （只读启动），心跳 + 端口双重判活，见 `docs/AGENTD_SERVICE.zh-CN.md` 第 6 节；
 - `scripts/run-elevated-desktop-order.ps1` 与
   `scripts/start-elevated-desktop-order-task.ps1`：高完整性精确订单执行链。
 
@@ -46,7 +52,11 @@ Desktop Host 的默认协作根统一为仓库的 `coordination`，而不是历�
 2. 再以登录任务部署 Desktop Host，并核验 `runtime/aep-supervisor.heartbeat.json`。
    初次部署必须传 `-ObserveOnly`；只有完成精确订单、会话绑定与发送前确认后，
    才能替换为 dispatch 模式。
-3. 为需要提升权限的客户端注册单订单 Elevated Worker；先执行只读 probe，再执行
+3. 运行 `scripts/register-keepalive-task.ps1` 注册自愈任务。登录触发只在登录时
+   生效；实测会话切换后整条链会以 `0xC000013A` 结束且不再自启，keepalive 把
+   “停机”限制在 5 分钟以内。删除它即回到纯登录触发：`schtasks /Delete /TN
+   AEP-DesktopHost-Keepalive /F`。
+4. 为需要提升权限的客户端注册单订单 Elevated Worker；先执行只读 probe，再执行
    同一事件的 dispatch。
 
 Core Host 与 Desktop Host 绝不能共同持有同一把锁，且 Core Host 不得启动每个

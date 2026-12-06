@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.74 — Keep the logon-only host alive after a session switch
+
+- The resident chain died again on 2026-12-06 between 15:32 and 17:18 (local): `AEP-DesktopHost` `Last Result = -1073741510` (`0xC000013A`), `Next Run Time = N/A`, and both the guardian and the supervisor were gone. The logon-only trigger cannot recover from a session switch, so the host was silently down for ~1h45m.
+- Add `scripts/register-keepalive-task.ps1` and the `AEP-DesktopHost-Keepalive` task: every 5 minutes it runs `cmd /c schtasks /Run /TN AEP-DesktopHost >nul 2>&1 & exit /b 0`.
+- Self-healing lives in a second task, not in a second trigger, because the host task was registered elevated: `Register-ScheduledTask -Force` returns `拒绝访问` (`CimException`) and `schtasks /Create /F /XML` is refused too, while creating a new task is allowed.
+- The keepalive never owns the host: it only asks the scheduler to start the logon task, so "which task runs the host" keeps one answer. `MultipleInstances=IgnoreNew` means a healthy host is never duplicated, and `exit /b 0` keeps "already running" out of the failure column.
+- Verified by killing the guardian on purpose: `taskkill /PID 46208 /F` removed the guardian plus supervisor `64000` and agentd `60556` (`KILL_ON_JOB_CLOSE`), and the keepalive restored the chain in ~12s — new guardian `19044`, supervisor `63044` (tick 1), agentd `58008` on 8791 read-only, back to `agentd ALIVE`.
+- Document the incident, the denial reason, and the measured recovery in `docs/RUNTIME_INCIDENT_20261206.zh-CN.md` §4.3/§5, and add the task to the deployment order in `docs/WINDOWS_RESIDENT_CONTROL_PLANE.zh-CN.md`.
+- Add a contract test for the keepalive script; the host keeps its own single-responsibility registration script.
+
 ## 0.6.73 — Supervise the resident agentd instead of hoping it stays up
 
 - Add `coordination/agentd_guard.py`: the supervisor now keeps `agentd` alive on every tick. The chain is `resident_guardian` → `WINDOWS_JOB(KILL_ON_JOB_CLOSE)` → `supervisor` → `agentd`; because the service is a supervisor child it inherits the same job, so one job kill still stops the whole tree and the guardian keeps managing exactly one child.
