@@ -3,7 +3,7 @@
 ## 0.6.69 — Restore the read_events reference in join troubleshooting
 
 - `0.6.68` shipped a documentation regression introduced by the concurrent `d2a8ab7` commit: `docs/AGENT_JOIN_TROUBLESHOOTING.zh-CN.md` replaced the `read_events(...)` example with `--latest`, but `tests/test_join_troubleshooting.py` still requires the underlying API name. Restore the reference as `read_events(..., latest=True)` so the doc keeps both the recommended flag and the reproducible entry point.
-- No behaviour change. Full suite on the final HEAD: 2388 passed, 13 skipped.
+- No behaviour change. Full suite on the final HEAD: 2387 passed, 13 skipped.
 
 ## 0.6.68 — Stop rewriting finished nightly reports
 
