@@ -255,6 +255,34 @@ class CoordinationCliTest(unittest.TestCase):
             self.assertEqual("stale-observation", guidance["category"])
             self.assertTrue(guidance["retry_allowed"])
 
+    def test_repository_root_is_rejected_when_coordination_lives_inside_it(self):
+        # A wrong --coord-root used to answer with an empty-but-plausible status,
+        # which reads as "no teammate wrote" instead of "you pointed at nothing".
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary).resolve()
+            (repo / "coordination" / "messages" / "qoder").mkdir(parents=True)
+            (repo / "coordination" / "sessions").mkdir()
+            calls = (
+                lambda root: cli.coord_status(SimpleNamespace(coord_root=root)),
+                lambda root: cli.coord_chat_read(SimpleNamespace(
+                    coord_root=root, agent="qoder", after=None, latest=True, limit=5, include_raw=False)),
+                lambda root: cli.coord_delivery_status(SimpleNamespace(
+                    coord_root=root, to="qoder", id="20261206T000000000000Z-abcdef012345")),
+            )
+            for call in calls:
+                with self.assertRaises(cli.ProtocolError) as ctx:
+                    with redirect_stdout(StringIO()):
+                        call(repo)
+                self.assertIn(str(repo / "coordination"), str(ctx.exception))
+
+    def test_fresh_coordination_root_still_resolves(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = (Path(temporary) / "coordination").resolve()
+            root.mkdir()
+            with redirect_stdout(StringIO()) as output:
+                cli.coord_status(SimpleNamespace(coord_root=root))
+            self.assertEqual(str(root), json.loads(output.getvalue())["coord_root"])
+
 
 if __name__ == "__main__":
     unittest.main()

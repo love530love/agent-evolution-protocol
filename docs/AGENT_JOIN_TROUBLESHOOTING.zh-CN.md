@@ -78,6 +78,12 @@ if presence.effective(row) != "online":
 5. **落盘不等于送达** —— `coord-send` 回执是 `DEPOSITED_UNCONFIRMED`、
    `acknowledged_at=null`、`execution_proven=false`；普通消息不唤醒模型。
    真值表见 `docs/DELIVERY_TRUTH_MATRIX.zh-CN.md`：**只有 `VERIFIED` 能关单**。
+6. **`--coord-root` 指到仓库根 = 静默空答**（2026-12-06 实测踩过，见
+   `docs/LEGION_ANNOUNCE.zh-CN.md` 坑 4）—— `coord-status` 仍会回一份完整 JSON，
+   但 `sessions` 来自内置名单、`unread` 全 0、`tasks: []`，`coord-chat-read --latest`
+   回 `events: []`，`coord-delivery-status` 报 `message not found for recipient`；
+   而盘上信箱有 34 份文件、事件目录有 218 条。0.6.75 起这种根会直接报错并给出正确路径；
+   在此之前先核对 `coord_root` 字段指向的是不是 `<仓库>/coordination`（省略参数即可，默认就是它）。
 
 补一条：`coord-send` 默认不加 `--mailbox-only` 时可能对 `warning` 触发派发；
 想只写文件、不碰桌面，显式加 `--mailbox-only`。

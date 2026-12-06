@@ -51,6 +51,8 @@ model_required: false
    不带 `--latest` 时它是**按游标正序翻页**，返回 `after` 之后最早的 N 条，
    刚发的通报通常不在前几条——那不是「没发出去」。也可直接读
    `private_conversations/events/<event_id>.json`。
+   `--coord-root` 填的是 **`coordination` 目录本身**，不是仓库根：指错时旧版会回一份
+   「unread 全 0、events 为空」的假状态（看起来像没人发言），0.6.75 起会直接报错并给出正确路径。
 
 5. **可选：同步各 Agent 信箱**。按 `plan.mailbox_commands` 逐条执行既有
    `coord-send --topic legion-announcement --kind context --mailbox-only`

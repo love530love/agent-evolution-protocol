@@ -1,4 +1,4 @@
-# 全队通报：三个实测坑与固化边界
+# 全队通报：四个实测坑与固化边界
 
 记录日期：2026-11-05（v0.6.23）
 
@@ -10,7 +10,7 @@
 各有各的坑。本版把这条路径固化成 `coordination/legion_announce.py`，
 **只写一条共享日志事件**，并如实说明哪些事它不做。
 
-## 2. 三个实测坑（不是推测）
+## 2. 四个实测坑（不是推测）
 
 ### 坑 1：`coord-chat-publish` 默认 room 是 `workspace`
 
@@ -48,6 +48,27 @@
 而 `cli.valid_agent()` 只校验字符格式、`known_agents()` 动态发现目录名。
 ⇒ 要发自定义通报且覆盖新 Agent，不能用它。
 
+### 坑 4：`--coord-root` 要指向 `coordination` 目录，不是仓库根
+
+`coordination/legion_announce.py` 的 `plan()` 给出的命令带大写占位符 `COORD_ROOT`，
+把它替换成**仓库路径**（而不是 `<仓库>/coordination`）时，CLI 不报错，而是回一份
+看起来正常的空状态：`coord-status` 的 22 个 session 来自内置 `AGENTS` 名单
+（`known_agents()` 用 `set(AGENTS)` 打底，`cli.py:318`），`unread` 全 0、`tasks: []`；
+而盘上 `coordination/messages/qoder/` 有 34 份、29 份未 ACK。
+`coord-chat-read --latest` 同理回 `events: []`（`archive_root()` =
+`<coord_root>/private_conversations`，`conversation_journal.py:23`），
+而 `coordination/private_conversations/events/` 有 218 条。
+**这份输出的危险在于它会让人得出「没人回我」的结论**——0.6.75 之前我就是这么读到的。
+
+- 0.6.75 起 `coord_root()` 检查解析后的目录有没有 `messages/` 或 `sessions/`，
+  若嵌套的 `coordination/` 有就直接报错并给出正确路径；空目录/首跑工作区不受影响。
+- 最省事的写法是**不带 `--coord-root`**：`aep coord-status` 默认就解析到
+  `<workspace>/coordination`（`configured_root()` 的 default，也是
+  `legion_announce.py:109` 的默认值）。
+- 交叉验证别只信一个入口：`coord-delivery-status` 说 `message not found for recipient`
+  时先看信箱文件在不在（`coordination/messages/<对方>/<id>.json`），
+  再判断是「没投递」还是「根指错了」。
+
 ## 3. 设计：只写一条，不造第二套消息格式
 
 ```text
@@ -73,7 +94,7 @@ plan()  →  [仅 --apply] conversation_journal.append_event(room="agent-legion"
 | `verdict` | `NOT_DEPOSITED`（预览）/ `DEPOSITED`（已落盘） |
 | `delivered=false` / `acknowledged=false` | 本能力不投递、不收 ACK，恒假 |
 | `mailbox_sync=not_performed` | 信箱同步需另做 |
-| `read_guidance` / `announce_trap` | 坑 2 与坑 3 的原文提示，随回执一起交付 |
+| `read_guidance` / `announce_trap` | 坑 2、坑 3 与坑 4 的原文提示，随回执一起交付 |
 | `models_loaded=0` / `processes_started=0` / `ui_touched=false` / `deployment_performed=false` / `system_tasks_registered=false` | 硬边界，任一变真即越界 |
 
 | 动作 | 是否自动 |

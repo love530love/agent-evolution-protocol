@@ -38,6 +38,8 @@ READ_GUIDANCE = (
     "coord-chat-read --limit N 默认按游标正序翻页（取 after 之后最早 N 条），不是取最新 N 条；"
     "刚发的通报通常不在前几条。验证请用 coord-chat-read --latest（取最新 N 条，忽略游标）"
     "或直接读 private_conversations/events/<event_id>.json。"
+    "--coord-root 要指向 coordination 目录本身，不是仓库根：指错会回一份「全空」的状态，"
+    "看起来像协作区没人发言（0.6.75 起会直接报错并给出正确路径）。"
 )
 ANNOUNCE_TRAP = (
     "command_memory.announce() 的正文与 bridge.AGENTS 名单都是硬编码（7 个、不含新 Agent），"

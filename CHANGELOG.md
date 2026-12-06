@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.75 — Refuse a coordination root that is actually the repository root
+
+- Measured on 2026-12-06: with `--coord-root <repo>` (instead of `<repo>/coordination`), `coord-status` printed a complete, plausible payload — 22 sessions from the built-in `AGENTS` registry, `unread` all zero, `wake_queue: 0`, `tasks: []` — while `coordination/messages/qoder/` actually held 34 files and 29 of them were unacknowledged. `coord-chat-read --latest` returned `events: []` even though `coordination/private_conversations/events/` held 218. An agent that trusts this output concludes "nobody answered" and stops; that is the failure mode this version removes.
+- `coord_root()` now checks the resolved directory for `messages/` or `sessions/`, and raises when a nested `coordination/` has them, naming the path to use. Only the unambiguous case errors: a fresh or genuinely empty root still resolves, so a first-run workspace is unaffected.
+- `--coord-root` is optional: `aep coord-status` already resolves `<workspace>/coordination` through `configured_root()`, which is the form the docs and `legion_announce.py:109` default to. The trap exists because templates substitute a repository path into the `COORD_ROOT` placeholder.
+- Extended `READ_GUIDANCE`, which every announce receipt carries, with the same warning; `docs/LEGION_ANNOUNCE.zh-CN.md` gains 坑 4 and `docs/AGENT_JOIN_TROUBLESHOOTING.zh-CN.md` §3 gains the entry.
+- Tests: `test_repository_root_is_rejected_when_coordination_lives_inside_it` covers `coord-status`, `coord-chat-read --latest`, and `coord-delivery-status` (written first, observed failing with `ProtocolError not raised`); `test_fresh_coordination_root_still_resolves` pins the non-error case. Full suite `Ran 1572 … OK (skipped=3)` (100s). Live re-check against the editable install: wrong root → error naming `…\coordination`; `--coord-root coordination` → events; no argument → `coord_root = …\coordination`.
+
 ## 0.6.74 — Keep the logon-only host alive after a session switch
 
 - The resident chain died again on 2026-12-06 between 15:32 and 17:18 (local): `AEP-DesktopHost` `Last Result = -1073741510` (`0xC000013A`), `Next Run Time = N/A`, and both the guardian and the supervisor were gone. The logon-only trigger cannot recover from a session switch, so the host was silently down for ~1h45m.

@@ -289,8 +289,22 @@ def configured_root(args: argparse.Namespace, key: str, env: str, default: str) 
     return (workspace / path).resolve()
 
 
+def has_coordination_layout(root: Path) -> bool:
+    return (root / "messages").is_dir() or (root / "sessions").is_dir()
+
+
 def coord_root(args: argparse.Namespace) -> Path:
-    return configured_root(args, "coord_root", "AEP_COORD_ROOT", "coordination")
+    root = configured_root(args, "coord_root", "AEP_COORD_ROOT", "coordination")
+    if not has_coordination_layout(root):
+        nested = root / "coordination"
+        if has_coordination_layout(nested):
+            raise ProtocolError(
+                f"Coordination root {root} has no messages/ or sessions/, but {nested} does. "
+                f"Point at the inner directory: --coord-root {nested} "
+                f"(or --coord-root coordination, which is the default). "
+                "The outer path answers with empty results that look like an idle collaboration."
+            )
+    return root
 
 
 def kernel_root(args: argparse.Namespace) -> Path:
