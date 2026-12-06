@@ -127,3 +127,55 @@ def test_observe_only_never_runs_the_local_queue(tmp_path):
                                 dispatch=False, local_queue=True,
                                 stream=StringIO()) == 0
     assert unattended_queue.status(tmp_path)["counts"]["QUEUED"] == 1
+
+
+def _tick_result(**overrides):
+    payload = {"at": "2026-12-06T12:00:00+00:00", "dispatched": [],
+               "perceived": {"skipped": True}}
+    payload.update(overrides)
+    return payload
+
+
+def test_the_guard_is_off_for_library_callers(tmp_path):
+    with patch.object(supervisor.agentd_guard, "ensure",
+                      return_value={"status": "DISABLED"}) as guard, \
+            patch.object(supervisor.commander, "tick", return_value=_tick_result()), \
+            patch.object(supervisor.time, "sleep"):
+        assert supervisor.watch(tmp_path, interval_seconds=1, max_ticks=1,
+                                perceive_first=False, stream=StringIO()) == 0
+    assert guard.call_args.kwargs == {"enabled": False}
+
+
+def test_the_guard_state_reaches_the_heartbeat(tmp_path):
+    with patch.object(supervisor.agentd_guard, "ensure",
+                      return_value={"status": "ALIVE"}) as guard, \
+            patch.object(supervisor.commander, "tick", return_value=_tick_result()), \
+            patch.object(supervisor.time, "sleep"):
+        assert supervisor.watch(tmp_path, interval_seconds=1, max_ticks=1,
+                                perceive_first=False, ensure_agentd=True,
+                                stream=StringIO()) == 0
+    assert guard.call_args.kwargs == {"enabled": True}
+    heartbeat = json.loads(
+        (tmp_path / "runtime" / "aep-supervisor.heartbeat.json").read_text(encoding="utf-8"))
+    assert heartbeat["agentd"] == "ALIVE"
+
+
+def test_a_failing_tick_still_reports_the_guard_state(tmp_path):
+    with patch.object(supervisor.agentd_guard, "ensure",
+                      return_value={"status": "STARTED"}), \
+            patch.object(supervisor.commander, "tick", side_effect=RuntimeError("boom")), \
+            patch.object(supervisor.time, "sleep"):
+        assert supervisor.watch(tmp_path, interval_seconds=1, max_ticks=1,
+                                ensure_agentd=True, stream=StringIO()) == 0
+    heartbeat = json.loads(
+        (tmp_path / "runtime" / "aep-supervisor.heartbeat.json").read_text(encoding="utf-8"))
+    assert heartbeat["status"] == "TICK_FAILED"
+    assert heartbeat["agentd"] == "STARTED"
+
+
+def test_main_keeps_the_guard_on_unless_it_is_disabled(tmp_path):
+    for extra, expected in (([], True), (["--no-agentd-guard"], False)):
+        with patch.object(supervisor, "watch", return_value=0) as watch, \
+                patch("sys.argv", ["supervisor", "--coord-root", str(tmp_path), *extra]):
+            assert supervisor.main() == 0
+        assert watch.call_args.kwargs["ensure_agentd"] is expected

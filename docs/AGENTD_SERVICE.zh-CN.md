@@ -97,13 +97,39 @@ agentd (stdlib ThreadingHTTPServer, 127.0.0.1)
 
 ## 6. 与“八爪鱼”的差距
 
-当前 MVP 已经能做到：任意 agent 用一个 HTTP 请求查询“谁能收”、把任务排进队列、驱动唯一 tick 路径。
+当前 MVP 已经能做到：任意 agent 用一个 HTTP 请求查询“谁能收”、把任务排进队列、驱动唯一 tick 路径，并且由看护链自愈。
 
-还没做的三件事：
+### 6.1 常驻看护（已完成，v0.6.73）
 
-1. **常驻看护**：`agentd` 目前是独立前台进程，尚未挂到 `resident_guardian` 的 `WINDOWS_JOB` 看护链下。进程挂了不会自愈。
-2. **多目标编排**：一次请求只入一个目标。真正的“八爪鱼”需要：一个请求 → 选多个目标 → 各自入单 → 汇总回读 → 失败降级。这应基于 `candidates` 与 `capability_bridge`，而不是在 `agentd` 里写死。
-3. **service-name 授权**：目前按 `target`（agent 名）派工。若要按能力授权，按 `docs/AGENTMESH_PROTOCOL_MAPPING_20261206.zh-CN.md` 的方案，用 `preconditions` 的 `capability:` 前缀，不改 schema。
+链路是 `resident_guardian` → `WINDOWS_JOB(KILL_ON_JOB_CLOSE)` → `supervisor` → `agentd`。
+
+guardian 只管理一个 child，所以不在 guardian 里加第二个子进程；改由 `supervisor` 每个 tick 调
+`coordination/agentd_guard.ensure()`。`agentd` 作为 supervisor 的子进程自动继承同一个 job，
+一次 job kill 仍能停掉整棵树。
+
+判定顺序（`ensure()` 的返回值）：
+
+| 返回值 | 含义 | 动作 |
+| --- | --- | --- |
+| `DISABLED` | 调用方显式关掉看护 | 什么都不做 |
+| `ALIVE` | `agentd/heartbeat.json` 在 180 秒内且非 `STOPPED` | 什么都不做 |
+| `EXTERNAL_ALIVE` | 端口在监听但没有新鲜心跳（外部实例） | 不抢端口 |
+| `BUDGET_EXHAUSTED` | 600 秒内已重启 5 次 | 停止重启，等人工介入 |
+| `STARTED` | 无心跳、无端口占用 | 拉起一个只读实例 |
+| `SPAWN_FAILED` | 启动器抛错 | 记录错误，不抛给 tick |
+
+约束：
+
+- 看护拉起时**永远不带 `--apply`**。写权限不能由看门狗代开，必须是人工显式决定。
+- `watch()` 的库默认值是 `ensure_agentd=False`（库函数不该偷偷起常驻进程）；
+  `coord-supervisor` 入口默认开启，`--no-agentd-guard` 关闭。
+- 看护在 tick **之前**执行：派工失败或变慢不能饿死看门狗。
+- 心跳里带 `"agentd": "<状态>"`，`coord-status` 与值守日志可直接读到。
+
+### 6.2 尚未做的两件事
+
+1. **多目标编排**：一次请求只入一个目标。真正的“八爪鱼”需要：一个请求 → 选多个目标 → 各自入单 → 汇总回读 → 失败降级。这应基于 `candidates` 与 `capability_bridge`，而不是在 `agentd` 里写死。
+2. **service-name 授权**：目前按 `target`（agent 名）派工。若要按能力授权，按 `docs/AGENTMESH_PROTOCOL_MAPPING_20261206.zh-CN.md` 的方案，用 `preconditions` 的 `capability:` 前缀，不改 schema。
 
 ## 7. 边界声明
 

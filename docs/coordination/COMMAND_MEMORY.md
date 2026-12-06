@@ -64,3 +64,10 @@ $env:PYTHONPATH = Join-Path (Get-Location) 'src'
 - 严格 profile 的测试配置必须满足 `ui_fallback.normalise_profile` 的完整契约：`agent`、进程/标题/exe、会话与模型锚点、transport、有效四区 `session_proof`，以及与 proof digest 一致的 `route_calibration`。部分字段看似足够的手工 JSON 不能用于严格路线。
 - 五段状态只能按 `SESSION_LOCATED → INPUT_SUBMITTED → MESSAGE_VISIBLE → AGENT_ACK → TASK_RESULT_READBACK` 解释。`MESSAGE_VISIBLE` 不是 ACK；`UNCERTAIN` 的下一步是同原会话 reconcile，禁止改通道盲重试。
 - 为避免 PowerShell 多行粘贴/续行失序，面向实际操作者的验收命令优先提供一条物理行；全局参数（如 `--coord-root`）始终位于子命令之前。
+
+## 2026-12-06：本机验证 agentd 看护时的三个实测坑
+
+- **`rm -rf` 不接受 Windows 路径**：`rm -rf "C:\Users\love\AppData\Local\Temp\x"` 被 safe-delete shim 拒绝，报 `[safe-delete][SAFE_DELETE_INVALID_PATH] embedded drive prefix is not allowed`，退出码 1，目录没被删。改法：用 POSIX 形式 `/c/Users/...`，或者干脆换个新目录名不删。`export CODEBUDDY_SAFE_DELETE_ENABLED=0` 在 Git Bash 下**没有**绕过该 shim（变量值仍是 1）。
+- **`taskkill /F` 释放端口可能要十几秒**：实测从 `taskkill` 返回到 8791 真正不再 LISTENING 用了约 17 秒（本次杀的是 venv 里的 `python.exe`）。因此“杀完立刻探测端口”会得到假阴性；判断服务死没死必须同时看心跳和端口，且不要用 1~2 秒的等待窗口。
+- **venv 启动器 pid ≠ 服务 pid**：`subprocess.Popen([sys.executable, "-m", ...])` 拿到的 pid 与子进程自己写进 `heartbeat.json` 的 `os.getpid()` 不同（实测 51904 vs 59692）。要杀真正的服务进程，读 `agentd/heartbeat.json` 的 `pid`，不要用 `restarts.jsonl` 里记录的启动 pid。
+

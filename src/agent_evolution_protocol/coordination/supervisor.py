@@ -17,7 +17,7 @@ import sys
 import time
 from typing import Iterator, TextIO
 
-from . import commander, process_identity, unattended_queue
+from . import agentd_guard, commander, process_identity, unattended_queue
 from .foundation import write_json_atomic
 
 
@@ -78,7 +78,8 @@ def _exclusive_lock(root: Path) -> Iterator[None]:
 
 def watch(root: Path, *, interval_seconds: float = 30.0, max_ticks: int = 0,
           perceive_first: bool = True, dispatch: bool = True,
-          local_queue: bool = False, stream: TextIO | None = None) -> int:
+          local_queue: bool = False, ensure_agentd: bool = False,
+          stream: TextIO | None = None) -> int:
     """Run the interactive Desktop Host, optionally in receipt-only mode.
 
     ``dispatch=False`` is deliberately narrower than a dry run: it reads
@@ -93,6 +94,12 @@ def watch(root: Path, *, interval_seconds: float = 30.0, max_ticks: int = 0,
     fallback capacity, not a competing route -- an explicit local plan is
     executed exactly as stored, and its process/output receipt is never
     reported as an order delivery or an agent ACK.
+
+    ``ensure_agentd=True`` makes this host keep the loopback agentd service
+    alive, in read-only mode only.  It is off for library callers because
+    spawning a resident process is a side effect, not a default; the
+    ``coord-supervisor`` entry point turns it on unless ``--no-agentd-guard``
+    is passed.
     """
     if interval_seconds < 1:
         raise ValueError("interval_seconds must be at least one second")
@@ -115,6 +122,14 @@ def watch(root: Path, *, interval_seconds: float = 30.0, max_ticks: int = 0,
         while True:
             tick_started = time.monotonic()
             at = datetime.now(timezone.utc).isoformat()
+            # The service is revived before the tick body so a failing or slow
+            # dispatch cannot starve the watchdog.  A guard error is data, never
+            # a reason to stop the loop.
+            try:
+                agentd_state = agentd_guard.ensure(root, enabled=ensure_agentd)
+            except Exception as exc:
+                agentd_state = {"status": "ERROR",
+                                "error": f"{type(exc).__name__}: {exc}"[:200]}
             try:
                 result = (commander.tick(root, perceive_first=perceive_first) if dispatch
                           else {"at": at, "perceived": {"skipped": True},
@@ -134,6 +149,7 @@ def watch(root: Path, *, interval_seconds: float = 30.0, max_ticks: int = 0,
                              "error": ran.get("error", "")}
                 payload = {
                     "status": "TICK_COMPLETED", "at": result.get("at", at), "tick": count,
+                    "agentd": agentd_state.get("status", ""),
                     "started_at": at, "completed_at": datetime.now(timezone.utc).isoformat(),
                     "duration_seconds": round(time.monotonic() - tick_started, 3),
                     "dispatched": result.get("dispatched") or [],
@@ -149,6 +165,7 @@ def watch(root: Path, *, interval_seconds: float = 30.0, max_ticks: int = 0,
                 count += 1
                 payload = {
                     "status": "TICK_FAILED", "at": datetime.now(timezone.utc).isoformat(), "tick": count,
+                    "agentd": agentd_state.get("status", ""),
                     "started_at": at, "completed_at": datetime.now(timezone.utc).isoformat(),
                     "duration_seconds": round(time.monotonic() - tick_started, 3),
                     "error": f"{type(exc).__name__}: {exc}"[:1000],
@@ -174,11 +191,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="use a distinct exit code when the Desktop Guardian cannot acquire this host lock")
     parser.add_argument("--local-queue", action="store_true",
                         help="run at most one coord-unattended task when a tick dispatched nothing")
+    parser.add_argument("--no-agentd-guard", action="store_true",
+                        help="do not keep the agentd service alive from this host")
     args = parser.parse_args(argv)
     try:
         return watch(args.coord_root, interval_seconds=args.interval_seconds,
                      max_ticks=args.max_ticks, perceive_first=not args.no_perceive,
-                     dispatch=not args.observe_only, local_queue=args.local_queue)
+                     dispatch=not args.observe_only, local_queue=args.local_queue,
+                     ensure_agentd=not args.no_agentd_guard)
     except AlreadyRunning as exc:
         print(json.dumps({"status": "ALREADY_RUNNING", "coord_root": str(args.coord_root.resolve()),
                           "detail": str(exc)}, ensure_ascii=False), flush=True)

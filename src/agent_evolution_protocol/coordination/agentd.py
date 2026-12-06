@@ -271,6 +271,19 @@ class _Handler(BaseHTTPRequestHandler):
                        {"schema": SCHEMA, "error": f"{type(exc).__name__}: {exc}"})
 
 
+def _write_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _heartbeat(agentd: Agentd, *, started_at: str) -> dict:
+    return {"schema": "aep-agentd-heartbeat-v1", "pid": os.getpid(),
+            "port": agentd.port, "mode": "apply" if agentd.apply else "read-only",
+            "at": _now(), "started_at": started_at}
+
+
 def build_server(agentd: Agentd) -> ThreadingHTTPServer:
     handler = type("BoundHandler", (_Handler,), {"agentd": agentd})
     server = ThreadingHTTPServer((agentd.bind, agentd.port), handler)
@@ -279,10 +292,22 @@ def build_server(agentd: Agentd) -> ThreadingHTTPServer:
 
 
 def serve(root, *, apply: bool = False, token: str = "", bind: str = DEFAULT_BIND,
-          port: int = DEFAULT_PORT) -> dict:
+          port: int = DEFAULT_PORT, heartbeat_seconds: float = 30.0) -> dict:
     agentd = Agentd(Path(root), apply=apply, token=token, bind=bind, port=port)
     server = build_server(agentd)
     stop = threading.Event()
+    beat_path = agentd.state_dir / "heartbeat.json"
+    started_at = _now()
+    _write_atomic(beat_path, _heartbeat(agentd, started_at=started_at))
+
+    def _beat_loop() -> None:
+        while not stop.wait(max(1.0, heartbeat_seconds)):
+            try:
+                _write_atomic(beat_path, _heartbeat(agentd, started_at=started_at))
+            except OSError:
+                pass
+
+    threading.Thread(target=_beat_loop, daemon=True).start()
 
     def _stop(*_args) -> None:
         stop.set()
@@ -296,7 +321,16 @@ def serve(root, *, apply: bool = False, token: str = "", bind: str = DEFAULT_BIN
     try:
         server.serve_forever(poll_interval=0.5)
     finally:
+        stop.set()
         server.server_close()
+        try:
+            _write_atomic(beat_path, {"schema": "aep-agentd-heartbeat-v1",
+                                      "pid": os.getpid(), "port": agentd.port,
+                                      "mode": "apply" if agentd.apply else "read-only",
+                                      "at": _now(), "started_at": started_at,
+                                      "status": "STOPPED"})
+        except OSError:
+            pass
     return {"schema": SCHEMA, "status": "STOPPED", "port": agentd.port}
 
 

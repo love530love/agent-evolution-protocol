@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.73 — Supervise the resident agentd instead of hoping it stays up
+
+- Add `coordination/agentd_guard.py`: the supervisor now keeps `agentd` alive on every tick. The chain is `resident_guardian` → `WINDOWS_JOB(KILL_ON_JOB_CLOSE)` → `supervisor` → `agentd`; because the service is a supervisor child it inherits the same job, so one job kill still stops the whole tree and the guardian keeps managing exactly one child.
+- A heartbeat alone is not proof of life. A killed process leaves a recent `agentd/heartbeat.json` behind, so `ALIVE` now requires a fresh beat **and** an answering port (`serving`). A recent beat with a closed port is treated as a corpse and restarted.
+- Add `STARTING`: within `GRACE_SECONDS` (20s) of our own last spawn the guard waits one more tick instead of racing two instances for port 8791. `EXTERNAL_ALIVE` keeps the old behaviour of never fighting a foreign listener; `BUDGET_EXHAUSTED` (5 restarts / 600s) stops a crash loop; `SPAWN_FAILED` is recorded and never raises into the tick.
+- The watchdog always launches `agentd` **read-only**. `--apply` stays a manual decision: a watchdog must not silently widen write authority.
+- Run the guard *before* the tick body, so a slow or failing dispatch cannot starve it, and put `"agentd": "<state>"` in both `TICK_COMPLETED` and `TICK_FAILED` heartbeats.
+- `supervisor.watch()` defaults `ensure_agentd=False` (a library call should not spawn resident processes); the `--guardian-managed` entry point enables it and `--no-agentd-guard` turns it off.
+- Add 9 guard tests (one per branch) and 4 supervisor tests; update `docs/AGENTD_SERVICE.zh-CN.md` §6 with the supervision table and the two remaining gaps.
+- Verified on this machine, not only in unit tests: cold start `STARTED` → `ALIVE`, killed service with a fresh heartbeat `STARTING` (grace) then `STARTED` (grace elapsed) → `ALIVE`, foreign listener `EXTERNAL_ALIVE`, `DISABLED` when the caller opts out.
+
 ## 0.6.72 — Resident agentd service and development launcher
 
 - Add `coordination/agentd.py` and `aep coord-agentd`: a loopback-only resident service exposing the existing capabilities over HTTP — `GET /health`, `/agents`, `/readiness`, `/orders/<id>` and `POST /dispatch`, `/tick`. It adds no database, order format, or state machine; it calls `session_readiness`, `delivery_preflight`, `commander_base.submit_order` and `commander.tick`.
