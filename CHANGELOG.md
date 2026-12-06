@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.70 — Third-party facility evaluation
+
+- Add `docs/THIRD_PARTY_EVALUATION_20261206.zh-CN.md`: a factual evaluation of three candidate repositories against AEP's "adopt protocols, not runtimes" rule.
+- `alesha-pro/llm.asm` (6,188 stars, MIT, NASM): bare-metal UEFI Ring-0 inference on RTX 3090. Not adopted — hardware-specific, no coordination protocol to extract, no AEP dispatch path becomes more reliable.
+- `GoogleChrome/modern-web-guidance` (29,272 stars, Apache-2.0, Node 22): 277 modern-web skills for coding agents. Optional, development-time only; not a runtime dependency.
+- `google/agentmesh` (1,888 stars, Apache-2.0, Go, pre-1.0): private agent network with service-name authorization, default-unreachable policy, and short-lived offline-verifiable credentials. Protocol concepts worth mapping; the control-plane/router/node runtime is not adopted.
+- No repository was cloned, installed, or executed. Recommendations are marked as evaluation, not adoption.
+
 ## 0.6.69 — Restore the read_events reference in join troubleshooting
 
 - `0.6.68` shipped a documentation regression introduced by the concurrent `d2a8ab7` commit: `docs/AGENT_JOIN_TROUBLESHOOTING.zh-CN.md` replaced the `read_events(...)` example with `--latest`, but `tests/test_join_troubleshooting.py` still requires the underlying API name. Restore the reference as `read_events(..., latest=True)` so the doc keeps both the recommended flag and the reproducible entry point.
