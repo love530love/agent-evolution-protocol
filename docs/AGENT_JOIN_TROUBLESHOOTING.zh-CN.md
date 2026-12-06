@@ -78,6 +78,9 @@ if presence.effective(row) != "online":
 5. **落盘不等于送达** —— `coord-send` 回执是 `DEPOSITED_UNCONFIRMED`、
    `acknowledged_at=null`、`execution_proven=false`；普通消息不唤醒模型。
    真值表见 `docs/DELIVERY_TRUTH_MATRIX.zh-CN.md`：**只有 `VERIFIED` 能关单**。
+   0.6.76 起同一条回执还直接给 `desktop` 与 `target_presence`：`desktop=NOT_ATTEMPTED`
+   意味着 `commander/state/` 里没有这条订单，**发送方从未尝试唤醒**——那是自己的动作缺失，
+   不是对方沉默；`target_presence=stale`/`unknown` 时唤醒会被 `SENDER_NOT_ONLINE` 一类的闸门拒掉。
 6. **`--coord-root` 指到仓库根 = 静默空答**（2026-12-06 实测踩过，见
    `docs/LEGION_ANNOUNCE.zh-CN.md` 坑 4）—— `coord-status` 仍会回一份完整 JSON，
    但 `sessions` 来自内置名单、`unread` 全 0、`tasks: []`，`coord-chat-read --latest`

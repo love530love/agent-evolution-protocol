@@ -83,6 +83,11 @@ def effective(row: dict, at: datetime | None = None) -> str:
         return "stale"
 
 
+def state(root: Path, agent: str, *, at: datetime | None = None) -> str:
+    """Effective presence of one agent. No record is ``unknown``, never ``stale``."""
+    return effective(_read(Path(root) / "presence" / "agents" / f"{agent}.json"), at)
+
+
 def unread(root: Path, agent: str, *, limit: int = 30) -> dict:
     cursor = conversation_journal.cursor_for(root, agent)
     folder = conversation_journal.archive_root(root) / "events"

@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from agent_evolution_protocol import cli
-from agent_evolution_protocol.coordination import claim_conflicts
+from agent_evolution_protocol.coordination import claim_conflicts, presence
 
 
 class CoordinationCliTest(unittest.TestCase):
@@ -282,6 +282,43 @@ class CoordinationCliTest(unittest.TestCase):
             with redirect_stdout(StringIO()) as output:
                 cli.coord_status(SimpleNamespace(coord_root=root))
             self.assertEqual(str(root), json.loads(output.getvalue())["coord_root"])
+
+    def test_delivery_status_exposes_that_no_dispatch_was_attempted(self):
+        # A bare mailbox file used to print as DEPOSITED_UNCONFIRMED with no hint
+        # that nobody was ever woken, which reads as "waiting for a reply".
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with redirect_stdout(StringIO()) as output:
+                cli.coord_send(SimpleNamespace(coord_root=root, sender="qoder", to="workbuddyai",
+                                               topic="AUDIO", kind="question", text="handoff",
+                                               text_file=None, dispatch=False, mailbox_only=True,
+                                               allow_launch=False))
+            mid = json.loads(output.getvalue())["id"]
+            with redirect_stdout(StringIO()) as output:
+                cli.coord_delivery_status(SimpleNamespace(coord_root=root, to="workbuddyai", id=mid))
+            status = json.loads(output.getvalue())
+            self.assertEqual("DEPOSITED_UNCONFIRMED", status["state"])
+            self.assertEqual("NOT_ATTEMPTED", status["desktop"])
+            self.assertEqual("CLIENT_BOUND", status["next_required"])
+            self.assertIn("woken", status["note"])
+
+    def test_delivery_status_reports_target_presence_without_inventing_one(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with redirect_stdout(StringIO()) as output:
+                cli.coord_send(SimpleNamespace(coord_root=root, sender="qoder", to="workbuddyai",
+                                               topic="AUDIO", kind="question", text="handoff",
+                                               text_file=None, dispatch=False, mailbox_only=True,
+                                               allow_launch=False))
+            mid = json.loads(output.getvalue())["id"]
+            with redirect_stdout(StringIO()) as output:
+                cli.coord_delivery_status(SimpleNamespace(coord_root=root, to="workbuddyai", id=mid))
+            self.assertEqual("unknown", json.loads(output.getvalue())["target_presence"])
+            with redirect_stdout(StringIO()):
+                presence.signal(root, agent="workbuddyai", state="online", source="test", ttl_minutes=1)
+            with redirect_stdout(StringIO()) as output:
+                cli.coord_delivery_status(SimpleNamespace(coord_root=root, to="workbuddyai", id=mid))
+            self.assertEqual("online", json.loads(output.getvalue())["target_presence"])
 
 
 if __name__ == "__main__":

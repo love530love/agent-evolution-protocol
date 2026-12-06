@@ -84,6 +84,7 @@ from agent_evolution_protocol.coordination import dependency_inventory
 from agent_evolution_protocol.coordination import wheel_compare
 from agent_evolution_protocol.coordination import dependency_gate
 from agent_evolution_protocol.coordination import delivery_audit
+from agent_evolution_protocol.coordination import presence
 from agent_evolution_protocol.coordination import claim_conflicts
 from agent_evolution_protocol.coordination import process_probe
 from agent_evolution_protocol.coordination import agent_identity
@@ -736,10 +737,24 @@ def coord_delivery_status(args: argparse.Namespace) -> None:
         raise ProtocolError("message identity mismatch")
     ack_path = coord_file(root, "acks", who, f"{args.id}.json")
     ack = read_json(ack_path) if ack_path.is_file() else None
+    row = next((item for item in delivery_audit.audit(root, agent=who)["rows"]
+                if item.get("id") == args.id), {})
+    desktop = row.get("desktop", "NOT_ATTEMPTED")
+    target_presence = presence.state(root, who)
+    if desktop == "NOT_ATTEMPTED":
+        note = ("No desktop order was recorded, so the recipient was never woken; a mailbox file "
+                f"is not a reply pending. Presence of {who}: {target_presence}. Use "
+                "coord-send --dispatch or coord-wake to attempt delivery, then re-check.")
+    else:
+        note = (f"Desktop state {desktop}; presence of {who}: {target_presence}. "
+                "Only AGENT_ACK in the anchored session proves receipt.")
     print(json.dumps({"id": args.id, "to": who, "topic": message.get("topic"),
                       "state": "ACKNOWLEDGED" if ack else "DEPOSITED_UNCONFIRMED",
                       "deposited_at": message.get("at"), "acknowledged_at": ack.get("at") if ack else None,
-                      "execution_proven": False}, ensure_ascii=False, indent=2))
+                      "desktop": desktop,
+                      "next_required": row.get("next_required", "CLIENT_BOUND"),
+                      "target_presence": target_presence,
+                      "execution_proven": False, "note": note}, ensure_ascii=False, indent=2))
 
 
 def coord_delivery_audit(args: argparse.Namespace) -> None:

@@ -41,6 +41,19 @@ def test_deadline_marks_stale_once_and_rejoin():
         assert presence.signal(root, agent="qoder", state="online", source="test")["notice"]["transition"] == "rejoined"
 
 
+def test_state_names_the_four_states_and_keeps_absence_unknown():
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        assert presence.state(root, "never_signed_in") == "unknown"
+        presence.signal(root, agent="qoder", state="online", source="test", ttl_minutes=1)
+        assert presence.state(root, "qoder") == "online"
+        row = json.loads((root / "presence" / "agents" / "qoder.json").read_text(encoding="utf-8"))
+        due = datetime.fromisoformat(row["expires_at"])
+        assert presence.state(root, "qoder", at=due + timedelta(seconds=1)) == "stale"
+        presence.signal(root, agent="qoder", state="offline", source="session_hook:end")
+        assert presence.state(root, "qoder") == "offline"
+
+
 def test_unread_cursor_is_not_advanced_by_presence_notice():
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
