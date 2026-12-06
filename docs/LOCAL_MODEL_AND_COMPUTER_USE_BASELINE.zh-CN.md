@@ -15,10 +15,15 @@ AEP 现在提供统一的 `coord-capability-plan` 规划入口。它把“理解
 `llama.cpp` 可作为跨平台、无云依赖的可选运行器；也可以接现有 Transformers/vLLM/SGLang 服务。桌面执行按可靠性排序：原生 Agent/浏览器工具 → 已授权 CDP → UI Automation → 已探测的 MCP provider → OCR/剪贴板人工确认 → 文件信箱。每一层必须声明或探测能力，声明不等于已验证。
 
 ```powershell
-python -m agent_evolution_protocol.cli coord-capability-plan `
+aep --coord-root coordination coord-capability-plan `
   --intent "读取 WorkBuddy 原会话的最新回执" --operation read `
   --manifest examples/capabilities.json
 ```
+
+不要用 `python -m agent_evolution_protocol.cli`：`cli.py` 没有 `__main__` 入口守卫，
+该形式退出码 0 但**零输出**，不构成成功证据（2026-12-06 复测，见
+`docs/ROBUSTNESS_RESEARCH_20261028.zh-CN.md` 同条警告）。源码开发环境用
+`$env:PYTHONPATH="src"; python -m agent_evolution_protocol`。
 
 高风险 `send`/`click` 默认只返回 `REQUIRES_EXPLICIT_LEASE`；通过共享桌面输入租约、唯一窗口锚点和事件 ID 后，才交给现有 commander/uia/cdp 适配器执行，再通过 `MESSAGE_VISIBLE`/`AGENT_ACK` 等状态确认，而不是把“已输入”当作成功。
 
