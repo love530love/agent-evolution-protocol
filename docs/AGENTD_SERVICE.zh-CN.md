@@ -1,6 +1,6 @@
 # agentd：常驻本地服务（任意 agent 的“手和脚”）
 
-- 版本：v0.6.72 起
+- 版本：v0.6.72 起（扇出 v0.6.75；看护 v0.6.73）
 - 代码：`src/agent_evolution_protocol/coordination/agentd.py`
 - 启动：`aep coord-agentd --coord-root coordination [--apply]`
 - 测试：`tests/test_agentd.py`
@@ -22,12 +22,13 @@
 
 ```text
 agentd (stdlib ThreadingHTTPServer, 127.0.0.1)
-  ├─ GET  /health      -> runtime/*.heartbeat.json
-  ├─ GET  /agents      -> session_readiness.report + presence.snapshot
-  ├─ GET  /readiness   -> session_readiness + delivery_preflight.preflight
-  ├─ GET  /orders/<id> -> commander/inbox/<id>.json
-  ├─ POST /dispatch    -> commander_base.submit_order  (只入单)
-  └─ POST /tick        -> commander.tick               (唯一发送路径)
+  ├─ GET  /health        -> runtime/*.heartbeat.json
+  ├─ GET  /agents        -> session_readiness.report + presence.snapshot
+  ├─ GET  /readiness     -> session_readiness + delivery_preflight.preflight
+  ├─ GET  /orders/<id>   -> commander/inbox/<id>.json
+  ├─ GET  /fanout/<id>   -> 扇出账本 + 每目标实时订单状态与 ACK 证据（只读）
+  ├─ POST /dispatch      -> commander_base.submit_order  (只入单；带 targets/select 即扇出)
+  └─ POST /tick          -> commander.tick               (唯一发送路径)
 ```
 
 没有新的数据库、没有新的订单格式、没有新的状态机。`agentd` 只是把已有函数暴露成 HTTP。
@@ -66,6 +67,47 @@ agentd (stdlib ThreadingHTTPServer, 127.0.0.1)
 ```
 
 成功返回 `{"status":"QUEUED","order_id":"...","state":"DEPOSITED"}`。**不会发送。**
+
+### `POST /dispatch`（扇出：一个事件，多个目标）
+
+```json
+{"targets":["qoder","codex"],"task":"REVIEW","text":"...","event_id":"EVT-...",
+ "skip_deferred":false,"limit":16}
+```
+
+或用 `select` 让服务自己挑：
+
+```json
+{"select":{"ready_only":true,"limit":5},"text":"..."}
+```
+
+语义（这是“八爪鱼”那一层，但刻意做得很窄）：
+
+- **一个 `event_id`，每目标一张订单。** `submit_order` 会自动把 `[AEP-ACK:<event>]` 追加进文本，所以所有目标被要求确认的是**同一个事件**；谁的会话里有该事件的应答，就由谁自己的 transcript 判定，不存在跨目标串号。
+- **逐目标降级，不整体取消。** 某个目标入单失败只在该行写 `NOT_QUEUED` + `error`，其余照常入单。
+- **`limit` 不会静默丢弃。** 被截断的目标进 `not_selected`，附 `reason: "LIMIT"`。
+- **`skip_deferred`** 是可选收紧：预检为 `DEFERRED` 的目标记 `SKIPPED` 且不入单。默认**不跳过** —— 与单目标 `/dispatch` 一致，真正发不发仍由 tick 决定。
+- **`select.ready_only` 在无人就绪时 fail-closed**，返回 400 `no target resolved`，不会退化成“发给所有人”。
+- 账本落 `coordination/agentd/fanouts/<event_id>.json`，只存 `fanout → order_id` 映射，不存订单状态。
+
+### `GET /fanout/<event_id>`
+
+实时重算，不推进任何状态：
+
+```json
+{"overall":"ALL_QUEUED","summary":{"targets":2,"queued":2,"acked":0,"not_queued":0},
+ "claim":"ORDER_STATE_ONLY","result_claim":"NOT_CHECKED","targets":[...]}
+```
+
+| `overall` | 含义 |
+|---|---|
+| `NONE_QUEUED` | 一张都没入单（含全部 `SKIPPED`） |
+| `PARTIAL_QUEUED` | 部分入单 |
+| `ALL_QUEUED` | 全部入单，尚无 ACK |
+| `PARTIAL_ACKED` | 部分目标产出同事件 ACK |
+| `ALL_ACKED` | 每个目标都产出自己的 `AEP-ACK:<event>` |
+
+`claim` 只有 `ORDER_STATE_ONLY` / `AGENT_ACK` 两级；`result_claim` 恒为 `NOT_CHECKED` —— 任务结果回读是另一层证据，这里**不代报**。
 
 ### `POST /tick`
 
@@ -126,10 +168,17 @@ guardian 只管理一个 child，所以不在 guardian 里加第二个子进程�
 - 看护在 tick **之前**执行：派工失败或变慢不能饿死看门狗。
 - 心跳里带 `"agentd": "<状态>"`，`coord-status` 与值守日志可直接读到。
 
-### 6.2 尚未做的两件事
+### 6.2 多目标编排（已完成，v0.6.75）
 
-1. **多目标编排**：一次请求只入一个目标。真正的“八爪鱼”需要：一个请求 → 选多个目标 → 各自入单 → 汇总回读 → 失败降级。这应基于 `candidates` 与 `capability_bridge`，而不是在 `agentd` 里写死。
-2. **service-name 授权**：目前按 `target`（agent 名）派工。若要按能力授权，按 `docs/AGENTMESH_PROTOCOL_MAPPING_20261206.zh-CN.md` 的方案，用 `preconditions` 的 `capability:` 前缀，不改 schema。
+见上文 `POST /dispatch`（扇出）与 `GET /fanout/<id>`。落点刻意保守：
+
+- 不做“自动重试到成功”，也不做跨目标的投票/裁决；那是任务语义，属于发单方。
+- 不引入新的订单格式或状态机；账本只做 `fanout → order_id` 映射。
+- 汇总只报两级证据（订单状态 / AGENT_ACK），结果回读永远标 `NOT_CHECKED`。
+
+### 6.3 仍未做的一件事
+
+**service-name 授权**：目前按 `target`（agent 名）派工。若要按能力授权，按 `docs/AGENTMESH_PROTOCOL_MAPPING_20261206.zh-CN.md` 的方案，用 `preconditions` 的 `capability:` 前缀，不改 schema。注意 `federation/capability_bridge.eligibility(role_id, declared)` 判的是 **handoff 角色**，不是“这个 agent 会不会干这件事”，不能拿来当目标筛选器。
 
 ## 7. 边界声明
 

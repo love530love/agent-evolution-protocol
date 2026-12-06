@@ -14,6 +14,10 @@ Safety properties, all enforced here rather than documented and hoped for:
   client.  Sending still happens through the one existing tick path.
 * Dispatch is idempotent on ``event_id``: a repeated request returns the
   existing order instead of creating a second one.
+* A fan-out is the same event delivered to several targets: one ``event_id``,
+  one order per target, and a ledger that maps the fan-out to those orders.
+  Reading a fan-out recomputes live order state and ACK evidence and never
+  advances either; a target that cannot be queued is reported, not hidden.
 * Every request is appended to ``agentd/requests.jsonl``; failures return JSON
   and do not kill the process.
 """
@@ -21,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from http import HTTPStatus
@@ -31,12 +36,16 @@ import signal
 import threading
 from urllib.parse import parse_qs, urlparse
 
-from . import commander, commander_base, delivery_preflight, presence, session_readiness
+from . import (ack_protocol, commander, commander_base, delivery_preflight, presence,
+               session_readiness)
+from . import transcript_bus as bus
 
 SCHEMA = "aep-agentd-v1"
+FANOUT_SCHEMA = "aep-agentd-fanout-v1"
 DEFAULT_PORT = 8791
 DEFAULT_BIND = "127.0.0.1"
 MAX_BODY = 1_048_576
+MAX_FANOUT = 16
 WRITE_PATHS = {"/dispatch", "/tick"}
 
 
@@ -50,6 +59,35 @@ def _read_json(path: Path) -> dict | None:
         return value if isinstance(value, dict) else None
     except (OSError, ValueError, TypeError):
         return None
+
+
+def _summarise_fanout(rows: list[dict]) -> dict:
+    """Aggregate a fan-out without ever upgrading an order state to delivery.
+
+    ``ALL_ACKED`` means every target produced its own role-attributed
+    ``AEP-ACK:<event>`` token.  It still says nothing about the task result,
+    which is a separate read-back and is deliberately not claimed here.
+    """
+    total = len(rows)
+    queued = sum(1 for row in rows if row.get("order_id"))
+    acked = sum(1 for row in rows if (row.get("ack") or {}).get("accepted"))
+    if total == 0:
+        overall = "NO_TARGETS"
+    elif queued == 0:
+        overall = "NONE_QUEUED"
+    elif acked == total:
+        overall = "ALL_ACKED"
+    elif acked:
+        overall = "PARTIAL_ACKED"
+    elif queued < total:
+        overall = "PARTIAL_QUEUED"
+    else:
+        overall = "ALL_QUEUED"
+    return {"summary": {"targets": total, "queued": queued, "acked": acked,
+                        "not_queued": total - queued},
+            "overall": overall,
+            "claim": "AGENT_ACK" if acked else "ORDER_STATE_ONLY",
+            "result_claim": "NOT_CHECKED"}
 
 
 class Agentd:
@@ -82,7 +120,13 @@ class Agentd:
             return existing
         fresh = secrets.token_urlsafe(24)
         try:
-            path.write_text(fresh + "\n", encoding="utf-8")
+            # Atomic replace: a caller that reads token.txt while the service is
+            # starting must never see a half-written file and then get a 401
+            # with a token that looks correct.
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(fresh + "\n", encoding="utf-8")
+            os.replace(tmp, path)
         except OSError:
             return fresh
         return fresh
@@ -173,6 +217,143 @@ class Agentd:
         result = commander.tick(self.root)
         return {"schema": SCHEMA, "status": "TICKED", "result": result}
 
+    # -- fan-out ----------------------------------------------------------
+    def _fanout_path(self, fanout_id: str) -> Path | None:
+        if not fanout_id or any(token in fanout_id for token in ("/", "\\", "..")):
+            return None
+        return self.state_dir / "fanouts" / f"{fanout_id}.json"
+
+    def fanout(self, fanout_id: str) -> dict | None:
+        """Live view of one fan-out: order state and ACK evidence, read-only."""
+        path = self._fanout_path(fanout_id)
+        if path is None:
+            return None
+        record = _read_json(path)
+        return self._live_fanout(record) if record else None
+
+    def _ack_view(self, order: dict) -> dict:
+        try:
+            verdict = ack_protocol.verdict(
+                order, events=bus.read_events(self.root, agent=order["target"], limit=500))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            return {"accepted": False, "error": f"{type(exc).__name__}: {exc}"[:160]}
+        return {"accepted": bool(verdict.get("accepted")),
+                "token": str(verdict.get("token") or ""),
+                "observed_replies": len(verdict.get("observed_replies") or [])}
+
+    def _preflight_view(self, target: str) -> dict:
+        try:
+            result = delivery_preflight.preflight(self.root, target)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            return {"readiness": "UNKNOWN", "reason": f"{type(exc).__name__}: {exc}"[:160]}
+        return {"readiness": str(result.get("readiness") or ""),
+                "route": str(result.get("route") or ""),
+                "missing": list(result.get("missing") or [])[:6]}
+
+    def _live_fanout(self, record: dict) -> dict:
+        rows = []
+        for row in record.get("targets", []):
+            order = self.order(str(row.get("order_id") or "")) if row.get("order_id") else None
+            rows.append({**row,
+                         "state": (order or {}).get("state", row.get("state", "")),
+                         "attempts": len((order or {}).get("attempts") or []),
+                         "ack": self._ack_view(order) if order else {"accepted": False}})
+        return {**record, "targets": rows, **_summarise_fanout(rows)}
+
+    def _resolve_targets(self, payload: dict) -> tuple[list[str], list[dict]]:
+        raw = payload.get("targets")
+        if raw is not None and not isinstance(raw, list):
+            raise ValueError("targets must be a list of agent names")
+        chosen: list[str] = []
+        for item in raw or []:
+            name = str(item or "").strip()
+            if not commander_base.SAFE_AGENT.fullmatch(name):
+                raise ValueError(f"invalid agent name: {name!r}")
+            if name not in chosen:
+                chosen.append(name)
+        select = payload.get("select") or {}
+        if select and not isinstance(select, dict):
+            raise ValueError("select must be an object")
+        if select.get("ready_only"):
+            ready = session_readiness.report(self.root).get("ready") or []
+            for name in ready:
+                name = str(name or "").strip()
+                if name and name not in chosen and commander_base.SAFE_AGENT.fullmatch(name):
+                    chosen.append(name)
+        try:
+            limit = int(select.get("limit") or payload.get("limit") or MAX_FANOUT)
+        except (TypeError, ValueError):
+            raise ValueError("limit must be an integer") from None
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        limit = min(limit, MAX_FANOUT)
+        not_selected = [{"target": name, "reason": "LIMIT"}
+                        for name in chosen[limit:]]
+        return chosen[:limit], not_selected
+
+    def dispatch_fanout(self, payload: dict) -> dict:
+        """Queue the same event for several targets, one order each.
+
+        One shared ``event_id`` is the whole point: every target is asked to
+        acknowledge the *same* event, and each order's own transcript is what
+        decides whether that acknowledgement happened.  ``submit_order`` appends
+        ``[AEP-ACK:<event>]`` to the text, so no per-target placeholder is
+        needed and no token is invented here.
+        """
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            raise ValueError("text is required")
+        if payload.get("target"):
+            raise ValueError("use target for one recipient or targets/select for many, not both")
+        targets, not_selected = self._resolve_targets(payload)
+        if not targets:
+            raise ValueError("no target resolved from targets/select")
+        base_event = str(payload.get("event_id") or "").strip()
+        if base_event:
+            existing = self.fanout(base_event)
+            if existing is not None:
+                return {"schema": FANOUT_SCHEMA, "status": "ALREADY_QUEUED", **existing}
+        event = base_event or ("EVT-" + secrets.token_hex(5).upper())
+        task = str(payload.get("task") or "GENERAL").strip()
+        sender = str(payload.get("sender") or "agentd").strip()
+        skip_deferred = bool(payload.get("skip_deferred", False))
+        rows = []
+        for target in targets:
+            preflight = self._preflight_view(target)
+            if skip_deferred and preflight["readiness"] == "DEFERRED":
+                rows.append({"target": target, "order_id": "", "event_id": event,
+                             "state": "SKIPPED", "preflight": preflight,
+                             "error": f"PREFLIGHT_DEFERRED: {preflight.get('missing') or ''}"[:200]})
+                continue
+            try:
+                order = commander_base.submit_order(
+                    self.root, target=target, task=task, text=text, sender=sender,
+                    priority=str(payload.get("priority") or "normal"),
+                    event_id=event,
+                    allow_launch=bool(payload.get("allow_launch", False)),
+                    transport=str(payload.get("transport") or "auto"),
+                    expires_minutes=int(payload.get("expires_minutes") or 120),
+                    workspace_id=str(payload.get("workspace_id") or ""),
+                    urgent_interject=bool(payload.get("urgent_interject", False)),
+                )
+                rows.append({"target": target, "order_id": order["id"],
+                             "event_id": order["event_id"], "state": order["state"],
+                             "preflight": preflight, "error": ""})
+            except (OSError, ValueError, TypeError) as exc:
+                # One bad target must not cancel the others: the fan-out
+                # degrades per target and says exactly which one failed.
+                rows.append({"target": target, "order_id": "", "event_id": event,
+                             "state": "NOT_QUEUED", "preflight": preflight,
+                             "error": f"{type(exc).__name__}: {exc}"[:200]})
+        record = {"schema": FANOUT_SCHEMA, "fanout_id": event, "event_id": event,
+                  "created_at": _now(), "task": task, "sender": sender,
+                  "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                  "not_selected": not_selected, "targets": rows}
+        path = self._fanout_path(event)
+        if path is not None:
+            _write_atomic(path, record)
+        return {"schema": FANOUT_SCHEMA, "status": "QUEUED", **self._live_fanout(record)}
+
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "aep-agentd/1"
@@ -241,6 +422,13 @@ class _Handler(BaseHTTPRequestHandler):
                                {"schema": SCHEMA, "error": "order not found"})
                 else:
                     self._send(HTTPStatus.OK, order)
+            elif parsed.path.startswith("/fanout/"):
+                record = self.agentd.fanout(parsed.path[len("/fanout/"):])
+                if record is None:
+                    self._send(HTTPStatus.NOT_FOUND,
+                               {"schema": FANOUT_SCHEMA, "error": "fanout not found"})
+                else:
+                    self._send(HTTPStatus.OK, record)
             else:
                 self._send(HTTPStatus.NOT_FOUND, {"schema": SCHEMA, "error": "unknown path"})
         except (OSError, ValueError, TypeError) as exc:
@@ -261,7 +449,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(status, refusal)
                 return
             if parsed.path == "/dispatch":
-                self._send(HTTPStatus.OK, self.agentd.dispatch(self._body()))
+                body = self._body()
+                if body.get("targets") is not None or body.get("select"):
+                    self._send(HTTPStatus.OK, self.agentd.dispatch_fanout(body))
+                else:
+                    self._send(HTTPStatus.OK, self.agentd.dispatch(body))
             else:
                 self._send(HTTPStatus.OK, self.agentd.tick())
         except ValueError as exc:

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.78 — Fan one event out to several targets, then report each honestly
+
+- `POST /dispatch` now accepts `targets: [...]` or `select: {"ready_only": true, "limit": n}` and queues **one order per target on one shared `event_id`**. `submit_order` already appends `[AEP-ACK:<event>]`, so every target is asked to acknowledge the same event and each order's own transcript decides whether it did — no per-target placeholder, no invented token, no cross-target bleed.
+- Add `GET /fanout/<event_id>`: it recomputes live order state and ACK evidence on every read and never advances either. `overall` is one of `NONE_QUEUED` / `PARTIAL_QUEUED` / `ALL_QUEUED` / `PARTIAL_ACKED` / `ALL_ACKED`; `claim` is only `ORDER_STATE_ONLY` or `AGENT_ACK`, and `result_claim` is always `NOT_CHECKED` — task-result read-back stays a separate piece of evidence.
+- Degradation is per target: one target that fails to queue is recorded as `NOT_QUEUED` with its error while the rest still queue. `limit` never silently drops a target — the tail goes to `not_selected` with `reason: "LIMIT"`. `skip_deferred` is an opt-in tightening; by default a `DEFERRED` target is still queued, exactly like single dispatch, because the tick is the real gate.
+- `select.ready_only` fails closed: nobody ready means `400 no target resolved`, never "send to everyone".
+- The ledger is `coordination/agentd/fanouts/<event_id>.json` and holds only the `fanout -> order_id` mapping; order state stays in `commander/inbox`.
+- Fix a startup race found while verifying: `token.txt` was written with a plain `write_text`, so a caller reading it mid-write got a partial token and then a 401 that looked like a wrong credential. It is now written to a temp file and `os.replace`d.
+- Add 8 fan-out tests (shared event, idempotent replay, deferred skip, target/select conflict, invalid name, limit reporting, ready-only fail-closed, live read-back, 404).
+- Verified against a real `--apply` process on a scratch root, three consecutive runs: `QUEUED / ALL_QUEUED / {targets:2, queued:2}`, replay `ALREADY_QUEUED`, read-back `ALL_QUEUED / ORDER_STATE_ONLY / NOT_CHECKED`, two orders on disk plus the ledger.
+- Document the endpoints and the evidence ladder in `docs/AGENTD_SERVICE.zh-CN.md` §2/§4/§6.2. Note for the remaining gap: `federation/capability_bridge.eligibility(role_id, declared)` judges a **handoff role**, not "can this agent do this job", so it must not be used as a target filter.
+
 ## 0.6.77 — Stop recommending a dispatch that can never wake the target
 
 - 0.6.76's own remedy was wrong for `workbuddyai`. Re-reading the handoff

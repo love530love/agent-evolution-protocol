@@ -26,6 +26,14 @@ def _get(port, path):
         return resp.status, json.loads(resp.read())
 
 
+def _get_any(port, path):
+    """Like _get, but returns the error body instead of raising."""
+    try:
+        return _get(port, path)
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
 def _post(port, path, body=None, token=""):
     data = json.dumps(body or {}).encode("utf-8")
     request = urllib.request.Request(
@@ -138,6 +146,149 @@ class AgentdTests(unittest.TestCase):
             self.assertTrue(log.is_file())
             rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
             self.assertTrue(any(row["path"] == "/health" and row["status"] == 200 for row in rows))
+
+
+class AgentdFanoutTests(unittest.TestCase):
+    """One event, several targets: queue each, then report each honestly."""
+
+    def test_fanout_queues_one_order_per_target_on_one_shared_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, server, port = _start(tmp, apply=True)
+            try:
+                status, body = _post(port, "/dispatch", {
+                    "targets": ["qoder", "codex"], "task": "REVIEW",
+                    "text": "please look", "event_id": "EVT-FANOUT01"},
+                    token="test-token")
+                self.assertEqual(status, 200)
+                self.assertEqual(body["status"], "QUEUED")
+                self.assertEqual(body["summary"]["targets"], 2)
+                self.assertEqual(body["summary"]["queued"], 2)
+                self.assertEqual(body["overall"], "ALL_QUEUED")
+                self.assertEqual(body["claim"], "ORDER_STATE_ONLY")
+                self.assertEqual([row["target"] for row in body["targets"]], ["qoder", "codex"])
+                orders = [json.loads(path.read_text(encoding="utf-8"))
+                          for path in (Path(tmp) / "commander" / "inbox").glob("*.json")]
+                self.assertEqual(len(orders), 2)
+                # One event id for every target: the ACK is per agent, the event is not.
+                self.assertEqual({order["event_id"] for order in orders}, {"EVT-FANOUT01"})
+                self.assertEqual(len({order["id"] for order in orders}), 2)
+                status, again = _get(port, "/fanout/EVT-FANOUT01")
+                self.assertEqual(status, 200)
+                self.assertEqual(again["summary"]["queued"], 2)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_repeating_a_fanout_returns_the_same_orders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, server, port = _start(tmp, apply=True)
+            payload = {"targets": ["qoder", "codex"], "text": "please look",
+                       "event_id": "EVT-FANOUT02"}
+            try:
+                _post(port, "/dispatch", payload, token="test-token")
+                status, second = _post(port, "/dispatch", payload, token="test-token")
+                self.assertEqual(status, 200)
+                self.assertEqual(second["status"], "ALREADY_QUEUED")
+                self.assertEqual(second["summary"]["queued"], 2)
+            finally:
+                server.shutdown()
+                server.server_close()
+            self.assertEqual(len(list((Path(tmp) / "commander" / "inbox").glob("*.json"))), 2)
+
+    def test_a_deferred_target_can_be_skipped_without_cancelling_the_fanout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, server, port = _start(tmp, apply=True)
+            try:
+                status, body = _post(port, "/dispatch", {
+                    "targets": ["qoder"], "text": "please look",
+                    "event_id": "EVT-FANOUT03", "skip_deferred": True}, token="test-token")
+                self.assertEqual(status, 200)
+                # An empty coordination root has no delivery route, so the only
+                # honest answer is "nothing queued" -- not a silent success.
+                self.assertEqual(body["overall"], "NONE_QUEUED")
+                self.assertEqual(body["summary"]["queued"], 0)
+                self.assertEqual(body["targets"][0]["state"], "SKIPPED")
+                self.assertIn("PREFLIGHT_DEFERRED", body["targets"][0]["error"])
+            finally:
+                server.shutdown()
+                server.server_close()
+            self.assertFalse(list((Path(tmp) / "commander" / "inbox").glob("*.json")))
+
+    def test_fanout_rejects_two_ways_of_naming_the_recipients(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, server, port = _start(tmp, apply=True)
+            try:
+                status, body = _post(port, "/dispatch", {
+                    "target": "qoder", "targets": ["codex"], "text": "x"}, token="test-token")
+                self.assertEqual(status, 400)
+                self.assertIn("not both", body["error"])
+                status, body = _post(port, "/dispatch", {
+                    "targets": ["Not A Name"], "text": "x"}, token="test-token")
+                self.assertEqual(status, 400)
+                self.assertIn("invalid agent name", body["error"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_the_limit_is_reported_instead_of_silently_dropping_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, server, port = _start(tmp, apply=True)
+            try:
+                status, body = _post(port, "/dispatch", {
+                    "targets": ["qoder", "codex", "codebuddy"], "limit": 2,
+                    "text": "please look", "event_id": "EVT-FANOUT04"}, token="test-token")
+                self.assertEqual(status, 200)
+                self.assertEqual(body["summary"]["targets"], 2)
+                self.assertEqual(body["not_selected"], [{"target": "codebuddy", "reason": "LIMIT"}])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_ready_only_fails_closed_when_nobody_is_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, server, port = _start(tmp, apply=True)
+            try:
+                status, body = _post(port, "/dispatch", {
+                    "select": {"ready_only": True}, "text": "please look"}, token="test-token")
+                self.assertEqual(status, 400)
+                self.assertIn("no target resolved", body["error"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_the_fanout_readback_is_live_not_a_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, server, port = _start(tmp, apply=True)
+            try:
+                _post(port, "/dispatch", {
+                    "targets": ["qoder"], "text": "please look",
+                    "event_id": "EVT-FANOUT05"}, token="test-token")
+                status, first = _get(port, "/fanout/EVT-FANOUT05")
+                self.assertEqual(first["targets"][0]["state"], "DEPOSITED")
+                self.assertFalse(first["targets"][0]["ack"]["accepted"])
+                order_path = next((Path(tmp) / "commander" / "inbox").glob("*.json"))
+                order = json.loads(order_path.read_text(encoding="utf-8"))
+                order["state"] = "CEASED"
+                order_path.write_text(json.dumps(order), encoding="utf-8")
+                status, second = _get(port, "/fanout/EVT-FANOUT05")
+                self.assertEqual(status, 200)
+                self.assertEqual(second["targets"][0]["state"], "CEASED")
+                self.assertEqual(second["claim"], "ORDER_STATE_ONLY")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_an_unknown_fanout_is_a_404(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, server, port = _start(tmp)
+            try:
+                status, body = _get_any(port, "/fanout/EVT-NOPE")
+                self.assertEqual(status, 404)
+                self.assertEqual(body["error"], "fanout not found")
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 
 if __name__ == "__main__":
