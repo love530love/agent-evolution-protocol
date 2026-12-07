@@ -94,3 +94,44 @@
 ```
 
 注意：supervisor 仍是 `observe-only`，恢复的是“看护与心跳”，不是“自动派工”。要开自动派工必须显式改配置并重新验收，不能因为进程回来了就宣称无人值守已恢复。agentd 由看护链拉起时**永远是 read-only**，`--apply` 不由看门狗代开。
+
+## 6. 19:37 子进程退出：查不到根因，但已经让它下次可查（2026-12-07）
+
+### 6.1 现象
+
+guardian `19044`（17:28 恢复的那个）一直活着，但它管的 supervisor 子进程在 **11:37:37Z（本地 19:37）** 被换成了新 pid（`63044` → `68576`）。`restart_count_window=0`、`reason` 为空。
+
+### 6.2 可查的证据，以及它们为什么都不够
+
+| 证据源 | 实际结果 | 局限 |
+|---|---|---|
+| `Microsoft-Windows-TaskScheduler/Operational` | `IsEnabled=False`，`RecordCount` 为空 | 这台机器从未开启任务操作日志，所以**没有任何**任务历史；0.6.74 里那次 `0xC000013A` 也只能从 `Last Result` 反推 |
+| Application 日志 19:25–19:50 | 无 Application Error 1000、无 WER AppCrash | 只覆盖原生崩溃；纯 Python 异常不会留下事件 |
+| `%LOCALAPPDATA%\CrashDumps` | 只有 OneDrive / NoiseCancelingEngine 的 dump | 无 python 进程 dump |
+| `aep-desktop-guardian.state.json` | `restart_times: []`，`reason: ""` | 600 秒窗口早已过期，且 state 只保留**最新**一次；`WORKER_EXITED / EXIT_<code>` 只存在一个 tick 就被下一次写入覆盖 |
+| System 日志 | `iaStorVD` 事件 129（RAID 端口重置）@ 19:35:34 | 当天共 **13 次**同类重置（13:34/13:47/13:56/14:09/15:51/16:58/17:00/17:16/19:35/21:17/22:08/22:11…），属于常态噪音，**不能当作原因** |
+
+**结论：19:37 那次退出的根因无法取证。** 退出码从未落盘，子进程输出在无控制台的任务里被直接丢弃。不猜测、不编故事。
+
+### 6.3 最可能的路径（标注为假设，不是结论）
+
+磁盘重置后 `_heartbeat()`/`_state()` 写入抛 `OSError` → tick 自己的 `except` 里**又写一次**心跳也失败 → 异常逃出 `while` → 进程以 1 退出。纯 Python 异常不产生 WER，与“没有任何崩溃报告”一致；guardian 只看到子进程消失，于是按正常重启处理，`reason` 记为 `EXIT_1` 并在一个 tick 后被覆盖。
+
+### 6.4 已做的修复（让下次可查，并降低复发概率）
+
+1. **guardian 自身输出落盘**：`scripts/aep-desktop-guardian-runner.py` 把 stdout/stderr 重定向到 `coordination/runtime/aep-desktop-guardian.log`（5 MB 轮转，保留一代），并在开头写一行 `=== guardian start <时间> argv=... ===`；未捕获异常会打印完整 traceback 再退出。
+2. **子进程输出落盘**：`resident_guardian._logging_spawn()` 把 supervisor 的 stdout/stderr **合并**到 `runtime/aep-desktop-host.child.log`（同一文件保证 traceback 顺序），同样 5 MB 轮转。
+3. **退出账本（关键）**：每次子进程退出（`poll()` 拿到退出码）或被判定 `UNHEALTHY` 时，追加一行到 `runtime/aep-desktop-host.exits.jsonl`：`at / pid / exit_code / child_started_at / uptime_seconds / run_id`。这是 append-only 的，不会再被下一次写入覆盖——**“为什么死的”从此有永久证据**。
+4. **心跳写失败不再杀循环**：`supervisor.watch()` 新增 `emit()`，把 `_heartbeat()` 的 `OSError` 捕获、打印 `HEARTBEAT_WRITE_FAILED`（现在会进 child 日志）后继续 tick。丢一次心跳只是一个会被 guardian 重启的陈旧文件；丢进程是一次没有任何痕迹的停机。
+
+### 6.5 验证
+
+重启宿主后两份日志立即出现：
+
+```
+aep-desktop-guardian.log      === guardian start 2026-12-07T11:48:40+08:00 argv=[...] ===
+aep-desktop-host.child.log    === child start 2026-12-07T03:48:40Z ===
+                              {"schema":"aep-supervisor-heartbeat-v1", ..., "agentd":"STARTED", ...}
+```
+
+单测覆盖：`test_every_child_exit_is_written_to_an_append_only_ledger`、`test_a_stalled_child_is_recorded_as_an_exit_too`、`test_the_default_launcher_puts_child_output_on_disk`、`test_a_child_log_is_rotated_before_it_grows_without_bound`、`test_a_failing_heartbeat_write_does_not_end_the_resident_loop`。

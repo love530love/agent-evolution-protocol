@@ -179,3 +179,15 @@ def test_main_keeps_the_guard_on_unless_it_is_disabled(tmp_path):
                 patch("sys.argv", ["supervisor", "--coord-root", str(tmp_path), *extra]):
             assert supervisor.main() == 0
         assert watch.call_args.kwargs["ensure_agentd"] is expected
+
+
+def test_a_failing_heartbeat_write_does_not_end_the_resident_loop(tmp_path):
+    """Two consecutive OSErrors used to escape the loop and end the host."""
+    output = StringIO()
+    with patch.object(supervisor, "_heartbeat", side_effect=OSError("disk stalled")), \
+            patch.object(supervisor.commander, "tick", return_value=_tick_result()), \
+            patch.object(supervisor.time, "sleep"):
+        assert supervisor.watch(tmp_path, interval_seconds=1, max_ticks=2,
+                                perceive_first=False, stream=output) == 0
+    assert output.getvalue().count("HEARTBEAT_WRITE_FAILED") >= 2
+    assert "disk stalled" in output.getvalue()

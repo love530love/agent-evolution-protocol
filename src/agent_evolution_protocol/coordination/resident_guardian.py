@@ -248,6 +248,65 @@ def _default_spawn(command: list[str]) -> _Process:
                             env=_child_environment())  # noqa: S603
 
 
+CHILD_LOG_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _rotate(path: Path, limit: int = CHILD_LOG_MAX_BYTES) -> None:
+    """Keep one previous generation; a resident log must not grow forever."""
+    try:
+        if path.is_file() and path.stat().st_size > limit:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+
+
+def _logging_spawn(root: Path) -> Spawn:
+    """Start the child with its output on disk.
+
+    The scheduled task has no console, so a supervisor traceback used to go
+    nowhere and a dead resident process left no evidence at all.  Merging
+    stderr into the same file keeps the ordering of a traceback intact.
+    """
+    log = Path(root) / "runtime" / "aep-desktop-host.child.log"
+
+    def launch(command: list[str]) -> _Process:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        _rotate(log)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        with log.open("a", encoding="utf-8", errors="replace") as handle:
+            handle.write(f"\n=== child start {_utcnow().isoformat()} ===\n")
+            handle.flush()
+            return subprocess.Popen(  # noqa: S603
+                command, shell=False, creationflags=flags, env=_child_environment(),
+                stdout=handle, stderr=subprocess.STDOUT)
+
+    return launch
+
+
+def _record_child_exit(root: Path, *, run_id: str, child: _Process, code: int,
+                       started_at: str, now: datetime) -> None:
+    """Append-only ledger of every child exit.
+
+    The state file only shows the *latest* status, so a ``WORKER_EXITED`` row
+    is overwritten a few seconds later by the restart.  Without this ledger the
+    question "why did the resident child die at 19:37?" is unanswerable.
+    """
+    row = {"at": now.isoformat(), "run_id": run_id, "pid": getattr(child, "pid", None),
+           "exit_code": int(code), "child_started_at": started_at}
+    try:
+        row["uptime_seconds"] = round(
+            (now - datetime.fromisoformat(started_at)).total_seconds(), 3)
+    except (TypeError, ValueError):
+        pass
+    path = Path(root) / "runtime" / "aep-desktop-host.exits.jsonl"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def _default_job_factory(name: str) -> _Job | None:
     """Create a Windows Job that dies with its Guardian parent.
 
@@ -304,7 +363,8 @@ def _stop_owned_child(child: _Process) -> str:
 def watch(root: Path, *, interval_seconds: float = 5.0, stale_after_seconds: float = 90.0,
           startup_grace_seconds: float = 30.0, max_restarts: int = 5,
           restart_window_seconds: float = 600.0, observe_only: bool = False,
-          no_perceive: bool = False, local_queue: bool = False, max_ticks: int = 0, spawn: Spawn = _default_spawn,
+          no_perceive: bool = False, local_queue: bool = False, max_ticks: int = 0,
+          spawn: Spawn | None = None,
           sleep: Callable[[float], None] = time.sleep, clock: Clock = _utcnow,
           job_factory: JobFactory = _default_job_factory) -> int:
     """Supervise one restartable Desktop Host child with a persistent budget.
@@ -324,6 +384,7 @@ def watch(root: Path, *, interval_seconds: float = 5.0, stale_after_seconds: flo
         raise ValueError("local_queue requires dispatch mode")
     root = Path(root)
     mode = "observe-only" if observe_only else "dispatch"
+    launch: Spawn = spawn or _logging_spawn(root)
     run_id = uuid4().hex
     # Do not create the Job until this process owns the guardian lock.  A
     # second launcher must not create a needless named Job only to discover
@@ -370,7 +431,7 @@ def watch(root: Path, *, interval_seconds: float = 5.0, stale_after_seconds: flo
                                     raise OSError("Windows Job containment was not created")
                                 containment = "WINDOWS_JOB"
                                 job_name = job.name
-                            candidate = spawn(command)
+                            candidate = launch(command)
                             if job is not None:
                                 job.assign_process(candidate.pid)
                         except (OSError, ValueError) as exc:
@@ -392,6 +453,8 @@ def watch(root: Path, *, interval_seconds: float = 5.0, stale_after_seconds: flo
                 else:
                     code = child.poll()
                     if code is not None:
+                        _record_child_exit(root, run_id=run_id, child=child, code=code,
+                                           started_at=child_started_at, now=now)
                         if code == 75:
                             status, reason = "WORKER_LOCK_HELD", "SUPERVISOR_ALREADY_RUNNING"
                         else:
@@ -408,6 +471,9 @@ def watch(root: Path, *, interval_seconds: float = 5.0, stale_after_seconds: flo
                         )
                         if status == "UNHEALTHY":
                             reason = f"{reason}:{_stop_owned_child(child)}"
+                            _record_child_exit(root, run_id=run_id, child=child,
+                                               code=child.poll() or 0,
+                                               started_at=child_started_at, now=now)
                             child = None
                             child_started_at = ""
                             startup_deadline = None

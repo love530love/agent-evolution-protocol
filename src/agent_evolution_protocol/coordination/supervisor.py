@@ -106,6 +106,33 @@ def watch(root: Path, *, interval_seconds: float = 30.0, max_ticks: int = 0,
     if max_ticks < 0:
         raise ValueError("max_ticks must be zero (unbounded) or positive")
     output = stream or sys.stdout
+
+    def emit(payload: dict) -> dict:
+        """Write the heartbeat, then echo it; a failed write must not kill the loop.
+
+        A disk that stalls for a moment used to end this process: the tick's own
+        ``except`` handler writes a heartbeat too, so two consecutive OSErrors
+        escaped the loop and the resident host simply disappeared.  Losing one
+        heartbeat is a stale file the guardian restarts; losing the process is a
+        silent outage with no trace.
+        """
+        try:
+            record = _heartbeat(root, payload)
+        except OSError as exc:
+            record = {**payload, "schema": "aep-supervisor-heartbeat-v1",
+                      "heartbeat_write": f"FAILED {type(exc).__name__}: {exc}"[:200]}
+            try:
+                print(json.dumps({"status": "HEARTBEAT_WRITE_FAILED",
+                                  "error": record["heartbeat_write"]}, ensure_ascii=False),
+                      file=output, flush=True)
+            except OSError:
+                pass
+        try:
+            print(json.dumps(record, ensure_ascii=False), file=output, flush=True)
+        except OSError:
+            pass
+        return record
+
     with _exclusive_lock(Path(root)):
         root = Path(root)
         started = datetime.now(timezone.utc).isoformat()
@@ -115,9 +142,7 @@ def watch(root: Path, *, interval_seconds: float = 30.0, max_ticks: int = 0,
                            "perceive_first": perceive_first, "tick": 0,
                            "local_queue_enabled": bool(local_queue and dispatch),
                            "mode": "dispatch" if dispatch else "observe-only"}
-        started_record = _heartbeat(root, started_payload)
-        print(json.dumps(started_record, ensure_ascii=False),
-              file=output, flush=True)
+        emit(started_payload)
         count = 0
         while True:
             tick_started = time.monotonic()
@@ -159,8 +184,7 @@ def watch(root: Path, *, interval_seconds: float = 30.0, max_ticks: int = 0,
                 }
                 if local is not None:
                     payload["local"] = local
-                record = _heartbeat(root, payload)
-                print(json.dumps(record, ensure_ascii=False), file=output, flush=True)
+                emit(payload)
             except Exception as exc:
                 count += 1
                 payload = {
@@ -172,8 +196,7 @@ def watch(root: Path, *, interval_seconds: float = 30.0, max_ticks: int = 0,
                     "local_queue_enabled": bool(local_queue and dispatch),
                     "mode": "dispatch" if dispatch else "observe-only",
                 }
-                record = _heartbeat(root, payload)
-                print(json.dumps(record, ensure_ascii=False), file=output, flush=True)
+                emit(payload)
             if max_ticks and count >= max_ticks:
                 return 0
             time.sleep(interval_seconds)

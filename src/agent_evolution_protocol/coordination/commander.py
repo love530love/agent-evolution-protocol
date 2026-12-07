@@ -35,6 +35,7 @@ from agent_evolution_protocol.coordination import desktop_health
 from agent_evolution_protocol.coordination import overlay_audit
 from agent_evolution_protocol.coordination import dispatch_contract
 from agent_evolution_protocol.coordination import dispatch_gate
+from agent_evolution_protocol.coordination import agent_mcp_registry
 from agent_evolution_protocol.coordination import ack_protocol
 from agent_evolution_protocol.coordination import instruction_revision
 from agent_evolution_protocol.coordination import session_fingerprint
@@ -229,6 +230,41 @@ def _workspace_state(root: Path, order: dict) -> dict | None:
         return None
 
 
+def _capability_refusal(root: Path, order: dict) -> dict | None:
+    """Refuse a send when a ``capability:`` precondition is not declared.
+
+    This is the "unreachable by default" rule: queueing an order is cheap and
+    reversible, typing into a client is neither.  The state is ``FAILED`` for
+    the same reason as ``_gate_refusal`` -- waiting does not create a
+    declaration, so a retryable state would be refused again on every tick.
+    """
+    envelope = order.get("dispatch") or {}
+    required = dispatch_contract.capability_requirements(envelope)
+    if not required:
+        return None
+    declared: list[str] = []
+    bundle_note = ""
+    try:
+        bundle = agent_mcp_registry.load(Path(root), order["target"])
+        declared = [str(item) for item in (bundle.get("capabilities") or [])]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        bundle_note = f"CAPABILITY_BUNDLE_UNREADABLE: {type(exc).__name__}: {exc}"[:200]
+    verdict = dispatch_contract.authorize(envelope, declared=declared)
+    if verdict["authorized"]:
+        return None
+    # A token outside the bundle vocabulary can never be declared, so say that
+    # plainly instead of reporting a permanent "missing" as if waiting helped.
+    vocabulary = {str(item).lower() for item in agent_mcp_registry.CAPABILITIES}
+    undeclarable = [token for token in verdict["missing"] if token.lower() not in vocabulary]
+    return _record_attempt(
+        root, order, state="FAILED",
+        receipt={**verdict, "signal": "capability_refused", "bundle_note": bundle_note,
+                 "undeclarable": undeclarable},
+        note=f"DISPATCH_REFUSED:{verdict['reason']}: missing={','.join(verdict['missing'])}"
+             + (f" undeclarable={','.join(undeclarable)}" if undeclarable else "")
+             + (f" ({bundle_note})" if bundle_note else ""))
+
+
 def _gate_refusal(root: Path, order: dict, *, profile_row: dict,
                   window: dict) -> dict | None:
     """Run the pre-send gate; return a terminal refusal or ``None`` to proceed.
@@ -292,6 +328,9 @@ def _dispatch_order(root: Path, *, order: dict) -> dict:
                                        note="INSTRUCTION_REVISION_SUPERSEDED")
         if datetime.now(timezone.utc) > datetime.fromisoformat(current["expires_at"]):
             return _record_attempt(root, order, state="FAILED", note="EXPIRED")
+        refused = _capability_refusal(root, current)
+        if refused is not None:
+            return refused
         # Keep the lock through delivery and durably fence process death before
         # touching discovery/launch/transport. A later caller must not replay a
         # send just because the final adapter receipt was never written.

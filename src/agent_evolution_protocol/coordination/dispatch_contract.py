@@ -18,6 +18,11 @@ SCHEMA = "aep-dispatch-envelope-v1"
 IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$")
 PRIORITIES = {"urgent", "normal", "low"}
 SESSION_MODES = {"sticky", "anchor-required", "new-session"}
+# "Unreachable by default": a dispatch that requires a capability is only
+# allowed to reach a target that has *declared* it.  The requirement rides in
+# the existing preconditions list, so the published v1 envelope does not change
+# and an order without the prefix keeps its historic behaviour.
+CAPABILITY_PREFIX = "capability:"
 
 
 def _text(value: Any, field: str) -> str:
@@ -32,6 +37,45 @@ def _list(value: Any, field: str) -> list[str]:
     ):
         raise ValueError(f"{field} must be a non-empty list of strings")
     return [item.strip() for item in value]
+
+
+def capability_requirements(envelope: dict[str, Any]) -> list[str]:
+    """Capability tokens this envelope requires, in declaration order.
+
+    Only the ``capability:`` prefix is interpreted.  Every other precondition
+    keeps whatever meaning its adapter gives it, which is why adding this did
+    not change the published envelope schema.
+    """
+    if not isinstance(envelope, dict):
+        return []
+    required: list[str] = []
+    for item in envelope.get("preconditions") or []:
+        text = str(item).strip()
+        if not text.lower().startswith(CAPABILITY_PREFIX):
+            continue
+        token = text[len(CAPABILITY_PREFIX):].strip()
+        if token and token not in required:
+            required.append(token)
+    return required
+
+
+def authorize(envelope: dict[str, Any], *, declared: list[str] | None) -> dict[str, Any]:
+    """Fail-closed: a capability requirement is met only by an explicit declaration.
+
+    ``declared=None`` means "nothing was readable", which is not the same as
+    "declares nothing" only in the explanation; both are refused, because an
+    unreadable bundle is not evidence of capability.
+    """
+    required = capability_requirements(envelope)
+    have = {str(item).strip().lower() for item in (declared or []) if str(item).strip()}
+    missing = [token for token in required if token.lower() not in have]
+    return {
+        "required": required,
+        "declared": sorted(have),
+        "missing": missing,
+        "authorized": not missing,
+        "reason": "CAPABILITY_COVERED" if not missing else "MISSING_REQUIRED_CAPABILITY",
+    }
 
 
 def validate(envelope: dict[str, Any], *, strict: bool = False) -> dict[str, Any]:

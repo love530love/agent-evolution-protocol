@@ -126,7 +126,8 @@ def submit_order(root: Path, *, target: str, task: str, text: str, sender: str,
                  transport: str = "auto", expires_minutes: int = 120,
                  candidates: str = "", source_wake: dict | None = None,
                  workspace_id: str = "", urgent_interject: bool = False,
-                 source_chat: dict | None = None) -> dict:
+                 source_chat: dict | None = None,
+                 preconditions: list[str] | None = None) -> dict:
     """Queue a directive for one client. Nothing is sent until a tick runs.
 
     ``candidates`` is a comma/space separated list of backup agents. When the
@@ -147,6 +148,11 @@ def submit_order(root: Path, *, target: str, task: str, text: str, sender: str,
         raise ValueError("source_chat must be an object")
     if workspace_id:
         workspace_identity.validate_workspace_id(workspace_id)
+    if preconditions is not None:
+        if not isinstance(preconditions, list) or not preconditions or any(
+                not isinstance(item, str) or not item.strip() for item in preconditions):
+            raise ValueError("preconditions must be a non-empty list of strings")
+        preconditions = [item.strip() for item in preconditions]
     order_id = now().replace(":", "").replace(".", "").replace("+", "") + "-" + uuid4().hex[:8]
     event = event_id or ("EVT-" + uuid4().hex[:10].upper())
     # A generic instruction such as "include AEP-ACK" is not an event
@@ -170,6 +176,7 @@ def submit_order(root: Path, *, target: str, task: str, text: str, sender: str,
         session_mode="sticky",
         allow_new_session=False,
         legacy_compat=not bool(workspace_id),
+        preconditions=preconditions,
     )
     payload = {
         "id": order_id, "event_id": event, "target": target, "sender": sender,

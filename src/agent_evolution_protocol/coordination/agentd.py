@@ -61,6 +61,22 @@ def _read_json(path: Path) -> dict | None:
         return None
 
 
+def _preconditions(payload: dict) -> list[str] | None:
+    """Pass-through of the envelope preconditions, including ``capability:``.
+
+    The service does not interpret them: the send path does.  Validating the
+    shape here turns a malformed list into one clear 400 instead of a per-target
+    error inside a fan-out.
+    """
+    value = payload.get("preconditions")
+    if value is None:
+        return None
+    if not isinstance(value, list) or not value or any(
+            not isinstance(item, str) or not item.strip() for item in value):
+        raise ValueError("preconditions must be a non-empty list of strings")
+    return [item.strip() for item in value]
+
+
 def _summarise_fanout(rows: list[dict]) -> dict:
     """Aggregate a fan-out without ever upgrading an order state to delivery.
 
@@ -208,6 +224,7 @@ class Agentd:
             expires_minutes=int(payload.get("expires_minutes") or 120),
             workspace_id=str(payload.get("workspace_id") or ""),
             urgent_interject=bool(payload.get("urgent_interject", False)),
+            preconditions=_preconditions(payload),
         )
         return {"schema": SCHEMA, "status": "QUEUED", "order_id": order["id"],
                 "event_id": order["event_id"], "state": order["state"],
@@ -232,14 +249,43 @@ class Agentd:
         return self._live_fanout(record) if record else None
 
     def _ack_view(self, order: dict) -> dict:
+        """Per-target acknowledgement, from every proof the order already owns.
+
+        The transcript bus is one source, not the only one.  A target that was
+        driven through a profiled adapter is acknowledged by a challenge-response
+        receipt, and the commander records that as ``AGENT_ACK`` with the
+        evidence path in ``ack``.  Reading only the bus under-reported a real
+        close: measured 2026-12-07 on EVT-337C1E2C10, where workbuddy3 reached
+        ``AGENT_ACK`` and the fan-out still answered ``acked: 0``.  Understating
+        a verified close is not the safe direction -- it hides the only evidence
+        that the delivery worked, and the aggregate exists to answer exactly
+        that question.
+        """
+        recorded = order.get("ack") if isinstance(order.get("ack"), dict) else None
+        state_ack = str(order.get("state") or "") == "AGENT_ACK"
         try:
             verdict = ack_protocol.verdict(
                 order, events=bus.read_events(self.root, agent=order["target"], limit=500))
+            bus_accepted = bool(verdict.get("accepted"))
+            token = str(verdict.get("token") or "")
+            replies = len(verdict.get("observed_replies") or [])
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            return {"accepted": False, "error": f"{type(exc).__name__}: {exc}"[:160]}
-        return {"accepted": bool(verdict.get("accepted")),
-                "token": str(verdict.get("token") or ""),
-                "observed_replies": len(verdict.get("observed_replies") or [])}
+            # A bus failure must not erase an acknowledgement the order already
+            # proves; it only means this source contributed nothing.
+            bus_accepted, token, replies = False, "", 0
+            error = f"{type(exc).__name__}: {exc}"[:160]
+        else:
+            error = ""
+        accepted = bus_accepted or state_ack or bool(recorded and recorded.get("evidence"))
+        view = {"accepted": accepted, "token": token, "observed_replies": replies,
+                "source": ("transcript" if bus_accepted
+                           else "order_state" if state_ack
+                           else "order_evidence" if accepted else "")}
+        if recorded:
+            view["order_ack"] = recorded
+        if error:
+            view["error"] = error
+        return view
 
     def _preflight_view(self, target: str) -> dict:
         try:
@@ -317,6 +363,7 @@ class Agentd:
         task = str(payload.get("task") or "GENERAL").strip()
         sender = str(payload.get("sender") or "agentd").strip()
         skip_deferred = bool(payload.get("skip_deferred", False))
+        preconditions = _preconditions(payload)
         rows = []
         for target in targets:
             preflight = self._preflight_view(target)
@@ -335,6 +382,7 @@ class Agentd:
                     expires_minutes=int(payload.get("expires_minutes") or 120),
                     workspace_id=str(payload.get("workspace_id") or ""),
                     urgent_interject=bool(payload.get("urgent_interject", False)),
+                    preconditions=preconditions,
                 )
                 rows.append({"target": target, "order_id": order["id"],
                              "event_id": order["event_id"], "state": order["state"],

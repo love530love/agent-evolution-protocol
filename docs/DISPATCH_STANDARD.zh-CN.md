@@ -24,11 +24,24 @@ Schema：`schemas/dispatch-envelope-v1.schema.json`。
 | `task` | 任务键 | 对应任务板/DAG 节点 |
 | `instruction` | 给 Agent 的实际指令 | 必须带 event_id、目标和下一步 |
 | `session_policy` | 会话选择规则 | 默认 sticky，禁止偷偷新建会话 |
-| `preconditions` | 发送前置条件 | 例如会话锚定、模型一致、目标 ready |
+| `preconditions` | 发送前置条件 | 例如会话锚定、模型一致、目标 ready；`capability:<name>` 表示"目标必须已声明该能力" |
 | `acceptance` | 完成标准 | 至少包含消息可见、Agent ACK 或业务结果 |
 | `evidence_required` | 必须留下的证据 | 不能只写“已完成” |
 | `retry_policy` | 重试边界 | 仅允许确认未触碰输入的 pre-input 重试 |
 | `stop_conditions` | 何时冻结 | 忙态、会话漂移、发送不确定都必须停 |
+
+### `capability:` 前缀（默认不可达）
+
+`preconditions` 里的 `capability:<name>` 表示"目标必须已经声明过这个能力"。
+判定发生在**发送时刻**（`commander._capability_refusal`），不在信封校验里，
+因为能力包是按目标存在 `clients/agent_mcp/<agent>.json` 的，且可能在排队之后才更新。
+
+- 未声明 → 订单记 `FAILED`，note 为 `DISPATCH_REFUSED:MISSING_REQUIRED_CAPABILITY: missing=...`，**不碰任何窗口**；
+- 用 `DEFERRED` 不行：等待不会产生声明，可重试状态只会每 tick 被拒一次、刷满 attempts；
+- `<name>` 必须来自 `agent_mcp_registry.CAPABILITIES`；词表外的名字会在 note 里标 `undeclarable=[...]`；
+- 没有 `capability:` 前缀的订单行为完全不变。
+
+声明方式：`coord-agent-mcp register --profile-file <bundle.json>`。
 
 ## 会话策略
 

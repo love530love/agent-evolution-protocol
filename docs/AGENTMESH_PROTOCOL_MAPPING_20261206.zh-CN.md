@@ -50,7 +50,7 @@ eligibility(role_id, declared) -> {"eligible": bool, "capability": {...}, ...}
 
 **结论：保持 v1 不变。** 需要能力约束时，用 `preconditions` 表达。
 
-## 3. 零 schema 改动的落地方式
+## 3. 零 schema 改动的落地方式（已落地，v0.6.79）
 
 `preconditions` 已是字符串数组，默认值是：
 
@@ -58,28 +58,42 @@ eligibility(role_id, declared) -> {"eligible": bool, "capability": {...}, ...}
 workspace_bound, session_anchor_resolved, target_ready
 ```
 
-可以约定一个前缀：
+约定一个前缀：
 
 ```text
-capability:desktop-ui
-capability:research
+capability:screenshot
+capability:readback
 ```
 
-`dispatch_contract.validate()` 在 `strict=True` 时解释该前缀：查 target 的 capability bundle，若未声明该 capability，则拒绝并返回 `CAPABILITY_NOT_DECLARED`。
+### 3.1 实际实现（与最初的计划有出入，以下是真实落点）
 
-这样得到 agentmesh 的「默认不可达」，但：
+| 位置 | 函数 | 职责 |
+|---|---|---|
+| `coordination/dispatch_contract.py` | `capability_requirements(envelope)` | 只解释 `capability:` 前缀，其余 precondition 语义不变 |
+| `coordination/dispatch_contract.py` | `authorize(envelope, declared=...)` | fail-closed 判定，返回 `required/declared/missing/authorized/reason` |
+| `coordination/commander.py` | `_capability_refusal(root, order)` | 发送前取目标的能力包并判定；不通过则 `FAILED` + `DISPATCH_REFUSED:MISSING_REQUIRED_CAPABILITY`，**不碰窗口** |
+| `coordination/agentd.py` | `_preconditions(payload)` | 让 HTTP 调用方把 preconditions（含 `capability:`）透传进信封 |
 
-- 不改 schema；
-- 不新增真相源（能力仍来自 capability bundle）；
-- 老订单（无 `capability:` 前缀）行为不变；
-- 失败是 fail-closed，不是静默放行。
+**为什么不在 `validate(strict=True)` 里判**（这是与原计划的唯一实质偏离）：`validate()` 只拿到信封，不知道目标是谁；能力包是**按目标**存在 `clients/agent_mcp/<agent>.json` 的，而且会在排队之后才更新。把判定放在发送时刻，才能保证"发的那一刻它确实声明了"。信封校验继续保持与目标无关，签名不变。
 
-### 最小改动清单（如果批准）
+**状态用 `FAILED` 而不是 `DEFERRED`**：沿用 `_gate_refusal` 的既有理由——等待不会凭空产生声明，可重试状态只会让它每个 tick 被拒一次、刷满 attempts。
 
-1. `dispatch_contract.validate`：解析 `capability:` 前缀，`strict=True` 时校验。
-2. 新增两个测试：声明了通过、未声明拒绝。
-3. `docs/DISPATCH_STANDARD.zh-CN.md` 记录前缀约定。
-4. 不修改 `schemas/dispatch-envelope-v1.schema.json`。
+**能力名必须来自 `agent_mcp_registry.CAPABILITIES`**（`launch_program / locate_session / wake / dispatch / readback / browser / filesystem / rea / mcp_probe / screenshot`）。写了词表外的名字（例如 `capability:desktop-ui`），拒绝记录里会额外给出 `undeclarable=[...]`，明确告诉你"这个名字永远声明不出来"，而不是让你以为再等等就好。
+
+### 3.2 怎么声明能力
+
+```powershell
+.\aep.ps1 --coord-root coordination coord-agent-mcp register --profile-file .\qoder-bundle.json
+```
+
+bundle 至少需要 `agent`、`fallbacks`（必须是非空的已知通道，如 `uia`）与 `capabilities`。
+
+### 3.3 复算
+
+```bash
+PYTHONPATH=src python -m pytest tests/test_capability_authorization.py tests/test_dispatch_contract.py -q
+```
+
 
 ## 4. 暂不引入的两项及原因
 

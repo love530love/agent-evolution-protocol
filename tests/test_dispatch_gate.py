@@ -125,6 +125,29 @@ class GateTests(unittest.TestCase):
         self.assertEqual(verdict["verdict"], "refuse")
         self.assertEqual(verdict["reason"], "not_superseded")
 
+    def test_a_newer_order_for_another_target_does_not_supersede_this_one(self):
+        # Measured 2026-12-07: two fan-outs of the same task retired each
+        # other's recipients, and the refusal named an order addressed to a
+        # different agent.  A recipient only ever consumes its own instruction.
+        order = _order(self.root)
+        other = dict(order)
+        other["id"] = "other-target-order"
+        other["target"] = "qoder_cn"
+        other["event_id"] = "EVT-OTHEROTHER"
+        other["created_at"] = "2099-01-01T00:00:00+00:00"
+        verdict = self._check(order, newer_orders=[order, other])
+        self.assertEqual(verdict["verdict"], "send")
+
+    def test_a_sibling_of_the_same_fanout_never_supersedes(self):
+        # One event, several recipients: same task, same timestamp, different
+        # targets.  None of them is a revision of another.
+        order = _order(self.root)
+        sibling = dict(order)
+        sibling["id"] = "sibling-order"
+        sibling["target"] = "qoder_cn"
+        verdict = self._check(order, newer_orders=[order, sibling])
+        self.assertEqual(verdict["verdict"], "send")
+
     def test_the_workspace_dag_has_the_last_word_on_the_event_id(self):
         order = _order(self.root)
         workspace = {"tasks": {"AEP-TASK-1": {"event_id": "EVT-DIFFERENT001"}}}

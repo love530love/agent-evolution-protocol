@@ -190,6 +190,62 @@ def test_exit_is_restarted_and_the_restart_is_persisted(tmp_path):
     assert first.terminated == 0  # it had already exited; no broad kill
 
 
+def test_every_child_exit_is_written_to_an_append_only_ledger(tmp_path):
+    """The state file only shows the latest status; the ledger keeps the history."""
+    clock = Clock(datetime(2026, 11, 27, tzinfo=timezone.utc))
+    first = Process(501, [7])
+    second = Process(502)
+    created = iter((first, second))
+
+    assert resident_guardian.watch(
+        tmp_path, interval_seconds=1, max_ticks=3,
+        spawn=lambda command: next(created), sleep=clock.sleep, clock=clock,
+        job_factory=_job_factory,
+    ) == 0
+    ledger = (tmp_path / "runtime" / "aep-desktop-host.exits.jsonl").read_text(encoding="utf-8")
+    rows = [json.loads(line) for line in ledger.splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["exit_code"] == 7
+    assert rows[0]["pid"] == 501
+    assert rows[0]["child_started_at"]
+    assert rows[0]["uptime_seconds"] >= 0
+
+
+def test_a_stalled_child_is_recorded_as_an_exit_too(tmp_path):
+    clock = Clock(datetime(2026, 11, 27, tzinfo=timezone.utc))
+    child = Process(503)
+
+    assert resident_guardian.watch(
+        tmp_path, interval_seconds=2, startup_grace_seconds=1, max_ticks=2,
+        spawn=lambda command: child, sleep=clock.sleep, clock=clock,
+        job_factory=_job_factory,
+    ) == 0
+    rows = [json.loads(line) for line in
+            (tmp_path / "runtime" / "aep-desktop-host.exits.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert rows and rows[0]["pid"] == 503
+
+
+def test_the_default_launcher_puts_child_output_on_disk(tmp_path):
+    """A scheduled task has no console, so the child log is the only witness."""
+    launch = resident_guardian._logging_spawn(tmp_path)
+    child = launch([__import__("sys").executable, "-c",
+                    "print('hello-from-child'); raise SystemExit(3)"])
+    child.wait(timeout=30)
+    log = (tmp_path / "runtime" / "aep-desktop-host.child.log").read_text(encoding="utf-8")
+    assert "hello-from-child" in log
+    assert "=== child start" in log
+
+
+def test_a_child_log_is_rotated_before_it_grows_without_bound(tmp_path):
+    log = tmp_path / "runtime" / "aep-desktop-host.child.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("x" * (resident_guardian.CHILD_LOG_MAX_BYTES + 10), encoding="utf-8")
+    resident_guardian._rotate(log)
+    assert not log.exists()
+    assert (tmp_path / "runtime" / "aep-desktop-host.child.log.1").is_file()
+
+
+
 def test_lock_held_exit_is_not_misreported_as_a_normal_worker_exit(tmp_path):
     clock = Clock(datetime(2026, 11, 27, tzinfo=timezone.utc))
     blocked = Process(501, [75])

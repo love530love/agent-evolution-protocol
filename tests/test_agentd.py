@@ -278,6 +278,36 @@ class AgentdFanoutTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_a_target_that_closed_the_loop_is_counted_even_without_a_bus_event(self):
+        # Measured 2026-12-07: workbuddy3 reached AGENT_ACK through a
+        # challenge-response profile receipt, the transcript bus carried nothing,
+        # and the fan-out still answered "acked: 0".  The order's own persisted
+        # evidence is proof; the bus is only one of its sources.
+        with tempfile.TemporaryDirectory() as tmp:
+            service, server, port = _start(tmp, apply=True)
+            try:
+                _post(port, "/dispatch", {
+                    "targets": ["qoder", "codex"], "text": "please look",
+                    "event_id": "EVT-FANOUT06"}, token="test-token")
+                order_path = next((Path(tmp) / "commander" / "inbox").glob("*.json"))
+                order = json.loads(order_path.read_text(encoding="utf-8"))
+                order["state"] = "AGENT_ACK"
+                order["ack"] = {"at": "2026-12-07T04:11:12+00:00",
+                                "evidence": "receipts/EVT-FANOUT06-qoder-profile.json"}
+                order_path.write_text(json.dumps(order), encoding="utf-8")
+                status, body = _get(port, "/fanout/EVT-FANOUT06")
+                self.assertEqual(status, 200)
+                acked = [row for row in body["targets"] if row["ack"]["accepted"]]
+                self.assertEqual(len(acked), 1)
+                self.assertEqual(acked[0]["ack"]["source"], "order_state")
+                self.assertEqual(body["summary"]["acked"], 1)
+                self.assertEqual(body["overall"], "PARTIAL_ACKED")
+                self.assertEqual(body["claim"], "AGENT_ACK")
+                self.assertEqual(body["result_claim"], "NOT_CHECKED")
+            finally:
+                server.shutdown()
+                server.server_close()
+
     def test_an_unknown_fanout_is_a_404(self):
         with tempfile.TemporaryDirectory() as tmp:
             service, server, port = _start(tmp)
@@ -288,6 +318,38 @@ class AgentdFanoutTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_preconditions_reach_the_envelope_of_every_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, server, port = _start(tmp, apply=True)
+            try:
+                status, body = _post(port, "/dispatch", {
+                    "targets": ["qoder", "codex"], "text": "please look",
+                    "event_id": "EVT-PRE01",
+                    "preconditions": ["workspace_bound", "capability:screenshot"]},
+                    token="test-token")
+                self.assertEqual(status, 200)
+                for row in body["targets"]:
+                    status, order = _get(port, f"/orders/{row['order_id']}")
+                    self.assertEqual(order["dispatch"]["preconditions"],
+                                     ["workspace_bound", "capability:screenshot"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_a_malformed_precondition_list_is_one_clear_400(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, server, port = _start(tmp, apply=True)
+            try:
+                status, body = _post(port, "/dispatch", {
+                    "targets": ["qoder"], "text": "x",
+                    "preconditions": "capability:screenshot"}, token="test-token")
+                self.assertEqual(status, 400)
+                self.assertIn("preconditions must be", body["error"])
+            finally:
+                server.shutdown()
+                server.server_close()
+            self.assertFalse(list((Path(tmp) / "commander" / "inbox").glob("*.json")))
 
 
 

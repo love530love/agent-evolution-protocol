@@ -265,8 +265,15 @@ def check(order: dict[str, Any], *, profile: dict[str, Any] | None = None,
     # 4. Still the current instruction.
     # Chat orders use the task revision gate. Timestamp order is not a
     # revision and would incorrectly suppress other recipients of a fanout.
+    #
+    # ``target`` is part of the test, not an extra filter: only a newer order to
+    # the *same* recipient can replace this instruction.  Without it, a second
+    # fan-out of the same task silently retired every target of the first one --
+    # measured 2026-12-07, where a new qoder order killed the pending chatgpt
+    # order and the receipt blamed a recipient that had received nothing.
     superseded = [] if order.get("source_chat") else [row for row in newer_orders
                   if str(row.get("task", "")) == task
+                  and str(row.get("target", "")) == target
                   and str(row.get("id", "")) != str(order.get("id", ""))
                   and str(row.get("event_id", "")) != event_id
                   and (_moment(row.get("created_at")) or datetime.min.replace(tzinfo=timezone.utc))
