@@ -236,6 +236,27 @@ try {
 }
 
 Write-Log 'DONE'
+
+# ------------------------------------------- 3) resident elevated executor
+# This is the part that ends the per-dispatch UAC.  Everything above needed a
+# click because the executor only existed while a human had just approved one;
+# from here on the elevated capability is resident and consumes the same ledger.
+try {
+    $register = Join-Path $repo 'scripts\register-elevated-executor-task.ps1'
+    if (-not (Test-Path -LiteralPath $register -PathType Leaf)) {
+        Add-Outcome 'EXECUTOR skipped: register-elevated-executor-task.ps1 is missing'
+    } else {
+        $raw = & pwsh -NoProfile -File $register -CoordRoot $CoordRoot -Start *>&1
+        $plan = ($raw -join "`n") | ConvertFrom-Json
+        Add-Outcome ("EXECUTOR status={0} task={1} targets={2}" -f `
+            $plan.status, $plan.task, (@($plan.declared_targets) -join ','))
+        if ($plan.interpreter) { Add-Outcome "EXECUTOR interpreter=$($plan.interpreter)" }
+        if ($plan.reason) { Add-Outcome "EXECUTOR reason=$($plan.reason)" }
+    }
+} catch {
+    Add-Outcome ('EXECUTOR_FAILED: ' + $_.Exception.Message)
+}
+
 $mutex.ReleaseMutex()
 
 # A hidden run that says nothing is indistinguishable from a launcher that did

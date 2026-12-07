@@ -1,0 +1,7 @@
+{
+  "schema": "aep.elevated-targets.v1",
+  "note": "Targets the resident elevated executor may drive. Shipped default; an operator can override it locally with <coord_root>/elevated_targets.json, which is never committed. A standing elevated loop fails closed: an absent or empty list means nobody, not everybody. Only list a target here when its client actually runs at a higher integrity level than a normal user process; otherwise the ordinary non-elevated transports are sufficient and should be preferred.",
+  "targets": [
+    "qoder"
+  ]
+}

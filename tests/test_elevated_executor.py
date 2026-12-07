@@ -1,0 +1,198 @@
+"""The resident elevated executor must fail closed and pick only what it owns.
+
+These tests never elevate and never dispatch: the selection logic is the part
+that can be wrong in a way nobody notices until 03:00, so that is the part that
+gets pinned here.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+REPO = Path(__file__).resolve().parents[1]
+SCRIPT = REPO / "scripts" / "aep-elevated-executor.py"
+
+
+def _module():
+    spec = importlib.util.spec_from_file_location("aep_elevated_executor", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+EXECUTOR = _module()
+
+
+def _order(root: Path, order_id: str, *, target="qoder", state="DEPOSITED",
+           allow_launch=False, expires_in_minutes=30) -> dict:
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=expires_in_minutes)).isoformat()
+    order = {"id": order_id, "event_id": "EVT-" + order_id[-8:].upper(), "target": target,
+             "state": state, "allow_launch": allow_launch, "expires_at": expires}
+    inbox = root / "commander" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    (inbox / f"{order_id}.json").write_text(json.dumps(order), encoding="utf-8")
+    return order
+
+
+def _receipt(root: Path, order_id: str) -> None:
+    folder = root / "commander" / "receipts" / "elevated"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{order_id}.json").write_text(json.dumps({"state": "EXECUTOR_STARTED"}), encoding="utf-8")
+
+
+class TargetDeclarationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="aep executor ")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_an_absent_declaration_means_nobody_not_everybody(self):
+        # A standing elevated loop that defaults to "all targets" is a standing
+        # vulnerability; failing closed is the only defensible default.
+        self.assertEqual(EXECUTOR.load_targets(self.root), [])
+
+    def test_a_list_form_and_an_object_form_both_work(self):
+        (self.root / "elevated_targets.json").write_text(json.dumps(["qoder", "other"]), encoding="utf-8")
+        self.assertEqual(EXECUTOR.load_targets(self.root), ["qoder", "other"])
+        (self.root / "elevated_targets.json").write_text(
+            json.dumps({"schema": "x", "targets": ["qoder"]}), encoding="utf-8")
+        self.assertEqual(EXECUTOR.load_targets(self.root), ["qoder"])
+
+    def test_a_corrupt_declaration_is_not_treated_as_permission(self):
+        (self.root / "elevated_targets.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual(EXECUTOR.load_targets(self.root), [])
+
+    def test_the_shipped_default_keeps_a_fresh_clone_from_being_inert(self):
+        # coordination/ is gitignored, so the operator override cannot ship.  The
+        # default lives under runtime/ (tracked) or a clone would have an
+        # executor that correctly refuses to do anything, forever.
+        shipped = REPO / "runtime" / "elevated_targets.json"
+        self.assertTrue(shipped.is_file())
+        self.assertIn("qoder", EXECUTOR.load_targets(self.root, REPO))
+
+    def test_a_local_override_wins_over_the_shipped_default(self):
+        (self.root / "elevated_targets.json").write_text(
+            json.dumps({"targets": ["only-this-one"]}), encoding="utf-8")
+        self.assertEqual(EXECUTOR.load_targets(self.root, REPO), ["only-this-one"])
+
+
+class SelectionTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="aep executor select ")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def ids(self, targets=("qoder",)):
+        return [row["order"]["id"] for row in EXECUTOR.eligible_orders(self.root, list(targets))]
+
+    def test_a_deposited_order_for_a_declared_target_is_eligible(self):
+        _order(self.root, "a1")
+        self.assertEqual(self.ids(), ["a1"])
+
+    def test_an_undeclared_target_is_never_eligible(self):
+        _order(self.root, "a1", target="workbuddy3")
+        self.assertEqual(self.ids(), [])
+
+    def test_an_expired_order_is_skipped(self):
+        _order(self.root, "a1", expires_in_minutes=-1)
+        self.assertEqual(self.ids(), [])
+
+    def test_an_order_that_permits_launch_is_skipped(self):
+        # Launching a client is a different, larger capability than typing into
+        # one that is already open.
+        _order(self.root, "a1", allow_launch=True)
+        self.assertEqual(self.ids(), [])
+
+    def test_an_order_that_is_not_deposited_is_skipped(self):
+        _order(self.root, "a1", state="SENT")
+        self.assertEqual(self.ids(), [])
+
+    def test_an_order_that_already_has_a_receipt_is_skipped(self):
+        _order(self.root, "a1")
+        _receipt(self.root, "a1")
+        self.assertEqual(self.ids(), [])
+
+    def test_no_declared_targets_short_circuits_before_touching_the_inbox(self):
+        _order(self.root, "a1")
+        self.assertEqual(self.ids(targets=()), [])
+
+    def test_a_malformed_order_file_does_not_stop_the_scan(self):
+        _order(self.root, "a1")
+        (self.root / "commander" / "inbox" / "broken.json").write_text("{oops", encoding="utf-8")
+        self.assertEqual(self.ids(), ["a1"])
+
+
+class TickTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="aep executor tick ")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_no_targets_is_reported_rather_than_silently_idle(self):
+        # A repo stub without the shipped default, so this measures the fail-closed
+        # path rather than the shipped one.
+        bare = self.root / "bare-repo"
+        bare.mkdir()
+        tick = EXECUTOR.run_once(self.root, bare, "python", dry_run=True)
+        self.assertEqual(tick["skipped_reason"], "NO_DECLARED_TARGETS")
+        self.assertEqual(tick["schema"], EXECUTOR.SCHEMA)
+
+    def test_nothing_eligible_is_reported(self):
+        (self.root / "elevated_targets.json").write_text(json.dumps({"targets": ["qoder"]}), encoding="utf-8")
+        tick = EXECUTOR.run_once(self.root, REPO, "python", dry_run=True)
+        self.assertEqual(tick["skipped_reason"], "NOTHING_ELIGIBLE")
+
+    def test_dry_run_names_the_order_and_writes_no_receipt(self):
+        (self.root / "elevated_targets.json").write_text(json.dumps({"targets": ["qoder"]}), encoding="utf-8")
+        _order(self.root, "a1")
+        tick = EXECUTOR.run_once(self.root, REPO, "python", dry_run=True)
+        self.assertEqual(tick["skipped_reason"], "DRY_RUN")
+        self.assertEqual(tick["dispatched"]["order_id"], "a1")
+        self.assertFalse((self.root / "commander" / "receipts" / "elevated" / "a1.json").exists())
+
+    def test_only_one_order_is_dispatched_per_tick(self):
+        # One per tick keeps a burst of orders from becoming a burst of windows
+        # fighting for the foreground.
+        (self.root / "elevated_targets.json").write_text(json.dumps({"targets": ["qoder"]}), encoding="utf-8")
+        _order(self.root, "a1")
+        _order(self.root, "a2")
+        tick = EXECUTOR.run_once(self.root, REPO, "python", dry_run=True)
+        self.assertEqual(tick["eligible"], 2)
+        self.assertEqual(tick["dispatched"]["order_id"], "a1")
+
+
+class RefusalTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "token elevation is a Windows question")
+    def test_a_normal_process_refuses_and_says_why(self):
+        completed = subprocess.run(
+            [os.sys.executable, "-B", str(SCRIPT), "--coord-root", str(REPO / "coordination"), "--once"],
+            capture_output=True, text=True, encoding="utf-8", timeout=60)
+        payload = json.loads(completed.stdout.strip().splitlines()[-1])
+        if EXECUTOR.is_elevated():  # a genuinely elevated runner is allowed to proceed
+            self.assertNotEqual(payload.get("status"), "REFUSED")
+        else:
+            self.assertEqual(completed.returncode, 2)
+            self.assertEqual(payload["status"], "REFUSED")
+            self.assertIn("NOT_ELEVATED", payload["reason"])
+
+    def test_the_registration_script_refuses_a_normal_token(self):
+        # Creating a RunLevel Highest task is denied to a normal token; claiming
+        # otherwise would hide the only real precondition.
+        script = (REPO / "scripts" / "register-elevated-executor-task.ps1").read_text(encoding="utf-8")
+        for token in ("NOT_ELEVATED", "RunLevel Highest", "-LogonType Interactive",
+                      "ExecutionTimeLimit", "IgnoreNew", "elevated_targets.json"):
+            with self.subTest(token=token):
+                self.assertIn(token, script)
+        self.assertTrue(all(byte < 128 for byte in script.encode("ascii", "replace")))
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()
