@@ -194,5 +194,105 @@ class RefusalTests(unittest.TestCase):
         self.assertTrue(all(byte < 128 for byte in script.encode("ascii", "replace")))
 
 
+class WindowRestoreTests(unittest.TestCase):
+    """A folded window is the wall after UIPI; these pin the honest answer."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="aep restore ")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_a_pid_without_windows_is_an_empty_answer_not_an_error(self):
+        result = EXECUTOR.restore_window(0)
+        self.assertEqual(result["restored"], 0)
+        self.assertEqual(result["still_iconic"], 0)
+        self.assertEqual(result["windows"], [])
+        self.assertNotIn("error", result)
+
+    def test_every_result_carries_the_verification_counter(self):
+        # "restored" without "still_iconic" is how the 15:2x run claimed success
+        # while the window stayed folded.  The counter must always be present.
+        result = EXECUTOR.restore_window(0)
+        for key in ("pid", "windows", "restored", "activated", "still_iconic"):
+            with self.subTest(key=key):
+                self.assertIn(key, result)
+
+    def test_the_restore_verifies_instead_of_trusting_showwindow(self):
+        # ShowWindow's BOOL means "was visible", not "is now visible", and a
+        # higher-integrity target silently ignores the request.  Only a second
+        # IsIconic tells the truth, so the source must contain it.
+        source = SCRIPT.read_text(encoding="utf-8")
+        for token in ("iconic_after", "refused-by-target", "still_iconic",
+                      "SW_SHOWNOACTIVATE", "SW_RESTORE"):
+            with self.subTest(token=token):
+                self.assertIn(token, source)
+
+    def test_restoring_does_not_activate_when_it_does_not_have_to(self):
+        # Unattended dispatch must not yank a window in front of whoever is
+        # typing; the no-activate call comes first and escalation is conditional.
+        source = SCRIPT.read_text(encoding="utf-8")
+        quiet = source.index("SW_SHOWNOACTIVATE)")
+        loud = source.index("SW_RESTORE)")
+        self.assertLess(quiet, loud)
+
+    def test_a_missing_profile_is_named_not_guessed(self):
+        result = EXECUTOR.restore_target(self.root, "nobody")
+        self.assertEqual(result["status"], "NO_PROFILE")
+        self.assertEqual(result["restored"], 0)
+        self.assertEqual(result["pids"], [])
+
+    def _write_profile(self, name: str, payload: dict) -> None:
+        profiles = self.root / "ui_profiles"
+        profiles.mkdir(parents=True, exist_ok=True)
+        (profiles / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_a_broken_profile_is_named_not_guessed(self):
+        # Half a profile must not become "no windows to restore": those are
+        # different facts and only one of them is worth fixing.
+        self._write_profile("ghost", {"process": "aep-no-such-process-12345.exe"})
+        result = EXECUTOR.restore_target(self.root, "ghost")
+        self.assertEqual(result["status"], "PROFILE_UNREADABLE")
+        self.assertIn("error", result)
+        self.assertEqual(result["restored"], 0)
+
+    def test_a_profile_that_matches_no_process_is_not_a_restore(self):
+        self._write_profile("ghost", {
+            "agent": "ghost",
+            "process": "aep-no-such-process-12345.exe",
+            "title": "Ghost",
+            "exe": r"C:\Windows\System32\aep-no-such-process-12345.exe",
+            "session_marker": "ghost-session",
+            "model_marker": "ghost-model",
+            "transport": "uia",
+        })
+        result = EXECUTOR.restore_target(self.root, "ghost")
+        self.assertEqual(result["status"], "NO_PROCESS")
+        self.assertEqual(result["restored"], 0)
+        self.assertEqual(result["pids"], [])
+
+    @unittest.skipUnless(os.name == "nt", "window handles are a Windows question")
+    def test_the_cli_refuses_to_restore_from_a_normal_token(self):
+        completed = subprocess.run(
+            [os.sys.executable, "-B", str(SCRIPT), "--coord-root", str(self.root),
+             "--restore-target", "qoder"],
+            capture_output=True, text=True, encoding="utf-8", timeout=60)
+        payload = json.loads(completed.stdout.strip().splitlines()[-1])
+        if EXECUTOR.is_elevated():
+            self.assertNotEqual(payload.get("status"), "REFUSED")
+        else:
+            self.assertEqual(completed.returncode, 2)
+            self.assertEqual(payload["status"], "REFUSED")
+            self.assertIn("NOT_ELEVATED", payload["reason"])
+
+    def test_the_worker_restores_before_it_reads(self):
+        # Ordering is the whole point: restoring after the read would leave the
+        # 237x39 report in place and look like a permission problem forever.
+        worker = (REPO / "scripts" / "run-elevated-desktop-order.ps1").read_text(encoding="utf-8")
+        restore_at = worker.index("--restore-target")
+        observe_at = worker.index("coord-uia\", \"observe")
+        self.assertLess(restore_at, observe_at)
+        self.assertIn("window_restore", worker)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

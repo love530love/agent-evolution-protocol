@@ -44,7 +44,8 @@ import subprocess
 import sys
 import time
 
-__all__ = ["is_elevated", "load_targets", "eligible_orders", "run_once", "main"]
+__all__ = ["is_elevated", "load_targets", "eligible_orders", "restore_window",
+           "restore_target", "run_once", "main"]
 
 SCHEMA = "aep-elevated-executor-tick-v1"
 TARGETS_FILE = "elevated_targets.json"
@@ -147,6 +148,121 @@ def eligible_orders(coord_root: Path, targets: list[str], *, now: datetime | Non
     return found
 
 
+def restore_window(pid: int) -> dict:
+    """Restore a minimized top-level window owned by *pid*.
+
+    A minimized window reports a tiny rect (measured 237x39 for Qoder), and a
+    tiny rect is why background UIA reads return nothing and OCR capture is
+    "unverified".  Restoring it is the difference between "UIPI blocks us" and
+    "the window was folded away".  Only iconic windows are touched, so a visible
+    window is never stolen from the user.
+
+    Two-step restore on purpose: SW_SHOWNOACTIVATE (4) un-minimizes without
+    stealing focus, which matters because unattended dispatch must not yank a
+    window in front of whoever is typing.  Some clients ignore the no-activate
+    hint, so we re-check IsIconic and only then escalate to SW_RESTORE (9).
+    The receipt records which path each window took.
+    """
+    result = {"pid": pid, "windows": [], "restored": 0, "activated": 0,
+              "still_iconic": 0}
+    if os.name != "nt":
+        result["error"] = "NOT_WINDOWS"
+        return result
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    SW_SHOWNOACTIVATE = 4
+    SW_RESTORE = 9
+
+    def _visit(hwnd, _param):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value != pid or not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buffer = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buffer, length + 1)
+        iconic = bool(user32.IsIconic(hwnd))
+        entry = {"hwnd": int(hwnd), "title": buffer.value, "iconic": iconic,
+                 "action": "untouched", "iconic_after": iconic}
+        result["windows"].append(entry)
+        if iconic:
+            user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+            entry["action"] = "restored-quietly"
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+                entry["action"] = "restored-activated"
+                result["activated"] += 1
+            # Verify instead of assuming: ShowWindow returns a BOOL that means
+            # "was visible", not "is now visible", and a higher-integrity target
+            # can silently ignore the request.  Only IsIconic tells the truth.
+            entry["iconic_after"] = bool(user32.IsIconic(hwnd))
+            if entry["iconic_after"]:
+                entry["action"] = "refused-by-target"
+                result["still_iconic"] += 1
+            else:
+                result["restored"] += 1
+        return True
+
+    try:
+        user32.EnumWindows(callback_type(_visit), 0)
+    except OSError as exc:  # pragma: no cover - enumeration failure is reported, not raised
+        result["error"] = str(exc)
+    return result
+
+
+def restore_target(coord_root: Path, agent: str) -> dict:
+    """Restore every minimized window belonging to *agent*, resolved by profile.
+
+    The worker runs ``coord-uia observe`` against whatever window the profile
+    points at.  If that window is minimized, the observer dutifully reports a
+    237x39 rectangle and zero readable text -- which looks exactly like a
+    permission wall but is really just a folded window.  Restoring first makes
+    "no tree" mean "no tree".
+
+    Pid resolution is delegated to the same function the observer uses, so this
+    helper can never disagree with it about which process is the target.
+    """
+    out: dict = {"schema": SCHEMA, "agent": agent, "pids": [], "restored": 0,
+                 "activated": 0, "still_iconic": 0, "windows": []}
+    profile_path = Path(coord_root) / "ui_profiles" / f"{agent}.json"
+    out["profile"] = str(profile_path)
+    if not profile_path.is_file():
+        out["status"] = "NO_PROFILE"
+        return out
+    try:
+        from agent_evolution_protocol.coordination import ui_fallback, uia3
+        profile = ui_fallback.load_profile(profile_path)
+        pids = uia3.pids_for_profile(profile)
+    except Exception as exc:  # noqa: BLE001 - report, never raise, into a receipt
+        out["status"] = "PROFILE_UNREADABLE"
+        out["error"] = str(exc)
+        return out
+    out["pids"] = pids
+    if not pids:
+        # A stale profile (embedded version in the exe path) lands here, which is
+        # why this is spelled out instead of reported as "nothing to restore".
+        out["status"] = "NO_PROCESS"
+        return out
+    for pid in pids:
+        detail = restore_window(pid)
+        out["restored"] += detail.get("restored", 0)
+        out["activated"] += detail.get("activated", 0)
+        out["still_iconic"] += detail.get("still_iconic", 0)
+        out["windows"].extend(detail.get("windows", []))
+    if out["still_iconic"]:
+        # ShowWindow from a lower integrity level is accepted and then ignored.
+        # Saying so is the whole point: "restored" must never be a guess.
+        out["status"] = "BLOCKED_STILL_MINIMIZED"
+    else:
+        out["status"] = "RESTORED" if out["restored"] else "ALREADY_VISIBLE"
+    return out
+
+
 def _log(coord_root: Path, text: str) -> None:
     log = Path(coord_root) / "runtime" / "aep-elevated-executor.log"
     try:
@@ -220,7 +336,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-ticks", type=int, default=0, help="0 means run until stopped")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    # A minimized target is the next wall after UIPI: the window exists, is
+    # drivable, and still yields nothing because it is folded to 237x39.
+    parser.add_argument("--restore-pid", type=int, default=0,
+                        help="restore a minimized window owned by this pid, then exit")
+    parser.add_argument("--restore-target", default="",
+                        help="restore minimized windows of this agent (resolved by profile), then exit")
     args = parser.parse_args(argv)
+
+    if args.restore_pid:
+        if not is_elevated():
+            print(json.dumps({"schema": SCHEMA, "status": "REFUSED",
+                              "reason": "NOT_ELEVATED: restoring another process's window needs a full token"},
+                             ensure_ascii=False))
+            return 2
+        print(json.dumps(restore_window(args.restore_pid), ensure_ascii=False))
+        return 0
+
+    if args.restore_target:
+        if not is_elevated():
+            print(json.dumps({"schema": SCHEMA, "status": "REFUSED",
+                              "reason": "NOT_ELEVATED: restoring another process's window needs a full token"},
+                             ensure_ascii=False))
+            return 2
+        print(json.dumps(restore_target(Path(args.coord_root).resolve(), args.restore_target),
+                         ensure_ascii=False))
+        return 0
 
     repo = Path(args.repo).resolve() if args.repo else Path(__file__).resolve().parents[1]
     python = args.python or sys.executable

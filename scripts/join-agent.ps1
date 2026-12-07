@@ -13,7 +13,25 @@ $ErrorActionPreference = 'Stop'
 $env:PYTHONIOENCODING = 'utf-8'
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $env:PYTHONPATH = (Join-Path $repoRoot 'src') + [IO.Path]::PathSeparator + $env:PYTHONPATH
-$python = (Get-Command python -ErrorAction Stop).Source
+# Resolve the interpreter the same way every other entry point does: the
+# repository's own runtime first.  `Get-Command python` picks up whatever the
+# host PATH happens to hold, which is exactly the non-reproducible "works on my
+# machine" failure that the portable runtime exists to remove -- and on a fresh
+# clone it can silently pick a base interpreter that cannot import this package.
+$python = $null
+$portableRoot = Join-Path $repoRoot '.tools\portable-python'
+if (Test-Path -LiteralPath $portableRoot -PathType Container) {
+  $python = Get-ChildItem -LiteralPath $portableRoot -Filter 'python.exe' -Recurse -Depth 1 -ErrorAction SilentlyContinue |
+    Where-Object { $_.DirectoryName -match 'python-[0-9.]+-win-amd64$' } |
+    Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+}
+if (-not $python) {
+  $venvPython = Join-Path $repoRoot '.tools\agent-runtime\Scripts\python.exe'
+  if (Test-Path -LiteralPath $venvPython -PathType Leaf) { $python = $venvPython }
+}
+if (-not $python) {
+  $python = (Get-Command python -ErrorAction Stop).Source
+}
 $coordination = Join-Path $repoRoot 'coordination'
 $bridge = Join-Path $repoRoot 'src\agent_evolution_protocol\coordination'
 

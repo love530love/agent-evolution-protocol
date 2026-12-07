@@ -144,16 +144,40 @@ if (-not $HostTaskOnly) {
                 Add-Outcome "PROBE no receipt after 90s: $receipt"
             } else {
                 $probeReceipt = Get-Content -LiteralPath $receipt -Raw -Encoding utf8 | ConvertFrom-Json
-                $probe = $probeReceipt.probe
                 Add-Outcome "PROBE state=$($probeReceipt.state)"
                 if ($probeReceipt.error) { Add-Outcome "PROBE error=$($probeReceipt.error)" }
+
+                # The receipt nests the useful facts two "report" levels down
+                # (probe.report.report.<field>), because the probe wraps the
+                # observer's own report.  Hardcoding that exact depth is how the
+                # 15:22 popup printed six empty lines -- the reader looked at
+                # probe.<field>.  Walk down while the wrapper keeps appearing,
+                # and stop at the first object that actually carries "drivable".
+                $probe = $probeReceipt.probe
                 if ($probe) {
+                    $depth = 0
+                    while ($depth -lt 5 -and $probe -and
+                           -not ($probe.PSObject.Properties.Name -contains 'drivable') -and
+                           $probe.PSObject.Properties.Name -contains 'report') {
+                        $probe = $probe.report
+                        $depth++
+                    }
+                }
+                if ($probe) {
+                    $blockedBy = if ($probe.PSObject.Properties.Name -contains 'blocked_by') { $probe.blocked_by } else { '(none)' }
                     Add-Outcome ("PROBE pid={0} title={1} drivable={2} blocked_by={3}" -f `
-                        $probe.pid, $probe.title, $probe.drivable, $probe.blocked_by)
+                        $probe.pid, $probe.title, $probe.drivable, $blockedBy)
                     Add-Outcome ("PROBE target_elevation={0} executor_elevation={1} path_verified={2}" -f `
                         $probe.target_elevation, $probe.executor_elevation, $probe.path_verified)
                     Add-Outcome ("PROBE session_marker_seen={0} input_found={1} transcript_chars={2}" -f `
                         $probe.session_marker_seen, $probe.input_found, $probe.transcript_chars)
+                    $ws = $probe.window_size
+                    if ($ws) {
+                        Add-Outcome ("PROBE window={0}x{1} ocr_skipped={2}" -f `
+                            $ws.width, $ws.height, $probe.ocr_skipped_reason)
+                    }
+                } else {
+                    Add-Outcome 'PROBE no probe payload in receipt (structure changed again)'
                 }
             }
         }

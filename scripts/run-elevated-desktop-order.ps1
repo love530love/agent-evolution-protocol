@@ -247,6 +247,34 @@ try {
     $env:AEP_ELEVATED_ORDER_ID = $OrderId
     $env:AEP_ELEVATED_EVENT_ID = $EventId
 
+    # ---- restore the target window before any read -------------------------
+    # Measured 2026-12-07: a minimized Qoder reports a 237x39 rect, background
+    # UIA returns no text, and OCR is skipped as BACKGROUND_CAPTURE_UNVERIFIED.
+    # The window is not blocked, it is folded.  Restoring needs a full token --
+    # verified from a standard token, where ShowWindow is accepted and then
+    # ignored (status BLOCKED_STILL_MINIMIZED) -- which is why it happens here
+    # and not in the observing parent.  A failed restore is recorded and the
+    # run continues: a truthful empty report beats a hidden failure.
+    $targetName = [string]$order["target"]
+    try {
+        $executorScript = Join-Path $repo "scripts\aep-elevated-executor.py"
+        $restoreRaw = @(& $Python "-I" "-B" $executorScript "--coord-root" $CoordRoot "--restore-target" $targetName 2>&1)
+        $restoreText = $restoreRaw |
+            ForEach-Object { $_.ToString() } |
+            Where-Object { $_.TrimStart().StartsWith("{", [System.StringComparison]::Ordinal) } |
+            Select-Object -Last 1
+        if ($restoreText) {
+            $receipt["window_restore"] = $restoreText | ConvertFrom-Json -AsHashtable
+        } else {
+            $receipt["window_restore"] = @{
+                status = "RESTORE_NO_OUTPUT"
+                detail = (($restoreRaw | ForEach-Object { $_.ToString() }) -join " ").Trim()
+            }
+        }
+    } catch {
+        $receipt["window_restore"] = @{ status = "RESTORE_FAILED"; error = $_.Exception.Message }
+    }
+
     if ($ProbeOnly) {
         # A read-only first contact at the target's integrity level.  It calls
         # the existing coord-uia observe --ocr path only; there is no focus,
@@ -380,7 +408,24 @@ catch {
 }
 finally {
     if ($ReceiptFullPath) {
-        Write-ExecutorReceipt $receipt
+        try {
+            Write-ExecutorReceipt $receipt
+        } catch {
+            # A throw here used to escape as pwsh exit 1 with no output at all:
+            # the 15:33 re-run of an already-receipted order looked like the
+            # task had never started.  The refusal is correct (one order, one
+            # receipt, never overwritten) but it has to be *visible*, so print
+            # it and give it its own exit code instead of dying silently.
+            $writeError = $_.Exception.Message
+            $receipt["receipt_write_error"] = $writeError
+            if ($writeError.StartsWith("RECEIPT_ALREADY_EXISTS", [System.StringComparison]::Ordinal)) {
+                $exitCode = 3
+            } else {
+                $exitCode = 4
+            }
+            [Console]::Out.WriteLine("AEP_ELEVATED_RECEIPT_NOT_WRITTEN=" + $writeError)
+            [Console]::Out.WriteLine(($receipt | ConvertTo-Json -Depth 32))
+        }
     } else {
         # Do not create a file at an attacker-supplied ReceiptPath.  The JSON
         # remains visible to the invoking task log, but no filesystem write is

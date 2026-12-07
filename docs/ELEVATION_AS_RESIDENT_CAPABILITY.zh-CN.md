@@ -97,14 +97,85 @@ AEP-Elevated-Executor
 2. 把看护任务迁到仓库自带的 `pythonw.exe`
 3. **安装并启动常驻提权执行器** ← 从此不再需要点击
 
-## 5. 验收标准（尚未达成，逐条打勾）
+## 5. 验收标准（2026-12-07 15:38 起三条全部达成）
 
 - [x] 执行器非提权时 `REFUSED` 退出 2（实测）
 - [x] 白名单缺失 → `NO_DECLARED_TARGETS`，不发任何东西（实测 + 单测）
 - [x] 过期 / 非 DEPOSITED / `allow_launch` / 已有回执 一律跳过（6 个单测）
 - [x] 一个 tick 只发一张（单测）
-- [ ] `AEP-Elevated-Executor` 任务真的注册成功（需要一次 UAC）
-- [ ] 无人值守场景：放一张订单进去，不点任何东西，回执自己出现（需要任务已装）
-- [ ] qoder 探针在最高完整性下报 `drivable=True`
+- [x] `AEP-Elevated-Executor` 任务真的注册成功
+- [x] 无人值守场景：放一张订单进去，不点任何东西，回执自己出现
+- [x] qoder 探针在最高完整性下报 `drivable=True`
 
-最后三条必须在真机上完成才算闭环；在那之前，本文不声称"无人值守已解决"。
+### 5.1 三条验收的实测证据
+
+**任务注册**：用 `schtasks /Query /TN AEP-Elevated-Executor /V` 复核，不是 `Get-ScheduledTask`。
+后者走 CIM 需要 23 秒，曾因此误判为 "NOT REGISTERED"——一个只存在于查询延迟里的假故障。
+
+```
+Status:                Running
+Logon Mode:            Interactive only
+Run As User:           love
+Task To Run:           ...\.tools\portable-python\python-3.13.12-win-amd64\pythonw.exe -I -B "...\aep-elevated-executor.py" --coord-root "..."
+Last Result:           267009          # 0x41301 = SCHED_S_TASK_RUNNING，仍在跑
+Scheduled Task State:  Enabled
+```
+
+执行器自身日志首行是决定性证据——它越过了 `is_elevated()` 的 `REFUSED` 闸门才会写下这一行：
+
+```
+2026-12-07T15:23:10 === executor start interval=30.0s dry_run=False python=...\python.exe repo=K:\PythonProjects5\agent-evolution-protocol ===
+```
+
+**无人值守派工**（两次，全程无人点击）：
+
+```
+2026-12-07T15:36:28 dispatch order=2026-12-07T0736063573290000-0d9dadaa target=qoder exit=0
+2026-12-07T15:38:15 dispatch order=2026-12-07T0737571023410000-6a2d55b0 target=qoder exit=0
+```
+
+**最高完整性下可驱动**：`drivable=True`、`target_elevation=elevated`、`executor_elevation=elevated`、
+`path_verified=True`、`path_match_mode=trusted-root`。
+
+### 5.2 UIPI 之后的第二堵墙：折叠的窗口
+
+提权拿到之后，探针仍然报空，但原因不是权限：
+
+```
+window_size = 237x39      input_found = False      transcript_chars = 0
+ocr_skipped_reason = BACKGROUND_CAPTURE_UNVERIFIED
+```
+
+237x39 的"主窗口"是最小化窗口。还原之后同一目标立刻变成：
+
+```
+input_found = True    control_names_considered = 142
+composer_excluded = "发送任务消息"
+```
+
+⇒ 此前四次读数追的是一堵不存在的权限墙。而且**还原本身也受 UIPI 管**：从普通令牌调用
+`ShowWindow` 会被接受然后忽略，实测返回 `action=refused-by-target`、`iconic_after=true`、
+`status=BLOCKED_STILL_MINIMIZED`。所以还原必须放在提权 worker 里，不能放在观测父进程里。
+
+### 5.3 仍然挡路的第三堵墙：目标正在生成
+
+两次无人值守派工都没有送达，但原因不在我们这一侧：
+
+```
+status = AGENT_BUSY
+reason = "target reports an active generation/tool run"
+wait_for_ready = true
+session_lease.binding.session_id = "agent-evolution-protocol"   # 会话绑定正确
+```
+
+`input_found` 已为真、会话已绑定、执行器已提权——**qoder 只是在生成中**，派工器按
+`stop_conditions: [agent_busy, ...]` 正确拒绝往忙碌会话里打字。这是保护，不是缺陷。
+
+但这暴露一个真实的无人值守缺口：订单被置为 `DEFERRED` 后，执行器的 `eligible_orders`
+只认 `DEPOSITED`，于是**常驻循环再也不会重试它**。`commander.tick()` 里其实已经有恢复逻辑
+（`READY_AFTER_BUSY: pre-input resume`、`AUTO_PREINPUT_RESUME` + `AUTO_RESUME_LIMIT`），
+缺的是把它接进常驻循环。
+
+接入不能简单放开状态白名单：回执是**只写一次**的（`RECEIPT_ALREADY_EXISTS`），重试必须产生
+带尝试序号的新回执路径（`elevated/<order_id>.a<N>.json`），否则 worker 会正确地拒绝写第二个回执。
+这属于契约变更，留作下一版单独做，不在本版偷偷放宽。

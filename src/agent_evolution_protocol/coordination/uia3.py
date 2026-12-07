@@ -125,6 +125,16 @@ def _pids_for(profile: dict) -> list[int]:
     return found
 
 
+def pids_for_profile(profile: dict) -> list[int]:
+    """Public entry point for "which processes belong to this profile?".
+
+    ``_pids_for`` stays the implementation; this alias exists so out-of-package
+    callers (the resident elevated executor) do not have to import a private
+    name to answer the same question the observer answers.
+    """
+    return _pids_for(profile)
+
+
 class Uia3Driver:
     """Full-tree driver: exact text in, exact text out, no OCR."""
 
