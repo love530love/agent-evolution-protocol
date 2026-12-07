@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.83 — Two allow-lists made one decision, and only one of them was updated
+
+The launcher ran correctly this time and proved the remaining blocker in one line of a receipt:
+
+```
+"order_preflight": "PASS",
+"error": "PYTHON_NOT_APPROVED: K:\...\.tools\portable-python\python-3.13.12-win-amd64\python.exe"
+```
+
+- **Root cause: two independent allow-lists.** `register-elevated-desktop-order-task.ps1` resolves the interpreter and writes it into the task arguments; `run-elevated-desktop-order.ps1` re-validates it before running anything elevated. 0.6.81 taught the *registrar* that the portable runtime is approved and should be preferred — so it registered a task the *worker* then refused. The registrar was right and the worker was stale; the fix is to teach the worker the same list, including the rule that the portable runtime only qualifies once `aep-capabilities.json` exists (a runtime without pywinauto must never be preferred over one that can drive a desktop).
+- **The duplicated list is now policed.** A shared helper is not an option — the worker has to stay self-contained to run from a scheduled task — so `test_the_registrar_and_the_worker_approve_the_same_runtimes` asserts both files name the same locations and the same `python-[0-9.]+-win-amd64$` pattern. This bug is a category, not an incident: any future runtime added to one list and not the other fails the suite instead of failing at 14:41 on a Tuesday.
+- **Verified by extraction, not by claim.** A harness pulls the real `Resolve-AepPython` text out of the real script (so there is no copy to drift) and calls it: the portable runtime is `ACCEPTED`, the no-argument default resolves to it, and `System32\cmd.exe` is still `REJECTED` with `PYTHON_NOT_APPROVED`. The containment fence survived the widening.
+- **Also confirmed from the same run**: the launcher's own feedback loop now works end to end — `.local\elevated-result.txt` was written, the log shows `HOST already on the repository runtime` and `HOST healthy after restart`, and the guardian restarted at 14:42:19 on the portable `pythonw.exe`. The order/task/host steps all completed; only the elevated dispatch was refused, for the reason above.
+
 ## 0.6.82 — A hidden launcher that says nothing is indistinguishable from one that did nothing
 
 The desktop launcher was reported as "double clicked, nothing happened". It had actually run — twice — and both times successfully migrated the host task. The failure was entirely in the feedback loop and in one stale input.

@@ -38,6 +38,32 @@ class ElevatedDesktopWorkerContractTests(unittest.TestCase):
             with self.subTest(token=token):
                 self.assertIn(token, text)
 
+    def test_the_registrar_and_the_worker_approve_the_same_runtimes(self):
+        """Two allow-lists, one decision: the registrar writes the interpreter.
+
+        The registrar resolves the interpreter and stores it in the task
+        arguments; the worker re-validates it before running anything elevated.
+        On 2026-12-07 14:41 the registrar picked the portable runtime and the
+        worker refused it as PYTHON_NOT_APPROVED -- a registration the worker
+        cannot execute.  A shared helper is not an option (the worker must stay
+        self-contained to run from a scheduled task), so the guard is that both
+        lists name the same locations.
+        """
+        worker = (REPO / "scripts" / "run-elevated-desktop-order.ps1").read_text(encoding="utf-8")
+        registrar = (REPO / "scripts" / "register-elevated-desktop-order-task.ps1").read_text(encoding="utf-8")
+        for token in ('.tools\\agent-runtime\\Scripts\\python.exe',
+                      '.tools\\desktop-sdk\\Scripts\\python.exe',
+                      '.venv\\Scripts\\python.exe',
+                      '.tools\\portable-python',
+                      'aep-capabilities.json'):
+            with self.subTest(token=token):
+                self.assertIn(token, worker)
+                self.assertIn(token, registrar)
+        # The portable runtime is only offered once it can actually drive a
+        # desktop; a runtime without pywinauto must never be preferred.
+        self.assertIn("python-[0-9.]+-win-amd64$", worker)
+        self.assertIn("python-[0-9.]+-win-amd64$", registrar)
+
 
 @unittest.skipUnless(os.name == "nt" and shutil.which("pwsh.exe"),
                      "PowerShell task entrypoint behavior is Windows-only")

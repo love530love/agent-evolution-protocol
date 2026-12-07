@@ -111,11 +111,27 @@ function Resolve-AepPython {
     # The scheduled task is elevated.  Only runtimes rooted in this checked-out
     # AEP repository are allowed, so an untrusted task argument cannot turn the
     # worker into an arbitrary elevated executable launcher.
-    $approved = @(
+    #
+    # This list must stay identical to Resolve-ApprovedAepPython in
+    # register-elevated-desktop-order-task.ps1: the registrar chooses the
+    # interpreter and writes it into the task arguments, so if only one side
+    # knows about a runtime the worker refuses its own registration.  That is
+    # exactly how the portable runtime was rejected on 2026-12-07 14:41.
+    $approved = @()
+    $portableRoot = Join-Path $repo ".tools\portable-python"
+    if (Test-Path -LiteralPath $portableRoot -PathType Container) {
+        $approved += @(Get-ChildItem -LiteralPath $portableRoot -Filter 'python.exe' -Recurse -Depth 1 -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.DirectoryName -match 'python-[0-9.]+-win-amd64$' -and
+                (Test-Path -LiteralPath (Join-Path $_.DirectoryName 'aep-capabilities.json') -PathType Leaf)
+            } | Sort-Object FullName | ForEach-Object FullName)
+    }
+    $approved += @(
         (Join-Path $repo ".tools\agent-runtime\Scripts\python.exe"),
         (Join-Path $repo ".tools\desktop-sdk\Scripts\python.exe"),
         (Join-Path $repo ".venv\Scripts\python.exe")
-    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+    )
+    $approved = $approved | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
         ForEach-Object { (Resolve-Path -LiteralPath $_).Path }
 
     if ($approved.Count -eq 0) {
