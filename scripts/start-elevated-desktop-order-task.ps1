@@ -7,7 +7,12 @@ param(
     [string]$EventId,
     [string]$TaskName = "",
     [string]$CoordRoot = "",
-    [switch]$Apply
+    [switch]$Apply,
+    # Start the probe task registered with -ProbeOnly instead of the dispatch
+    # task.  The probe reads the target's window at the target's integrity level
+    # and types nothing, so it is the only honest way to learn whether UIPI was
+    # the last wall before writing into a real conversation.
+    [switch]$ProbeOnly
 )
 
 # Start exactly one already-registered highest-integrity worker.  This is an
@@ -24,7 +29,8 @@ if (-not $CoordRoot) {
 }
 $CoordRoot = (Resolve-Path -LiteralPath $CoordRoot).Path
 if (-not $TaskName) {
-    $TaskName = "AEP-Elevated-Desktop-" + $OrderId
+    $taskPrefix = if ($ProbeOnly) { "AEP-Elevated-Probe-" } else { "AEP-Elevated-Desktop-" }
+    $TaskName = $taskPrefix + $OrderId
 }
 if ($TaskName -notmatch '^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$') {
     throw "TaskName contains unsupported characters"

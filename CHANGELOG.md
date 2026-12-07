@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.84 — Measure at the target's integrity level before writing into a conversation
+
+The remaining qoder blocker cannot be measured from a normal token, and pretending otherwise is how the last three rounds were wasted. `coord-a11y check --pid 47040` answers `target_elevation: unknown`, `executor_elevation: standard`, `drivable: false`, `blocked_by: TARGET_NEEDS_ELEVATION` — and every downstream field in `coord-uia observe` (`session_marker_seen: false`, `input_found: false`, `transcript_chars: 0`, `ocr_skipped_reason: BACKGROUND_CAPTURE_UNVERIFIED`) is a *consequence of not being elevated*, not a separate failure. Reading them as failures would have sent me chasing four walls that may not exist.
+
+- **`start-elevated-desktop-order-task.ps1 -ProbeOnly`.** The registrar could already create a `AEP-Elevated-Probe-<order>` task, but nothing could start one: the start script derived `AEP-Elevated-Desktop-<order>` unconditionally. A registered probe that cannot be started is not a capability.
+- **`elevated-maintenance.ps1 -ProbeFirst`.** Registers and starts the probe, waits up to 90s for the receipt, and reports the six facts that actually decide the next step — `pid`, `title`, `drivable`, `blocked_by`, `session_marker_seen`, `input_found` — instead of making the operator read JSON. **It types nothing into the target's conversation.** Verified dry-run: `task_name=AEP-Elevated-Probe-...`, `mode=probe-only`, worker arguments end in `-Apply -ProbeOnly`, `system_changed: false`.
+- **What today's non-elevated probe did establish**: the window *is* found — `pid=47040`, `title=Qoder` — so `NO_WINDOW` is **not** the next wall, and the profile's launcher-path `exe` is not (yet) rejecting the running `0.6.2` version. It also recorded `window_size 237x39`, which is worth watching: a 237x39 main window looks minimized, and a minimized window is a plausible reason for `BACKGROUND_CAPTURE_UNVERIFIED` even after elevation.
+- The desktop launcher now passes `-ProbeFirst`. Remove that flag to send for real once the probe reports `drivable=True`.
+
 ## 0.6.83 — Two allow-lists made one decision, and only one of them was updated
 
 The launcher ran correctly this time and proved the remaining blocker in one line of a receipt:

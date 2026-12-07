@@ -26,6 +26,12 @@ param(
     [string]$OrderTask = 'ELEVATED_ACCEPTANCE',
     [string]$OrderTextFile = '',
     [int]$ExpiryMinutes = 90,
+    # -ProbeFirst stops after a read-only probe at the target's integrity level.
+    # Nothing is typed into the target's conversation.  This is the only honest
+    # way to learn whether UIPI was the last wall: a non-elevated observe always
+    # answers TARGET_NEEDS_ELEVATION, which proves nothing about what an elevated
+    # executor would find.
+    [switch]$ProbeFirst,
     # -HostTaskOnly skips step 1, so the migration can be applied on its own.
     [switch]$HostTaskOnly
 )
@@ -106,19 +112,51 @@ if (-not $HostTaskOnly) {
         }
 
         $receipt = Join-Path $CoordRoot "commander\receipts\elevated\$OrderId.json"
-        Write-Log '[order 1/2] register per-order task (Highest + Interactive, no trigger)'
-        & pwsh -NoProfile -File (Join-Path $repo 'scripts\register-elevated-desktop-order-task.ps1') `
-            -OrderId $OrderId -EventId $EventId -ReceiptPath $receipt -CoordRoot $CoordRoot -Register *>&1 |
+        $mode = if ($ProbeFirst) { 'probe' } else { 'dispatch' }
+        Write-Log "[order 1/2] register per-order $mode task (Highest + Interactive, no trigger)"
+        $registerArgs = @{
+            OrderId = $OrderId; EventId = $EventId; ReceiptPath = $receipt
+            CoordRoot = $CoordRoot; Register = $true
+        }
+        if ($ProbeFirst) { $registerArgs['ProbeOnly'] = $true }
+        & pwsh -NoProfile -File (Join-Path $repo 'scripts\register-elevated-desktop-order-task.ps1') @registerArgs *>&1 |
             Tee-Object -FilePath $log -Append | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "REGISTER_FAILED exit=$LASTEXITCODE" }
 
         Write-Log '[order 2/2] start that task'
-        & pwsh -NoProfile -File (Join-Path $repo 'scripts\start-elevated-desktop-order-task.ps1') `
-            -OrderId $OrderId -EventId $EventId -CoordRoot $CoordRoot -Apply *>&1 |
+        $startArgs = @{ OrderId = $OrderId; EventId = $EventId; CoordRoot = $CoordRoot; Apply = $true }
+        if ($ProbeFirst) { $startArgs['ProbeOnly'] = $true }
+        & pwsh -NoProfile -File (Join-Path $repo 'scripts\start-elevated-desktop-order-task.ps1') @startArgs *>&1 |
             Tee-Object -FilePath $log -Append | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "START_FAILED exit=$LASTEXITCODE" }
-        Add-Outcome "ORDER task started for $OrderId (process start only; read the worker receipt for delivery)"
+        Add-Outcome "ORDER $mode task started for $OrderId (process start only; read the worker receipt for delivery)"
         Write-Log "receipt=$receipt"
+
+        if ($ProbeFirst) {
+            # The probe writes its receipt asynchronously from the scheduled task.
+            # Wait for it, then report the facts that decide the next step instead
+            # of making the operator read JSON.
+            $deadline = (Get-Date).AddSeconds(90)
+            while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath $receipt -PathType Leaf)) {
+                Start-Sleep -Seconds 3
+            }
+            if (-not (Test-Path -LiteralPath $receipt -PathType Leaf)) {
+                Add-Outcome "PROBE no receipt after 90s: $receipt"
+            } else {
+                $probeReceipt = Get-Content -LiteralPath $receipt -Raw -Encoding utf8 | ConvertFrom-Json
+                $probe = $probeReceipt.probe
+                Add-Outcome "PROBE state=$($probeReceipt.state)"
+                if ($probeReceipt.error) { Add-Outcome "PROBE error=$($probeReceipt.error)" }
+                if ($probe) {
+                    Add-Outcome ("PROBE pid={0} title={1} drivable={2} blocked_by={3}" -f `
+                        $probe.pid, $probe.title, $probe.drivable, $probe.blocked_by)
+                    Add-Outcome ("PROBE target_elevation={0} executor_elevation={1} path_verified={2}" -f `
+                        $probe.target_elevation, $probe.executor_elevation, $probe.path_verified)
+                    Add-Outcome ("PROBE session_marker_seen={0} input_found={1} transcript_chars={2}" -f `
+                        $probe.session_marker_seen, $probe.input_found, $probe.transcript_chars)
+                }
+            }
+        }
     } catch {
         Add-Outcome ('ORDER_FAILED: ' + $_.Exception.Message)
     }
