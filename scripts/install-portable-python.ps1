@@ -19,7 +19,7 @@ if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitec
     throw 'This runtime profile requires Windows x64; no architecture emulation or fallback'
 }
 if (Test-Path -LiteralPath $target) {
-    Test-AepRuntime $target $spec
+    $null = Test-AepRuntime $target $spec
     @{ status = 'ALREADY_INSTALLED'; target = $target; verified = $true } | ConvertTo-Json
     return
 }
@@ -51,7 +51,7 @@ $inventory = @(Get-ChildItem -LiteralPath $unpacked -File | Sort-Object Name | F
 })
 @{ version = $spec.version; archive_sha256 = $spec.sha256; profile = $spec.profile; files = $inventory } |
     ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $unpacked 'aep-runtime.json') -Encoding utf8NoBOM
-Test-AepRuntime $unpacked $spec
+$null = Test-AepRuntime $unpacked $spec
 # Directory.Move refuses to overwrite a concurrent winner or an existing runtime.
 [IO.Directory]::Move($unpacked, $target)
 & (Join-Path $target 'python.exe') -I -B -m agent_evolution_protocol --help | Out-Null

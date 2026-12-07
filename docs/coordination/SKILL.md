@@ -4,10 +4,10 @@
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**112**
-- 风险分布：read-only 22、mutating 75、irreversible 15
-- 用途已记录：**50** / 112（未记录 62，只允许减少）
-- 清单摘要：`sha256:67b370fb9af76896697979d452805558617d0588375a75a8e68f5eeec4f46b21`
+- 命令总数：**113**
+- 风险分布：read-only 24、mutating 74、irreversible 15
+- 用途已记录：**51** / 113（未记录 62，只允许减少）
+- 清单摘要：`sha256:6ec170ddf21ca6417236867c5032a305fae8fd29d990574048ba376113e15300`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -78,7 +78,7 @@
 | `coord-dependency-audit` | read-only | `--lock --output` | *未记录* |
 | `coord-dependency-gate` | mutating | `--lock --audit-dir --inventory-dir --wheel-dir --output` | *未记录* |
 | `coord-dependency-inventory` | read-only | `--lock --environment --output` | *未记录* |
-| `coord-deploy-check` | mutating | `—` | Read-only deployment readiness check; never installs or writes. |
+| `coord-deploy-check` | read-only | `—` | Read-only deployment readiness check; never installs or writes. |
 | `coord-desktop` | mutating | `ACTION` | Register desktop providers and run read-only per-client capability probes before any UI input. |
 | `coord-desktop-acceptance` | mutating | `--agent --event-id` | Run one explicit, evidence-graded original-session acceptance attempt. |
 | `coord-desktop-ipc` | mutating | `ACTION --workspace-id --agent` | Persist/recover Supervisor ↔ Desktop Runner events and receipts. |
@@ -109,6 +109,7 @@
 | `coord-release` | mutating | `--agent --task` | *未记录* |
 | `coord-result-check` | read-only | `—` | Verify that declared deliverables exist and match their declared identity. |
 | `coord-route` | read-only | `--observation --window` | Replay a routing decision from recorded receipts, offline. |
+| `coord-runtime` | read-only | `—` | Read-only proof of interpreter self-sufficiency; never installs or writes. |
 | `coord-send` | irreversible | `--from --to --topic --kind` | *未记录* |
 | `coord-session-readiness` | mutating | `—` | Read-only original-session anchor readiness; not a delivery or ACK claim. |
 | `coord-session-set` | mutating | `--agent` | *未记录* |

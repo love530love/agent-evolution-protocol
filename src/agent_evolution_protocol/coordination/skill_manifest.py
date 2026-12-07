@@ -51,7 +51,8 @@ READ_ONLY_COMMANDS = frozenset({
     "coord-dependencies", "coord-dependency-audit", "coord-dependency-inventory",
     "coord-provider-catalog", "coord-process-probe", "coord-capability-plan",
     "coord-route", "coord-policy", "coord-vision", "coord-wheel-compare",
-    "coord-mechanism-audit", "coord-result-check", "inspect", "kernel-status", "kernel-continuation-plan",
+    "coord-mechanism-audit", "coord-result-check", "coord-runtime",
+    "coord-deploy-check", "inspect", "kernel-status", "kernel-continuation-plan",
     "status", "doctor", "reveal",
 })
 

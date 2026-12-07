@@ -239,6 +239,18 @@ Commands:
 ⇒ 本机当前**无法启动该客户端**；`ui_profiles/github_copilot.json` 里那个 Tauri 窗口证据
 是 2026-11-22 的旧版本行为，已过期。自动启动属假投递，不做。
 
+**根因已定位（2026-12-07 13:00，用户提供崩溃截图）**：它确实起来了，但在创建 webview 时崩了——
+
+```
+Failed to setup app: runtime error: failed to create webview: WebView2 error:
+WindowsError(Error { code: HRESULT(0x80080005), message: "服务器运行失败" })
+```
+
+`0x80080005 = CO_E_SERVER_EXEC_FAILURE`，即 **WebView2 运行时无法被创建**。
+所以"四种启动方式都无窗口"与启动方式无关；`session list` 一直回
+`GitHub Copilot isn't running` 也是同一个原因。修复方向在环境侧（修复/重装 WebView2
+Evergreen Runtime、或检查 WebView2 用户数据目录权限），不在本仓库代码。
+
 **能力发现（重要，未来优先走这条）**：一旦 App 在运行，`github session list/status/send`
 是一条结构化原生通道——不需要 UIA 定位输入框、不需要 OCR、不受 UIPI 打字限制，
 比现有 `uia` 路径可靠得多。届时应新增 `transport: "copilot-cli"` 适配器，而不是继续修 UIA profile。

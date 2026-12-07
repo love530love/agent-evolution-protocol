@@ -6,8 +6,9 @@ $spec = Get-AepRuntimeSpec $PSScriptRoot
 $runtime = Join-Path $PSScriptRoot ".tools/portable-python/$($spec.directory)"
 if ($args.Count -eq 1 -and $args[0] -eq '--runtime-doctor') {
     try {
-        Test-AepRuntime $runtime $spec
+        $hasLayer = Test-AepRuntime $runtime $spec
         @{ status = 'VERIFIED'; runtime = $runtime; version = $spec.version; profile = $spec.profile;
+            capability_layer = [bool]$hasLayer; headless_launcher = (Test-Path -LiteralPath (Join-Path $runtime 'pythonw.exe') -PathType Leaf);
             system_python_used = $false; optional_desktop_sdk_bundled = $false } | ConvertTo-Json
         exit 0
     } catch {
@@ -17,6 +18,6 @@ if ($args.Count -eq 1 -and $args[0] -eq '--runtime-doctor') {
     }
 }
 if (-not $IsWindows) { throw 'Portable launcher currently supports Windows x64 only' }
-Test-AepRuntime $runtime $spec
+$null = Test-AepRuntime $runtime $spec
 & (Join-Path $runtime 'python.exe') -I -B -m agent_evolution_protocol @args
 exit $LASTEXITCODE

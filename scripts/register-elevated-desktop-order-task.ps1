@@ -63,11 +63,27 @@ function Resolve-ApprovedAepPython {
     # Otherwise the diagnostic would misleadingly claim that the only problem
     # is a missing runtime, and tests/automation could not distinguish the
     # containment fence from an installation prerequisite.
-    $approvedLocations = @(
+    #
+    # The portable runtime is listed first because it is the only candidate whose
+    # base install lives inside the repository: a venv's pyvenv.cfg `home` points
+    # at whatever interpreter created it, so a clone cannot reproduce it.  It is
+    # only offered once its capability layer exists, because a runtime without
+    # pywinauto cannot drive a desktop and must not be preferred over one that can.
+    $approvedLocations = @()
+    $portableRoot = Join-Path $repo ".tools\portable-python"
+    if (Test-Path -LiteralPath $portableRoot -PathType Container) {
+        $approvedLocations += @(Get-ChildItem -LiteralPath $portableRoot -Filter 'python.exe' -Recurse -Depth 1 -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.DirectoryName -match 'python-[0-9.]+-win-amd64$' -and
+                (Test-Path -LiteralPath (Join-Path $_.DirectoryName 'aep-capabilities.json') -PathType Leaf)
+            } | Sort-Object FullName | ForEach-Object FullName)
+    }
+    $approvedLocations += @(
         (Join-Path $repo ".tools\agent-runtime\Scripts\python.exe"),
         (Join-Path $repo ".tools\desktop-sdk\Scripts\python.exe"),
         (Join-Path $repo ".venv\Scripts\python.exe")
-    ) | ForEach-Object { [System.IO.Path]::GetFullPath($_) }
+    )
+    $approvedLocations = $approvedLocations | ForEach-Object { [System.IO.Path]::GetFullPath($_) }
 
     if ($Requested) {
         if (-not (Test-Path -LiteralPath $Requested -PathType Leaf)) {

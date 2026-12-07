@@ -1,11 +1,18 @@
-"""Direct base-Python entry point for the scheduled Desktop Guardian task.
+"""Direct project-owned-Python entry point for the scheduled Desktop Guardian.
 
 The project runtime's ``Scripts/python.exe`` is a Windows virtual-environment
 redirector.  Task Scheduler can stop that redirector while leaving the real
 base-Python Guardian alive.  This runner is invoked by the resolved base
 interpreter instead, so the scheduled task owns the actual Guardian process.
-It restores only this project's source and venv site-packages; it is not a
+It restores only this project's source and package layers; it is not a
 general-purpose environment launcher.
+
+Which interpreter that is matters.  The portable runtime under
+``.tools/portable-python`` carries its own base install inside the repository
+and ships ``pythonw.exe``, so it is preferred: a clone reproduces it and no
+console window is created.  A venv under ``.tools/agent-runtime`` is only a
+fallback, because its ``pyvenv.cfg`` ``home`` points at whatever interpreter
+built it.
 
 The task runs without a console, so this runner also puts the Guardian's own
 stdout/stderr on disk.  A resident process that dies silently is not
@@ -22,8 +29,28 @@ import sys
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 SOURCE = REPOSITORY / "src"
-SITE_PACKAGES = REPOSITORY / ".tools" / "agent-runtime" / "Lib" / "site-packages"
 LOG_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _package_layers() -> list[Path]:
+    """Repository-owned package locations, in priority order.
+
+    The portable runtime comes first because it is the only one whose base
+    install lives inside the repository: a clone can reproduce it, and its
+    ``pythonw.exe`` runs without a console.  ``agent-runtime`` stays as a
+    fallback for workspaces that already built a venv, but a venv's
+    ``pyvenv.cfg`` ``home`` points at whatever interpreter created it, so it is
+    not a self-sufficient runtime on its own.
+    """
+    layers: list[Path] = []
+    portable = REPOSITORY / ".tools" / "portable-python"
+    if portable.is_dir():
+        for candidate in sorted(portable.glob("python-*-win-amd64")):
+            layers.append(candidate / "Lib" / "site-packages")
+    layers.append(REPOSITORY / ".tools" / "agent-runtime" / "Lib" / "site-packages")
+    layers.append(REPOSITORY / ".tools" / "desktop-sdk" / "Lib" / "site-packages")
+    layers.append(REPOSITORY / ".venv" / "Lib" / "site-packages")
+    return layers
 
 
 def _coord_root(argv: list[str]) -> Path:
@@ -48,13 +75,15 @@ def _redirect(argv: list[str]) -> None:
     sys.stderr = handle
     print("=== guardian start "
           f"{__import__('datetime').datetime.now().astimezone().isoformat()} "
-          f"argv={argv} ===", flush=True)
+          f"argv={argv} interpreter={sys.executable} "
+          f"prefix={sys.prefix} ===", flush=True)
 
 
 if SOURCE.is_dir():
     sys.path.insert(0, str(SOURCE))
-if SITE_PACKAGES.is_dir():
-    site.addsitedir(str(SITE_PACKAGES))
+for layer in _package_layers():
+    if layer.is_dir():
+        site.addsitedir(str(layer))
 
 from agent_evolution_protocol.coordination.resident_guardian import main  # noqa: E402
 

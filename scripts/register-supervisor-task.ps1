@@ -13,13 +13,38 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot ".." )).Path
-$runtimePython = if ($RuntimePython) { [IO.Path]::GetFullPath($RuntimePython) } else { Join-Path $root '.tools\agent-runtime\Scripts\python.exe' }
+# Runtime preference is a self-sufficiency decision, not a convenience one.
+# The portable runtime carries its own base install inside the repository, so a
+# clone reproduces it; `.tools\agent-runtime` is a venv whose pyvenv.cfg `home`
+# points at whatever built it, which is exactly what must not be scheduled.
+function Resolve-AepHostRuntime {
+  param([string]$Root, [string]$Requested)
+  if ($Requested) {
+    if (-not (Test-Path -LiteralPath $Requested -PathType Leaf)) { throw "AEP runtime missing: $Requested" }
+    return [IO.Path]::GetFullPath($Requested)
+  }
+  $portable = Get-ChildItem -LiteralPath (Join-Path $Root '.tools\portable-python') -Filter 'python.exe' -Recurse -Depth 1 -ErrorAction SilentlyContinue |
+    Where-Object { $_.DirectoryName -match 'python-[0-9.]+-win-amd64$' } | Select-Object -First 1
+  if ($portable) { return $portable.FullName }
+  return (Join-Path $Root '.tools\agent-runtime\Scripts\python.exe')
+}
+$runtimePython = Resolve-AepHostRuntime -Root $root -Requested $RuntimePython
 if (-not (Test-Path -LiteralPath $runtimePython -PathType Leaf)) {
   throw "AEP runtime missing: $runtimePython. Install the project runtime before registering the supervisor."
 }
 $basePython = ((& $runtimePython -c "import sys; print(getattr(sys, '_base_executable', sys.executable))") | Select-Object -First 1).Trim()
 if (-not $basePython -or -not (Test-Path -LiteralPath $basePython -PathType Leaf)) {
   throw "AEP base interpreter unavailable from runtime: $runtimePython"
+}
+# Task Scheduler runs this with no console, so a `python.exe` action creates an
+# empty black window on every logon.  Swap to the sibling `pythonw.exe` when the
+# resolved interpreter is repository-owned; a foreign base install is left alone
+# because rewriting it would silently change which runtime the task trusts.
+$consolePython = $basePython
+$headlessPython = Join-Path (Split-Path -Parent $basePython) 'pythonw.exe'
+if ((Test-Path -LiteralPath $headlessPython -PathType Leaf) -and
+    $basePython.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+  $basePython = $headlessPython
 }
 $coordRoot = if ($CoordRoot) {
   [IO.Path]::GetFullPath($CoordRoot)
@@ -102,3 +127,4 @@ if ($Start) {
   if ($LASTEXITCODE -ne 0) { throw "schtasks start failed with exit code $LASTEXITCODE" }
 }
 Write-Output "Registered $TaskName in $mode mode for coordination root $coordRoot. Remove with: Unregister-ScheduledTask -TaskName '$TaskName'"
+Write-Output "Interpreter: $basePython (requested runtime: $runtimePython; console interpreter was: $consolePython)"

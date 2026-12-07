@@ -1,8 +1,8 @@
 {
   "by_risk": {
     "irreversible": 15,
-    "mutating": 75,
-    "read-only": 22
+    "mutating": 74,
+    "read-only": 24
   },
   "commands": [
     {
@@ -2552,7 +2552,7 @@
       "documented": true,
       "name": "coord-deploy-check",
       "purpose": "Read-only deployment readiness check; never installs or writes.",
-      "risk": "mutating"
+      "risk": "read-only"
     },
     {
       "arguments": [
@@ -4678,6 +4678,54 @@
       "documented": true,
       "name": "coord-route",
       "purpose": "Replay a routing decision from recorded receipts, offline.",
+      "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
+          "default": ".",
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "runtime_dir",
+          "flags": [
+            "--runtime-dir"
+          ],
+          "help": "inspect this portable runtime on disk instead of the declared one",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "process",
+          "flags": [
+            "--process"
+          ],
+          "help": "inspect the interpreter running this command instead of the shipped runtime",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "strict",
+          "flags": [
+            "--strict"
+          ],
+          "help": "exit 1 when the verdict is not SELF_SUFFICIENT",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-runtime",
+      "purpose": "Read-only proof of interpreter self-sufficiency; never installs or writes.",
       "risk": "read-only"
     },
     {
@@ -7333,9 +7381,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 112,
-  "digest": "sha256:67b370fb9af76896697979d452805558617d0588375a75a8e68f5eeec4f46b21",
-  "documented": 50,
+  "count": 113,
+  "digest": "sha256:6ec170ddf21ca6417236867c5032a305fae8fd29d990574048ba376113e15300",
+  "documented": 51,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

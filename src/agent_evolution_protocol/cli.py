@@ -3741,6 +3741,24 @@ def coord_deploy_check(args: argparse.Namespace) -> None:
     print(json.dumps(deploy_check.check(args.workspace), ensure_ascii=False, indent=2))
 
 
+def coord_runtime(args: argparse.Namespace) -> None:
+    """Read-only proof of interpreter self-sufficiency; never installs or writes."""
+    from agent_evolution_protocol.coordination import runtime_portability
+    if args.runtime_dir is not None:
+        report = runtime_portability.inspect_runtime_dir(args.workspace, args.runtime_dir)
+    elif args.process:
+        report = runtime_portability.inspect_process(args.workspace)
+    elif (args.workspace / "runtime" / "python-runtime.json").is_file():
+        # A host interpreter asking about the repo means "is the shipped runtime
+        # usable", so answer that instead of an obvious NO.
+        report = runtime_portability.inspect_runtime_dir(args.workspace)
+    else:
+        report = runtime_portability.inspect_process(args.workspace)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if args.strict and not report["self_sufficient"]:
+        raise SystemExit(1)
+
+
 def coord_workspace_index(args: argparse.Namespace) -> None:
     """Read-only shared workspace index; visibility is never acceptance."""
     from agent_evolution_protocol.coordination import workspace_index
@@ -4678,6 +4696,12 @@ def build_parser() -> argparse.ArgumentParser:
     clo.add_argument("--bridge-root", type=Path); clo.set_defaults(func=coord_closure_audit)
     dep = commands.add_parser("coord-deploy-check", help="read-only deployment readiness for a freshly cloned workspace")
     dep.add_argument("--workspace", type=Path, default=Path(".")); dep.set_defaults(func=coord_deploy_check)
+    rt = commands.add_parser("coord-runtime", help="read-only proof that the interpreter is self-sufficient (in-repo, headless, isolated)")
+    rt.add_argument("--workspace", type=Path, default=Path("."))
+    rt.add_argument("--runtime-dir", type=Path, help="inspect this portable runtime on disk instead of the declared one")
+    rt.add_argument("--process", action="store_true", help="inspect the interpreter running this command instead of the shipped runtime")
+    rt.add_argument("--strict", action="store_true", help="exit 1 when the verdict is not SELF_SUFFICIENT")
+    rt.set_defaults(func=coord_runtime)
     wix = commands.add_parser("coord-workspace-index",
                               help="read-only shared index: seats, newcomers, chat, roles and SQL-style knowledge queries")
     wix.add_argument("view", choices=("overview", "members", "newcomers", "chat", "knowledge", "roles", "health"),
