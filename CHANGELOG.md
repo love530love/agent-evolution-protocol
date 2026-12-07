@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.82 — A hidden launcher that says nothing is indistinguishable from one that did nothing
+
+The desktop launcher was reported as "double clicked, nothing happened". It had actually run — twice — and both times successfully migrated the host task. The failure was entirely in the feedback loop and in one stale input.
+
+- **The order id hardcoded in the launcher had expired.** It was created 12:51 with a 90-minute window, so at 14:27 `start-elevated-desktop-order-task.ps1` correctly refused with `ORDER_EXPIRED` — six minutes too late and completely invisible. `-FreshOrder` now submits the order at run time through the portable runtime, so a launcher can no longer go stale. The instruction text lives in `scripts/elevated-order-text.zh-CN.txt` (UTF-8) instead of inside the script, because the script must stay ASCII and passing Chinese through argv invites code-page damage; `submit_order` appends the `[AEP-ACK:...]` marker itself.
+- **Silence is now reported.** A hidden elevated process that finishes quietly looks identical to a launcher that never started. Every outcome goes to `.local\elevated-result.txt`, to the log, and to a `WScript.Shell.Popup` — deliberately not `Add-Type` + WinForms, because loading .NET at runtime is the kind of thing that gets blocked, and a feedback channel that can be blocked is not a feedback channel.
+- **A double click no longer starts two runs.** A `Global\AEP-ElevatedMaintenance` mutex makes the second instance say so and exit 3 instead of rewriting the host action while the first is still restarting it. The 14:27 log shows two interleaved runs precisely because nothing prevented that.
+- **Verified outcome of the earlier run, for the record**: `AEP-DesktopHost` now executes `.tools\portable-python\python-3.13.12-win-amd64\pythonw.exe` with its arguments byte-identical, the guardian log records `interpreter=...\portable-python\...\pythonw.exe prefix=...\portable-python\...`, and `/health` answers on 8791. The black window is gone and the resident chain no longer runs the machine-wide interpreter.
+- The superseded scratch script `.local\elevated-dispatch.ps1` is deleted; `scripts\elevated-maintenance.ps1` is the single tracked entry point.
+
 ## 0.6.81 — The repository carries its own interpreter now
 
 The user's requirement was one sentence with three consequences: embed the runtime instead of launching the machine's interpreter, because otherwise (a) a clone on a new machine cannot reproduce anything, (b) an empty black console window appears, and (c) `pip install` lands in the system interpreter instead of a project environment. All three are now measured, fixed, and gated in CI.

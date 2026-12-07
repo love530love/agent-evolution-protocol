@@ -9,10 +9,23 @@
 #
 # The two steps are independent: one failing does not block the other.
 # Nothing is registered, started or changed unless this process is elevated.
+#
+# This process runs with no console, so silence is not success.  Every outcome is
+# written to .local\elevated-maintenance.log AND shown in a message box at the
+# end; without the box a hidden run looks exactly like a launcher that did
+# nothing.
 param(
     [string]$OrderId = '',
     [string]$EventId = '',
     [string]$CoordRoot = '',
+    # -FreshOrder submits a new order at run time instead of trusting an id that
+    # was pasted into a launcher earlier.  A hardcoded id expires (90 minutes by
+    # default) and then the launcher fails for a reason nobody can see.
+    [switch]$FreshOrder,
+    [string]$Target = 'qoder',
+    [string]$OrderTask = 'ELEVATED_ACCEPTANCE',
+    [string]$OrderTextFile = '',
+    [int]$ExpiryMinutes = 90,
     # -HostTaskOnly skips step 1, so the migration can be applied on its own.
     [switch]$HostTaskOnly
 )
@@ -22,16 +35,22 @@ $repo = Split-Path -Parent $PSScriptRoot
 if (-not $CoordRoot) { $CoordRoot = Join-Path $repo 'coordination' }
 $log = Join-Path $repo '.local\elevated-maintenance.log'
 $backup = Join-Path $repo '.local\desktophost-action-backup.json'
-$taskName = 'AEP-DesktopHost'
+$scheduledTaskName = 'AEP-DesktopHost'
 $healthUrl = 'http://127.0.0.1:8791/health'
+$outcome = New-Object System.Collections.Generic.List[string]
 
 function Write-Log([string]$text) {
     Add-Content -LiteralPath $log -Value ('{0} {1}' -f (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss'), $text) -Encoding utf8NoBOM
 }
 
+function Add-Outcome([string]$text) {
+    $outcome.Add($text)
+    Write-Log $text
+}
+
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $log) | Out-Null
 Set-Content -LiteralPath $log -Value ('=== elevated run ' + (Get-Date -Format 'o') + ' ===') -Encoding utf8NoBOM
-Write-Log "repo=$repo order=$OrderId event=$EventId"
+Write-Log "repo=$repo order=$OrderId event=$EventId fresh=$FreshOrder target=$Target"
 
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 $elevated = [Security.Principal.WindowsPrincipal]::new($id).IsInRole(
@@ -42,14 +61,51 @@ if (-not $elevated) {
     exit 2
 }
 
+# A double click can start two elevated instances; the second one would rewrite
+# the host action while the first is still restarting it.
+$mutex = [Threading.Mutex]::new($false, 'Global\AEP-ElevatedMaintenance')
+if (-not $mutex.WaitOne(0)) {
+    Write-Log 'REFUSED: another elevated maintenance run holds the lock; nothing was changed'
+    try {
+        $busy = New-Object -ComObject WScript.Shell
+        [void]$busy.Popup('Another AEP elevated maintenance run is already in progress.' + "`r`n" +
+            'Nothing was changed by this one. Wait for the first run to finish.', 30,
+            'AEP elevated maintenance', 48)
+    } catch { }
+    exit 3
+}
+
 # ---------------------------------------------------------------- 1) one order
 if (-not $HostTaskOnly) {
-    if (-not $OrderId -or -not $EventId) {
-        Write-Log 'REFUSED: -OrderId and -EventId are both required unless -HostTaskOnly is used'
-        exit 2
-    }
-    $receipt = Join-Path $CoordRoot "commander\receipts\elevated\$OrderId.json"
     try {
+        $runtime = $null
+        $portableRoot = Join-Path $repo '.tools\portable-python'
+        if (Test-Path -LiteralPath $portableRoot -PathType Container) {
+            $runtime = Get-ChildItem -LiteralPath $portableRoot -Filter 'python.exe' -Recurse -Depth 1 -ErrorAction SilentlyContinue |
+                Where-Object { $_.DirectoryName -match 'python-[0-9.]+-win-amd64$' } |
+                Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+        }
+        if (-not $runtime) { $runtime = Join-Path $repo '.tools\agent-runtime\Scripts\python.exe' }
+        if (-not (Test-Path -LiteralPath $runtime -PathType Leaf)) { throw "RUNTIME_NOT_FOUND: $runtime" }
+
+        if ($FreshOrder -and -not $OrderId) {
+            $textFile = if ($OrderTextFile) { $OrderTextFile } else { Join-Path $repo 'scripts\elevated-order-text.zh-CN.txt' }
+            if (-not (Test-Path -LiteralPath $textFile -PathType Leaf)) { throw "ORDER_TEXT_NOT_FOUND: $textFile" }
+            Write-Log "[order 0/2] submit a fresh order for $Target (expires in $ExpiryMinutes minutes)"
+            $raw = & $runtime -I -B -m agent_evolution_protocol --coord-root $CoordRoot coord-commander submit `
+                --target $Target --task $OrderTask --sender workbuddyai --text-file $textFile `
+                --expires-minutes $ExpiryMinutes 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "SUBMIT_FAILED exit=$LASTEXITCODE output=$($raw -join ' ')" }
+            $order = ($raw -join "`n") | ConvertFrom-Json
+            $OrderId = [string]$order.id
+            $EventId = [string]$order.event_id
+            Add-Outcome "ORDER submitted: id=$OrderId event=$EventId expires_at=$($order.expires_at)"
+        }
+        if (-not $OrderId -or -not $EventId) {
+            throw 'ORDER_ID_REQUIRED: pass -OrderId and -EventId, or use -FreshOrder'
+        }
+
+        $receipt = Join-Path $CoordRoot "commander\receipts\elevated\$OrderId.json"
         Write-Log '[order 1/2] register per-order task (Highest + Interactive, no trigger)'
         & pwsh -NoProfile -File (Join-Path $repo 'scripts\register-elevated-desktop-order-task.ps1') `
             -OrderId $OrderId -EventId $EventId -ReceiptPath $receipt -CoordRoot $CoordRoot -Register *>&1 |
@@ -61,16 +117,16 @@ if (-not $HostTaskOnly) {
             -OrderId $OrderId -EventId $EventId -CoordRoot $CoordRoot -Apply *>&1 |
             Tee-Object -FilePath $log -Append | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "START_FAILED exit=$LASTEXITCODE" }
-        Write-Log 'ORDER: task started. Process-start evidence only; read the worker receipt.'
+        Add-Outcome "ORDER task started for $OrderId (process start only; read the worker receipt for delivery)"
+        Write-Log "receipt=$receipt"
     } catch {
-        Write-Log ('ORDER_FAILED: ' + $_.Exception.Message)
+        Add-Outcome ('ORDER_FAILED: ' + $_.Exception.Message)
     }
-    Write-Log "receipt=$receipt"
 }
 
 # ------------------------------------------------- 2) resident host migration
 try {
-    $task = Get-ScheduledTask -TaskName $taskName
+    $task = Get-ScheduledTask -TaskName $scheduledTaskName
     $current = $task.Actions | Select-Object -First 1
     Write-Log "host: current execute=$($current.Execute)"
     @{
@@ -100,21 +156,22 @@ try {
     Write-Log "host: target interpreter=$wanted"
 
     if ([string]::Equals($current.Execute, $wanted, [System.StringComparison]::OrdinalIgnoreCase)) {
-        Write-Log 'host: already on the repository runtime; no change'
+        Add-Outcome "HOST already on the repository runtime: $wanted"
     } else {
         # Keep the recorded arguments verbatim.  Rewriting them would silently
         # change the coordination root or the interval, and this maintenance is
         # about which interpreter runs, not about what it is told to do.
         $action = New-ScheduledTaskAction -Execute $wanted `
             -Argument $current.Arguments -WorkingDirectory $current.WorkingDirectory
-        Set-ScheduledTask -TaskName $taskName -Action $action | Out-Null
+        Set-ScheduledTask -TaskName $scheduledTaskName -Action $action | Out-Null
         Write-Log "host: action changed to $wanted (arguments preserved, no console window)"
+        Add-Outcome "HOST moved from $($current.Execute) to $wanted (arguments unchanged)"
     }
 
     # Restart so the change takes effect, then prove the chain came back.
-    schtasks /End /TN $taskName 2>&1 | Out-Null
+    schtasks /End /TN $scheduledTaskName 2>&1 | Out-Null
     Start-Sleep -Seconds 3
-    schtasks /Run /TN $taskName 2>&1 | Out-Null
+    schtasks /Run /TN $scheduledTaskName 2>&1 | Out-Null
 
     $healthy = $false
     for ($i = 0; $i -lt 20; $i++) {
@@ -125,20 +182,42 @@ try {
         } catch { }
     }
     if ($healthy) {
-        Write-Log 'host: HEALTHY after restart (agentd answered on 8791)'
+        Add-Outcome 'HOST healthy after restart (agentd answered on 8791)'
     } else {
         Write-Log 'host: NOT HEALTHY; rolling back to the recorded action'
         $b = Get-Content -LiteralPath $backup -Raw | ConvertFrom-Json
         $rollback = New-ScheduledTaskAction -Execute $b.execute -Argument $b.arguments -WorkingDirectory $b.working_directory
-        Set-ScheduledTask -TaskName $taskName -Action $rollback | Out-Null
-        schtasks /End /TN $taskName 2>&1 | Out-Null
+        Set-ScheduledTask -TaskName $scheduledTaskName -Action $rollback | Out-Null
+        schtasks /End /TN $scheduledTaskName 2>&1 | Out-Null
         Start-Sleep -Seconds 3
-        schtasks /Run /TN $taskName 2>&1 | Out-Null
-        Write-Log 'host: rolled back; investigate before retrying'
+        schtasks /Run /TN $scheduledTaskName 2>&1 | Out-Null
+        Add-Outcome 'HOST NOT HEALTHY; rolled back. Investigate before retrying.'
     }
 } catch {
-    Write-Log ('HOST_FAILED: ' + $_.Exception.Message)
+    Add-Outcome ('HOST_FAILED: ' + $_.Exception.Message)
 }
 
 Write-Log 'DONE'
+$mutex.ReleaseMutex()
+
+# A hidden run that says nothing is indistinguishable from a launcher that did
+# nothing.  Show the outcome, and say where the full log is.
+$body = (($outcome | ForEach-Object { "- $_" }) -join "`r`n")
+if (-not $body) { $body = '- nothing to report' }
+$body += "`r`n`r`nFull log:`r`n$log"
+$resultFile = Join-Path $repo '.local\elevated-result.txt'
+try { Set-Content -LiteralPath $resultFile -Value $body -Encoding utf8NoBOM } catch { }
+
+# WScript.Shell.Popup needs no assembly load and no console, so it works from a
+# hidden elevated process.  Add-Type is deliberately not used: it compiles code
+# at runtime, which is exactly the kind of thing that gets blocked.
+$shown = $false
+try {
+    $shellUi = New-Object -ComObject WScript.Shell
+    [void]$shellUi.Popup($body, 120, 'AEP elevated maintenance', 64)
+    $shown = $true
+} catch {
+    Write-Log ('NO_POPUP: ' + $_.Exception.Message)
+}
+if (-not $shown) { Write-Output $body }
 exit 0
