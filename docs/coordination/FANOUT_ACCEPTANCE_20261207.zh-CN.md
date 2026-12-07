@@ -168,3 +168,78 @@ curl -s http://127.0.0.1:8792/fanout/<event_id>
 2. **github_copilot**：人工打开客户端并恢复到 `Joining collaboration zone` 会话，再
    `coord-client fingerprint --agent github_copilot`。
 3. 两个卡点都不是代码缺陷，是环境/会话状态；代码侧的行为（拒绝 + 说明原因）是正确的。
+
+---
+
+## 8. 追加取证（2026-12-07 下午，同一轮继续推进）
+
+### 8.1 19:37 退出：从"无法取证"升级为"可证明不可恢复"
+
+上一版写的是"无法取证"。继续查后可以把话说死——四条通道全部排除，且能解释为什么：
+
+| 通道 | 实测结论 |
+|---|---|
+| TaskScheduler 操作日志 | `Microsoft-Windows-TaskScheduler/Operational` `IsEnabled=False`，从未记录 |
+| Windows 错误报告 | `ReportArchive` 里 12-06 18:00~21:00 **零条** python 相关报告 |
+| 子进程 stderr | 旧版 `_default_spawn` 用裸 `Popen(command)`，**不重定向任何流**；Task Scheduler 下无控制台，traceback 直接丢弃 |
+| 日志轮转 | `aep-desktop-host.child.log.1` 不存在，旧内容已被下一次启动覆盖 |
+
+时间窗旁证只有一条：`19:35:34 iaStorVD 事件 129 —— 对 \Device\RaidPort0 发出重置`，
+距退出约 2 分钟。这是**相关性**，不是因果；当天 129 共 13 次，多数没有伴随退出。
+
+⇒ 结论：19:37 的根因**在本机任何现存通道上都已不可恢复**。v0.6.79 的改法（重定向 + 追加式
+退出账本 + 5MB 轮转）不是为了"事后补查"，而是为了让**下一次**退出必然留下证据。
+
+### 8.2 看护链全程 `Limited`，这是 qoder 被拦的唯一原因
+
+```
+AEP-DesktopHost        RunLevel = Limited
+agentd pid 69416       elevation = standard
+```
+
+四个客户端里只有 qoder 读不到 token（`unknown`），其余三个都是 `standard`。
+按 `a11y` 语义，读不到就是目标更高。所以 qoder 的 `EXECUTOR_TOO_LOW` 不是配置错误，
+是整条执行链级别不够。
+
+项目**已有**窄口子，不要另造：
+
+- `scripts/run-elevated-desktop-order.ps1` —— 只对**一张精确 `DEPOSITED` 订单**调 `commander.dispatch`，
+  收据路径必须是 `<CoordRoot>\commander\receipts\elevated\<OrderId>.json`，`allow_launch` 必须为 false
+- `scripts/register-elevated-desktop-order-task.ps1` —— 按订单注册 `RunLevel Highest` + `Interactive` + 无触发器的任务（**注册需要管理员**）
+- `scripts/start-elevated-desktop-order-task.ps1` —— 校验任务确实是 Highest+Interactive 后启动它（启动不需要管理员）
+
+实测约束：`schtasks /Create /RL HIGHEST` 以普通权限返回 **Access is denied**；
+从受限执行环境发起的 `Start-Process -Verb RunAs` 被安全策略拦截。
+⇒ 注册这一步**必须由人在桌面点一次 UAC**，无法由 Agent 代劳。
+
+### 8.3 github_copilot：客户端不可启动，但它有一条更好的原生通道
+
+`D:\Programs\GitHub Copilot\github.exe`（713 MB）**不是 GUI 本体**，是一个面向运行中 App 的 CLI：
+
+```
+Usage: github [OPTIONS]
+Commands:
+  open     Open a local directory or GitHub URL
+  session  Create and work with sessions in the running GitHub Copilot app
+             new / list / status / send / stop
+  project  Inspect projects in the running GitHub Copilot app
+  chat     Start chats in the running GitHub Copilot app
+```
+
+实测：
+
+| 尝试 | 结果 |
+|---|---|
+| `coord-client launch`（`Popen`） | 进程秒退，无窗口 |
+| `os.startfile`（ShellExecute，等同双击） | 无进程、无窗口 |
+| `github.exe`（无参数，stdin 被管道） | 阻塞至超时，无窗口 |
+| `github.exe open <dir>` | 阻塞至超时，无窗口 |
+| `github.exe session list` | `GitHub Copilot isn't running. Open the app, then run this command again.` |
+
+⇒ 本机当前**无法启动该客户端**；`ui_profiles/github_copilot.json` 里那个 Tauri 窗口证据
+是 2026-11-22 的旧版本行为，已过期。自动启动属假投递，不做。
+
+**能力发现（重要，未来优先走这条）**：一旦 App 在运行，`github session list/status/send`
+是一条结构化原生通道——不需要 UIA 定位输入框、不需要 OCR、不受 UIPI 打字限制，
+比现有 `uia` 路径可靠得多。届时应新增 `transport: "copilot-cli"` 适配器，而不是继续修 UIA profile。
+
