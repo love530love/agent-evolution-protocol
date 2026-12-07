@@ -166,6 +166,45 @@ import site
 入口已就绪：桌面 `AEP-提权投递qoder.vbs`（纯 ASCII，`ShellExecute` + `runas` + windowstyle 0，
 无控制台）→ `scripts/elevated-maintenance.ps1`。非提权时明确 `REFUSED` 并退出 2（已实测）。
 
+## 4.1 副作用：`-I` 和 `-S` 在这台运行时上都观测不到（0.6.87 修）
+
+这是 0.6.81 加 `import site` 换来的代价，必须写下来，否则每个新闸门都会重犯：
+
+| 你写的判据 | 实测结果 | 为什么 |
+|---|---|---|
+| `sys.flags.isolated`（期望只有 `-I` 才为 1） | **恒为 1** | 存在 `._pth` 时 getpath 自己就设了 isolated |
+| `sys.flags.no_site`（期望 `-S` 时为 1） | **恒为 0** | `._pth` 的 `import site` 在 site 之后又把它启回来 |
+| `-I -S` 下 `sys.path` 不含工作区 | **假**，里面有 `<repo>/src` | `._pth` 写了 `..\..\..\src` |
+
+后果：`validation_worker.py` / `external_job_worker.py` 的 `-I -S` 闸门**永远打不开**，
+`coord-improvement validate` 在本运行时完全跑不起来（20 个失败的直接原因）。
+
+修法不是删判断，而是**换成能观测的事实**：把 `sys.path` 里解释器安装目录之外的项全部清掉，
+核验无残留，且 `sitecustomize`/`usercustomize` 未被执行过（已执行就无法撤销，只能拒绝）。
+两处引导各自持有一份（守卫必须在任何工作区模块可导入之前运行，所以它不能住在工作区模块里），
+由 `tests/test_bootstrap_isolation.py` 锁住两份一致。
+
+**由此得到的通用规则：在这台运行时上，任何基于 `sys.flags` 的闸门都等于没写。**
+要守的性质必须直接检查（路径、已导入模块、文件哈希），不能检查标志位。
+
+## 4.2 收据排除规则只能有一份实现（0.6.87 修）
+
+`**/__pycache__/**` **匹配不到顶层的** `__pycache__/`——PowerShell 的 `-like` 把 `**` 当两个普通 `*`，
+于是 `**/` 需要一个真实存在的 `/`。实测症状：导入 pythoncom 会在层根写下
+`__pycache__/pythoncom.cpython-313.pyc`，层立刻被判为"有未登记文件"。
+
+更糟的是**写入端和校验端各自实现了一份**：校验端学会了剥掉前导 `**/`，写入端没学，
+于是刚装好的层自己校验自己就失败（`Capability receipt lists files that are not on disk`）。
+现在两端都调 `Test-AepGeneratedPath`。**一条排除规则只允许有一个实现。**
+
+## 4.3 运行时必须能跑自己声明的测试套件
+
+`pyproject.toml` 声明 pytest 是运行器，但能力层里没有 pytest ⇒ 51 个测试模块在
+`unittest discover` 下直接导入失败，看起来像"项目烂了"，实际是运行时缺件。
+已用 `scripts/install-portable-capabilities.ps1 -Extras windows,desktop,events,test -Install -Force`
+把 `test` extra 装进运行时（pytest 9.2.0 / jsonschema 4.26.0，2395 文件，四个导入探针全过）。
+全量结果：**2500 passed / 1 failed / 6 skipped / 1121 subtests passed**。
+
 ## 5. Rust 侧
 
 本仓库目前没有需要内嵌的 Rust 产物。`github_copilot` 的客户端是 Tauri(Rust) 应用，

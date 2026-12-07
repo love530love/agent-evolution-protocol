@@ -1,7 +1,11 @@
-"""Trusted bootstrap, invoked by absolute path with Python -I -S.
+"""Trusted bootstrap, invoked by absolute path with Python -I.
 
 No workspace Python code is imported before joining the parent's existing job.
 The actual tests retain the original interpreter/site behavior inside the job.
+
+The launcher still passes ``-S``, but this module no longer trusts it: see
+``_assert_trusted_bootstrap`` for why that flag is a broken proxy on the
+repository's own runtime and what is checked instead.
 """
 
 import argparse
@@ -11,6 +15,50 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+
+
+def _assert_trusted_bootstrap():
+    """Refuse to run unless nothing but the interpreter's own code is importable.
+
+    The original gate was ``sys.flags.isolated and sys.flags.no_site``, i.e. "the
+    launcher passed -I -S".  On this repository's own runtime **both flags are
+    unobservable**, so the gate could never tell a safe launch from an unsafe one:
+
+    * ``._pth`` is processed by getpath, which sets ``isolated`` itself --
+      measured: ``python -c "import sys; print(sys.flags.isolated)"`` prints
+      ``1`` even with no ``-I`` on the command line;
+    * the same ``._pth`` re-enables ``site`` (needed so pywin32 registers), and
+      ``site`` runs after getpath, so ``-S`` cannot take effect -- measured:
+      ``python -I -S -c "print(sys.flags.no_site)"`` prints ``0``.
+
+    And the property those flags stood for was in fact broken: ``._pth`` appends
+    the workspace ``src`` directory, so ``-I -S`` still left workspace code
+    importable -- the exact thing this bootstrap exists to prevent.
+
+    So the flags are dropped and the property is enforced directly, which is
+    strictly stronger: keep only paths inside the interpreter's own
+    installation, then prove that nothing foreign survived and that no ambient
+    ``sitecustomize``/``usercustomize`` hook already ran.  This holds whether or
+    not a launcher remembered a flag.
+    """
+    root = Path(sys.base_prefix).resolve()
+    kept, dropped = [], []
+    for entry in sys.path:
+        try:
+            inside = Path(entry or ".").resolve().is_relative_to(root)
+        except (OSError, ValueError):
+            inside = False
+        (kept if inside else dropped).append(entry)
+    sys.path[:] = kept
+    survivors = [entry for entry in sys.path
+                 if not Path(entry or ".").resolve().is_relative_to(root)]
+    if survivors:
+        raise ValueError("validation bootstrap still sees foreign import paths: "
+                         + ", ".join(survivors[:3]))
+    for ambient in ("sitecustomize", "usercustomize"):
+        if ambient in sys.modules:
+            raise ValueError(f"validation bootstrap refuses a run that imported {ambient}")
+    return dropped
 
 
 def _read_signed(path):
@@ -55,8 +103,7 @@ def main(argv=None):
     parser.add_argument("--request", required=True)
     args = parser.parse_args(argv)
     try:
-        if not sys.flags.isolated or not sys.flags.no_site:
-            raise ValueError("validation bootstrap requires Python -I -S")
+        _assert_trusted_bootstrap()
         request_path = Path(args.request)
         if not request_path.is_absolute() or request_path.name != "request.json":
             raise ValueError("absolute validation request.json path required")

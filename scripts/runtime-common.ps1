@@ -15,6 +15,25 @@ function Get-AepCapabilityReceiptPath {
     return (Join-Path $Directory 'aep-capabilities.json')
 }
 
+function Test-AepGeneratedPath {
+    # One implementation for both the receipt writer and the verifier.  They
+    # drifted once and the symptom was a runtime that failed verification the
+    # moment it was installed: the writer recorded a root-level ``__pycache__``
+    # file that the verifier had already learned to exclude.
+    #
+    # ``-like`` treats ``**`` as two ordinary ``*``, so ``**/__pycache__/**``
+    # needs a literal slash in front and misses a *top-level* ``__pycache__/``.
+    # A pattern that starts with ``**/`` must therefore also be tried with that
+    # prefix removed, or the exclusion silently does nothing at the root.
+    param([string]$RelativePath, [string[]]$Patterns)
+    foreach ($pattern in $Patterns) {
+        if ($RelativePath -like $pattern -or $RelativePath -like ($pattern -replace '^\*\*/', '')) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Test-AepCapabilityLayer {
     # Verifies the optional third-party layer that makes the portable runtime
     # actually usable (pywinauto, psutil, ...).  The layer lives inside the
@@ -46,9 +65,14 @@ function Test-AepCapabilityLayer {
         }
         $recorded[$file.path] = $file.sha256
     }
+    # ``-like`` treats ``**`` as two ordinary ``*``, so ``**/__pycache__/**``
+    # needs a literal slash in front and therefore misses a *top-level*
+    # ``__pycache__/`` directory.  Measured 2026-12-07: importing pythoncom wrote
+    # ``__pycache__/pythoncom.cpython-313.pyc`` at the layer root and the layer
+    # was declared invalid.  See Test-AepGeneratedPath for the shared rule.
     $actual = @(Get-ChildItem -LiteralPath $site -Recurse -File -Force | Where-Object {
         $rel = [IO.Path]::GetRelativePath($site, $_.FullName).Replace('\', '/')
-        -not ($generated | Where-Object { $rel -like $_ })
+        -not (Test-AepGeneratedPath -RelativePath $rel -Patterns $generated)
     })
     foreach ($file in $actual) {
         $rel = [IO.Path]::GetRelativePath($site, $file.FullName).Replace('\', '/')

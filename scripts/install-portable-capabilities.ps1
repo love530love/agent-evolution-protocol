@@ -124,7 +124,7 @@ if ($LASTEXITCODE -ne 0) { throw "Capability layer installed but import failed: 
 $generated = @('**/__pycache__/**', 'comtypes/gen/**')
 $files = @(Get-ChildItem -LiteralPath $layer -Recurse -File -Force | Where-Object {
     $rel = [IO.Path]::GetRelativePath($layer, $_.FullName).Replace('\', '/')
-    -not ($generated | Where-Object { $rel -like $_ })
+    -not (Test-AepGeneratedPath -RelativePath $rel -Patterns $generated)
 } | Sort-Object FullName | ForEach-Object {
     @{ path = [IO.Path]::GetRelativePath($layer, $_.FullName).Replace('\', '/');
        sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }

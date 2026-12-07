@@ -151,9 +151,45 @@ def _run_target(argv: list[str], cwd: Path, text: str, limit: int) -> dict:
     }
 
 
+def _assert_trusted_bootstrap():
+    """Refuse to run unless nothing but the interpreter's own code is importable.
+
+    Deliberately duplicated from ``validation_worker`` rather than imported: a
+    guard that has to run *before* any workspace module is importable cannot
+    itself live in a workspace module.  Keep the two copies in step; a test
+    asserts they agree.
+
+    The old gate required ``sys.flags.isolated`` and ``sys.flags.no_site``.  On
+    this repository's embeddable runtime neither flag can be trusted: ``._pth``
+    makes getpath set ``isolated`` itself (measured ``1`` with no ``-I``), and it
+    re-enables ``site`` for pywin32 after getpath, so ``-S`` has no effect
+    (measured ``no_site == 0``).  The same ``._pth`` also puts the workspace
+    ``src`` on sys.path, so the property the gate protected was in fact broken.
+    Enforce the property directly instead: keep only paths inside the
+    interpreter's own installation, then verify nothing foreign survived.
+    """
+    root = Path(sys.base_prefix).resolve()
+    kept, dropped = [], []
+    for entry in sys.path:
+        try:
+            inside = Path(entry or ".").resolve().is_relative_to(root)
+        except (OSError, ValueError):
+            inside = False
+        (kept if inside else dropped).append(entry)
+    sys.path[:] = kept
+    survivors = [entry for entry in sys.path
+                 if not Path(entry or ".").resolve().is_relative_to(root)]
+    if survivors:
+        raise ValueError("external bootstrap still sees foreign import paths: "
+                         + ", ".join(survivors[:3]))
+    for ambient in ("sitecustomize", "usercustomize"):
+        if ambient in sys.modules:
+            raise ValueError(f"external bootstrap refuses a run that imported {ambient}")
+    return dropped
+
+
 def _validate_request(request: dict, execution: dict, job_name: str, request_path: Path) -> tuple[dict, Path, int]:
-    if not sys.flags.isolated or not sys.flags.no_site:
-        raise ValueError("external bootstrap requires Python -I -S")
+    _assert_trusted_bootstrap()
     if not request_path.is_absolute() or request_path.name != "external-request.json":
         raise ValueError("absolute external-request.json path required")
     if not re.fullmatch(r"AEPExternal-[0-9a-f]{32}", job_name):
