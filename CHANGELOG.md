@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.90 — `coord-join-audit` reported one root as split with itself
+
+0.6.89 fixed the `psutil` assumption and added `coord-join-audit`. Ubuntu went green; Windows stayed red, and the new command was the reason.
+
+- **Measured on windows-latest, both 3.10 and 3.12.** `'C:\Users\RUNNER~1\AppData\Local\Temp\...\a' != 'C:\Users\runneradmin\AppData\Local\Temp\...\a'`. Same directory, two spellings: `tempfile` returns the 8.3 short name, `Path.resolve()` returns the long one. The audit reported the root exactly as it was handed in, so a caller that spelled it differently got a different string back.
+- **That was a real defect, not just a brittle assertion.** `audit` compared roots by the string it was given. Two spellings of one directory — a short name, a trailing separator, a symlink — would each be surveyed separately and the task would be reported as living in "two" roots. A tool whose job is to detect duplicate state must not manufacture duplicates itself.
+- **Roots are now resolved and de-duplicated before surveying.** `C:\a`, `C:\a\`, and `C:\Users\RUNNER~1\...` for the same folder collapse to one entry, so `verdict` is `SINGLE` and `roots` has one element. A new test passes the same root three times, in two spellings, and asserts exactly that.
+- **The test fixtures now resolve too.** Comparing paths as strings without resolving them is what let this through: the assertion looked like a path comparison but was really a spelling comparison.
+- **0.6.89's CI claim was half wrong.** Ubuntu passed; Windows did not. The `psutil` diagnosis and the `RESOLVER_UNAVAILABLE` split were correct and are unchanged — this is the second, independent defect that the same run exposed.
+
 ## 0.6.89 — CI was red because a test assumed the host had `psutil`
 
 0.6.86 shipped a window-restore helper with two tests that passed locally and failed on every CI leg. The product behaviour was fine; the tests were measuring the host, not the code.

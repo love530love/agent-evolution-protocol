@@ -393,7 +393,17 @@ def audit(roots: list, task: str = "") -> dict:
     surviving root, then rename the losing state to ``*.superseded.json``
     (which this module already ignores when surveying).  Nothing is deleted.
     """
-    surveys = [_survey(root) for root in roots]
+    # Resolve and de-duplicate before surveying.  On Windows the same directory
+    # can be spelled ``C:\Users\RUNNER~1\...`` or ``C:\Users\runneradmin\...``,
+    # and one root passed twice must not be reported as a split with itself.
+    seen: dict[str, Path] = {}
+    for root in roots:
+        try:
+            resolved = Path(root).resolve()
+        except OSError:
+            resolved = Path(root)
+        seen.setdefault(str(resolved).casefold(), resolved)
+    surveys = [_survey(root) for root in seen.values()]
     live = [s for s in surveys if s["layout"]]
     everywhere: dict[str, list[dict]] = {}
     for survey in live:

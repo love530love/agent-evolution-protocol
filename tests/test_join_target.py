@@ -10,6 +10,7 @@ join the existing root -- looked like the risky one.
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -258,7 +259,10 @@ class AuditTests(unittest.TestCase):
     """Two roots that both look authoritative is a state, not a tie to break."""
 
     def _root(self, base: Path, name: str) -> Path:
-        root = make_layout(base / name)
+        # Resolved on purpose: on Windows the same directory can be spelled
+        # ``C:\Users\RUNNER~1\...`` or ``C:\Users\runneradmin\...``, and the
+        # assertions below compare paths as strings.
+        root = make_layout(base / name).resolve()
         (root / "claims").mkdir(exist_ok=True)
         return root
 
@@ -311,7 +315,7 @@ class AuditTests(unittest.TestCase):
             self._claim(a, "T-1", "doubao")
             recommend = join_target.audit([a, b])["duplicates"][0]["recommend"]
             self.assertEqual(recommend["action"], "KEEP")
-            self.assertEqual(recommend["coord_root"], str(a.resolve()))
+            self.assertEqual(recommend["coord_root"], str(a))
             self.assertIn("holds the claim", recommend["reason"])
 
     def test_two_different_claimants_are_never_resolved_here(self):
@@ -335,7 +339,7 @@ class AuditTests(unittest.TestCase):
             self._state(b, "T-1", "qoder", "2026-12-09T01:00:00+00:00")
             recommend = join_target.audit([a, b])["duplicates"][0]["recommend"]
             self.assertEqual(recommend["action"], "KEEP")
-            self.assertEqual(recommend["coord_root"], str(a.resolve()))
+            self.assertEqual(recommend["coord_root"], str(a))
             self.assertIn("earliest", recommend["reason"])
 
     def test_two_untimestamped_copies_are_AMBIGUOUS(self):
@@ -371,6 +375,18 @@ class AuditTests(unittest.TestCase):
             self.assertIn("superseded.json", answer["next"])
             self.assertIn("do not delete", answer["next"])
             self.assertIn("coord-join-declare", answer["next"])
+
+    def test_the_same_root_passed_twice_is_not_a_split_with_itself(self):
+        # Two spellings of one directory -- a short 8.3 name on Windows, a
+        # trailing separator, a symlink -- must not manufacture a duplicate.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            a = self._root(base, "a")
+            self._state(a, "T-1", "doubao", "2026-12-08T10:00:00+00:00")
+            answer = join_target.audit([a, Path(str(a) + os.sep), a])
+            self.assertEqual(answer["verdict"], "SINGLE")
+            self.assertEqual(answer["duplicates"], [])
+            self.assertEqual(len(answer["roots"]), 1)
 
     def test_auditing_writes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
