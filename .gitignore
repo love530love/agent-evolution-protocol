@@ -62,3 +62,7 @@ src/agent_evolution_protocol/coordination/messages/
 # Local workspace config: contains machine-specific absolute paths.
 # The example template (.aep/workspace.example.json) is versioned instead.
 /.aep/workspace.json
+# Which coordination root this machine joins. Machine-specific by definition:
+# committing it would push one machine's shared root onto every clone, which is
+# the copy-poisoning vector that .aep/workspace.json is already excluded for.
+/.aep/join.json

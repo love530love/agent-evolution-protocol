@@ -35,6 +35,7 @@ from agent_evolution_protocol.coordination import nightly_loop
 from agent_evolution_protocol.coordination import unattended_queue
 from agent_evolution_protocol.coordination import process_info
 from agent_evolution_protocol.coordination import project_evidence
+from agent_evolution_protocol.coordination import join_target
 from agent_evolution_protocol.coordination import uia_argv
 from agent_evolution_protocol.coordination import ui_fallback
 from agent_evolution_protocol.coordination import session_lease
@@ -223,6 +224,12 @@ def workspace_root(args: argparse.Namespace) -> Path:
             # Never let the config itself redefine that trust boundary with a
             # stale absolute "workspace" value copied from another clone.
             return folder
+        if (folder / join_target.JOIN_FILE).is_file():
+            # A project that declared where it joins is a workspace too, even
+            # when it has no .aep/workspace.json.  Without this, running aep
+            # from a subdirectory of such a project would look in the wrong
+            # place and invent a local coordination root.
+            return folder
     return start
 
 
@@ -268,6 +275,23 @@ def configured_root(args: argparse.Namespace, key: str, env: str, default: str) 
     if os.environ.get(env):
         return Path(os.environ[env]).resolve()
     workspace = workspace_root(args)
+    if key == "coord_root":
+        # A declaration written by `coord-join-declare` outranks workspace.json,
+        # because it is the more specific statement: "this project shares that
+        # root".  It is verified at write time (layout + task state) and
+        # re-verified here, so it cannot become a stale pointer that quietly
+        # reads as authoritative -- the failure mode measured on 2026-12-09.
+        declared, state = join_target.declared_root(workspace)
+        if state == "UNREACHABLE":
+            raise ProtocolError(
+                f"This project declares a shared coordination root that is no longer "
+                f"usable: {declared} has no {'/'.join(join_target.LAYOUT_MARKERS)}. "
+                f"Refusing to fall back to {workspace / default}, because that would "
+                f"create a second home for the same task. Restore the path, re-declare "
+                f"with `aep coord-join-declare`, or pass --coord-root explicitly."
+            )
+        if state == "READY":
+            return declared
     config = discover_workspace_config(workspace)
     path = Path(config.get(key, default))
     if path.is_absolute():
@@ -2244,6 +2268,11 @@ def route_intent(args: argparse.Namespace) -> None:
             "reason": f"{scenario} is not an implementation ownership scenario",
         }
     state = analyze_route_state(kroot, croot, task_name, who)
+    # Provenance for coord_root.  Without this the packet printed a path that
+    # could be a computed default and a confidence that described intent
+    # classification -- two different things that read as one reassurance.
+    join = join_target.resolve(Path(workspace), explicit=getattr(args, "coord_root", None),
+                               task=task_name)
     active_leases = state["active_leases"]
     unknown_ops = state["unknown_operations"]
     inflight_ops = state["inflight_operations"]
@@ -2251,6 +2280,19 @@ def route_intent(args: argparse.Namespace) -> None:
     session = session_state(croot, who)
     continuation = continuation_from_events(state["events"], who, workspace, session)
     blockers = list(state["warnings"])
+    if Path(join["coord_root"]) != Path(croot).resolve():
+        # Two independent code paths disagree about the root.  Never pick a
+        # winner silently; a wrong root writes state where nobody reads it.
+        blockers.append(
+            f"coord_root provenance disagrees with the resolved root: "
+            f"{join['coord_root']} ({join['source']}) vs {croot}. "
+            f"Run `aep coord-join-where` and use its answer.")
+    elif join["verdict"] != "READY":
+        blockers.append(
+            f"coord_root is not a working coordination root: {join['coord_root']} "
+            f"({join['verdict']}, source={join['source']}). Do not write state here. "
+            f"Run `aep coord-join-where` to see every candidate and its provenance. "
+            f"{join['next']}")
     if classification["requires_clarification"]:
         blockers.append("intent is ambiguous or unrecognized; clarify before state changes")
     if continuation["action"] == "BLOCKED_HANDOFF_REQUIRED":
@@ -2313,6 +2355,17 @@ def route_intent(args: argparse.Namespace) -> None:
         "target_agent": target_agent,
         "workspace": workspace,
         "coord_root": str(croot),
+        "coord_root_source": join["source"],
+        "coord_root_exists": join["exists"],
+        "coord_root_layout": join["layout"],
+        "coord_task_present": join["task_present"],
+        "join": {
+            "verdict": join["verdict"],
+            "source": join["source"],
+            "task_present": join["task_present"],
+            "declared": join["declared"],
+            "next": join["next"],
+        },
         "kernel_root": str(kroot),
         "claim_guidance": claim_guidance,
         "session": session,
@@ -2342,6 +2395,11 @@ def route_intent(args: argparse.Namespace) -> None:
         print(f"- task: `{result['task'] or '(none)'}`")
         print(f"- target_agent: `{result['target_agent'] or '(none)'}`")
         print(f"- mode: `{result['mode']}`")
+        print(f"- coord_root: `{result['coord_root']}` "
+              f"(source: `{result['coord_root_source']}`, "
+              f"exists: `{result['coord_root_exists']}`, "
+              f"layout: `{result['coord_root_layout']}`, "
+              f"join verdict: `{result['join']['verdict']}`)")
         print(f"- runbook: `{result['runbook']}`\n")
         print(f"{result['description']}\n")
         print("## Decision and recovery\n")
@@ -2388,6 +2446,29 @@ Human phrase to you may be as short as:
 > 请加入这个工作区协作。
 
 What to do:
+
+0. Answer one question first, and do not guess it from a path that merely looks
+   plausible: **where does this project join?** This repository is a standalone
+   third-party project, so a project that uses it may share a coordination root
+   that lives *outside* this folder.
+
+```powershell
+aep coord-join-where --workspace {powershell_literal(str(workspace))} --task <TASK>
+```
+
+   Read `verdict` before anything else. Only `READY` means a real collaboration
+   lives at `coord_root`. `ABSENT`, `DECLARED_UNREACHABLE` and
+   `OUTSIDE_WORKSPACE` all mean *there is no usable root here*: either start one
+   (`aep workspace-init --workspace {powershell_literal(str(workspace))}`) or
+   join the existing shared one
+   (`aep coord-join-declare --coord-root <existing root> --actor <you> --note '<why>' --apply`).
+   `task_present: true` means that task already has state somewhere -- never
+   create a second root for it, because two roots for one task id is how two
+   agents end up doing the same work.
+
+   Note: `aep route`'s `confidence` describes how sure the intent classifier is.
+   It says nothing about whether `coord_root` exists. Use `coord_root_source`,
+   `coord_root_exists` and `join.verdict` for that.
 
 1. Treat this folder as the shared workspace: `{workspace}`.
 2. Continue in this chat. Do not create a new long-running chat/session unless the user explicitly asks or the protocol says `allow_new_session=true`.
@@ -3810,6 +3891,34 @@ def coord_workspace_members(args: argparse.Namespace) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
+def coord_join_where(args: argparse.Namespace) -> None:
+    """Answer "where does this project join?" exactly once, with provenance.
+
+    Read-only.  Every field here exists because the 2026-12-09 incident showed
+    the alternative: a router that printed a *computed default* next to
+    ``confidence: high`` and was therefore trusted as a discovered fact.
+    """
+    workspace = Path(args.workspace).resolve() if args.workspace else workspace_root(args)
+    answer = join_target.resolve(workspace, explicit=args.coord_root,
+                                 task=(args.task or "").strip())
+    print(json.dumps(answer, ensure_ascii=False, indent=2))
+    if args.strict and answer["verdict"] != "READY":
+        raise SystemExit(1)
+
+
+def coord_join_declare(args: argparse.Namespace) -> None:
+    """Record which coordination root this project joins -- only if it is real."""
+    workspace = Path(args.workspace).resolve() if args.workspace else workspace_root(args)
+    try:
+        result = join_target.declare(workspace, Path(args.coord_root),
+                                     task=(args.task or "").strip(),
+                                     actor=args.actor, note=args.note,
+                                     apply=args.apply)
+    except ValueError as exc:
+        raise ProtocolError(str(exc)) from exc
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 def coord_journal_index(args: argparse.Namespace) -> None:
     """Rebuild and query a workspace-scoped journal SQLite projection."""
     from agent_evolution_protocol.coordination import journal_projection
@@ -4726,6 +4835,28 @@ def build_parser() -> argparse.ArgumentParser:
     wmembers.add_argument("--after", type=int, default=0)
     wmembers.add_argument("--limit", type=int, default=50)
     wmembers.set_defaults(func=coord_workspace_members)
+    jwhere = commands.add_parser(
+        "coord-join-where",
+        help="where does this project join? one answer, with the provenance that produced it")
+    jwhere.add_argument("--workspace", type=Path,
+                        help="project to answer for (defaults to the current workspace)")
+    jwhere.add_argument("--coord-root", type=Path,
+                        help="candidate root to evaluate instead of the configured one")
+    jwhere.add_argument("--task", default="", help="also report whether this task has state there")
+    jwhere.add_argument("--strict", action="store_true",
+                        help="exit 1 unless the verdict is READY")
+    jwhere.set_defaults(func=coord_join_where)
+    jdeclare = commands.add_parser(
+        "coord-join-declare",
+        help="declare which coordination root this project joins (refuses roots that are not real)")
+    jdeclare.add_argument("--coord-root", type=Path, required=True)
+    jdeclare.add_argument("--workspace", type=Path,
+                          help="project the declaration belongs to (defaults to the current workspace)")
+    jdeclare.add_argument("--task", default="", help="require this task to already have state there")
+    jdeclare.add_argument("--actor", required=True, help="who is declaring; anonymous authority is refused")
+    jdeclare.add_argument("--note", required=True, help="why this project shares that root")
+    jdeclare.add_argument("--apply", action="store_true", help="write .aep/join.json (default: preview only)")
+    jdeclare.set_defaults(func=coord_join_declare)
     jindex = commands.add_parser("coord-journal-index",
                                  help="rebuild or search the workspace-scoped SQLite journal projection")
     jindex.add_argument("action", choices=("rebuild", "search", "status"))

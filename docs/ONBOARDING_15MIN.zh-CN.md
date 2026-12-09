@@ -40,7 +40,22 @@ $py = ".tools\portable-python\python-3.13.12-win-amd64\python.exe"
 
 ---
 
-## ② 报到：让协作区看见你（3 分钟）
+## ② 报到：先确认"哪个协作区"，再让协作区看见你（3 分钟）
+
+**先答一个问题：这个项目的协作区在哪？** AEP 是独立的第三方项目，你所在的项目可能和别的项目
+共用一个协作区，而那个协作区**可能不在这个文件夹里**。不要猜，问：
+
+```powershell
+& $py -I -B -m agent_evolution_protocol coord-join-where --workspace . --task <TASK>
+```
+
+只看两个字段：`usable`（能不能写）和 `task_present`（这个 task 是不是已经在这儿有 state 了）。
+`ABSENT` 不等于"起一个"——先确认这个 task 的 state 是不是已经在别的根里。
+完整决策树见 `docs/MULTI_PROJECT_JOIN.zh-CN.md`。
+
+⚠️ 不要用 `aep route` 的 `confidence` 判断路径可不可信，它只描述意图分类。
+
+然后报到：
 
 ```powershell
 .\scripts\join-agent.ps1 -Agent <你的登记名> -TtlMinutes 30

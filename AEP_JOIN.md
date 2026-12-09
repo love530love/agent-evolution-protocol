@@ -8,6 +8,29 @@ Human phrase to you may be as short as:
 
 What to do:
 
+0. Answer one question first, and do not guess it from a path that merely looks
+   plausible: **where does this project join?** This repository is a standalone
+   third-party project, so a project that uses it may share a coordination root
+   that lives *outside* this folder.
+
+```powershell
+aep coord-join-where --workspace 'K:\PythonProjects5\agent-evolution-protocol' --task <TASK>
+```
+
+   Read `verdict` before anything else. Only `READY` means a real collaboration
+   lives at `coord_root`. `ABSENT`, `DECLARED_UNREACHABLE` and
+   `OUTSIDE_WORKSPACE` all mean *there is no usable root here*: either start one
+   (`aep workspace-init --workspace 'K:\PythonProjects5\agent-evolution-protocol'`) or
+   join the existing shared one
+   (`aep coord-join-declare --coord-root <existing root> --actor <you> --note '<why>' --apply`).
+   `task_present: true` means that task already has state somewhere -- never
+   create a second root for it, because two roots for one task id is how two
+   agents end up doing the same work.
+
+   Note: `aep route`'s `confidence` describes how sure the intent classifier is.
+   It says nothing about whether `coord_root` exists. Use `coord_root_source`,
+   `coord_root_exists` and `join.verdict` for that.
+
 1. Treat this folder as the shared workspace: `K:\PythonProjects5\agent-evolution-protocol`.
 2. Continue in this chat. Do not create a new long-running chat/session unless the user explicitly asks or the protocol says `allow_new_session=true`.
 3. If you can run commands, run:
@@ -33,8 +56,6 @@ aep --coord-root 'K:\PythonProjects5\agent-evolution-protocol\coordination' --ke
    https://github.com/love530love/agent-evolution-protocol/blob/main/docs/SCENARIO_ROUTER.zh-CN.md .
    Those documents need not exist inside this project's own `docs` folder.
 
-5. Before taking over delivery work, run `aep --coord-root 'K:\PythonProjects5\agent-evolution-protocol\coordination' coord-delivery-audit --summary-only` and report the `next_required` evidence. This is read-only and does not wake or message another agent.
-
 First reply template:
 
 ```text
@@ -53,7 +74,5 @@ Operating rules:
 - Read digest/status before acting on old wake requests.
 - Claim before writes.
 - Lease before shared resources or external writes.
-- Dispatch is capability-matched: assign work by each client's demonstrated strengths and margins, and state the decision rule when several clients compete for the same task.
-- A dispatched client may run several subagents in parallel inside its existing session by default; this is not a new conversation. Subagents hold no AEP identity: they cannot claim, sign ACKs, or send messages as the client. The parent session verifies and owns every result.
 - After failure, run guided retry or follow `docs/GUIDED_RETRY_POLICY.zh-CN.md`.
 - Never blindly replay uncertain submit/upload/publish/delete actions.

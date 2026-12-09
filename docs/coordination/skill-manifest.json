@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 15,
-    "mutating": 74,
+    "mutating": 76,
     "read-only": 24
   },
   "commands": [
@@ -3524,6 +3524,117 @@
       ],
       "documented": false,
       "name": "coord-improvement",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "coord_root",
+          "flags": [
+            "--coord-root"
+          ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "help": "project the declaration belongs to (defaults to the current workspace)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "task",
+          "flags": [
+            "--task"
+          ],
+          "help": "require this task to already have state there",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "actor",
+          "flags": [
+            "--actor"
+          ],
+          "help": "who is declaring; anonymous authority is refused",
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "note",
+          "flags": [
+            "--note"
+          ],
+          "help": "why this project shares that root",
+          "kind": "option",
+          "required": true
+        },
+        {
+          "default": false,
+          "dest": "apply",
+          "flags": [
+            "--apply"
+          ],
+          "help": "write .aep/join.json (default: preview only)",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-join-declare",
+      "purpose": "Record which coordination root this project joins -- only if it is real.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "help": "project to answer for (defaults to the current workspace)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "coord_root",
+          "flags": [
+            "--coord-root"
+          ],
+          "help": "candidate root to evaluate instead of the configured one",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "task",
+          "flags": [
+            "--task"
+          ],
+          "help": "also report whether this task has state there",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "strict",
+          "flags": [
+            "--strict"
+          ],
+          "help": "exit 1 unless the verdict is READY",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-join-where",
+      "purpose": "Answer \"where does this project join?",
       "risk": "mutating"
     },
     {
@@ -7381,9 +7492,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 113,
-  "digest": "sha256:6ec170ddf21ca6417236867c5032a305fae8fd29d990574048ba376113e15300",
-  "documented": 51,
+  "count": 115,
+  "digest": "sha256:7023e09c2ca650d131dacf26ac702b73521ccfcc3e56650cddeb16d5f596c647",
+  "documented": 53,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {
