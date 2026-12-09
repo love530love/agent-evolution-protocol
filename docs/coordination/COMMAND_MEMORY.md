@@ -96,3 +96,9 @@ $env:PYTHONPATH = Join-Path (Get-Location) 'src'
 - **把 CLI 的 JSON 直接管道给 python 会按 cp1252 解码 stdin，长度读数因此是字节数**：实测 `coord-chat-read --latest | python -c "...len(text)..."` 报 9,121，而同一份通报文件真实是 **9,121 字节 / 5,663 字符**——差值全是 CJK。于是"通报被存成乱码/被加长"的结论是假的，存储侧完好。真判法：先 `> "$TEMP/x.json"`，再 `io.open(path, encoding='utf-8')` 读；打印 CJK 前设 `PYTHONIOENCODING=utf-8`，否则 cp1252 stdout 抛 `UnicodeEncodeError: 'charmap' codec can't encode characters`（本次实测在打印中文标题处崩，而 `len()` 已经先算对了）。
 - **Blender 无头 `-b -P` 脚本抛异常仍然 exit 0**：实测 `blender -b --factory-startup -P raise.py`（脚本内 `raise ValueError`）stdout 出现 1 次 `Traceback`、`raw exit=0`（Blender 5.2.0 LTS，hash `fbe6228777e7`）。⇒ 任何用 Blender 做批量渲染/建模的编排脚本，**只看退出码就是假绿**；必须校验产物文件是否生成（或脚本内 `try/except` 后自行 `sys.exit(非0)`）。另注意取退出码不要经过管道：`blender ... | tail -4` 之后 `$?` 是 `tail` 的。
 - **同轮附带一条 Blender 路径坑**：`-b -P` 里 `open()` 用 shell 的 cwd，而 `scene.render.filepath` 的相对路径按 **Blender 启动目录**解析，产物会落到项目外（实测写出 `C:\02_sets\...`）。传 `os.path.abspath()` 才不会把 PNG 扔到系统盘。
+
+## 2026-12-09 深夜：两条会静默改文件、并让发布守卫误报警的 shell 坑（comfyui-studio 0.5.31 轮）
+
+- **双引号里的 `python -c "…"` 会把 markdown 反引号当命令替换执行**：实测 `python -c "print(\`geo_gate.py\` …)"` 这类串（在 Windows/git-bash 下写文档时极易顺手带出反引号）报 `geo_gate.py: command not found`、`blender: command not found`，**而 python 仍然跑完并写文件**。后果不是崩溃，是"内容对了但换行被改成 LF"这种无痕改动。判据固化：**任何带引号体的 python 一次性代码一律落盘成 `.py` 再跑**，不要用 `-c`。
+- **`core.autocrlf=true` 下的伪 ` M` 会卡死"porcelain 必须为空"的发布守卫**：上述 LF 改写让 `git status --short` 报 ` M skills/.../failure-modes.md`，而 `git diff --numstat` 与 `git diff --ignore-all-space --stat` 都是空——内容与 HEAD 归一化后逐字节等价。打包脚本 `_pkg_studio_05xx.py` 的守卫（先断言 porcelain 空再打 ZIP）见到任何 porcelain 就 `REFUSE`，于是一次零内容改动把发布链拦住。处置顺序（**禁** `git checkout/restore/reset/clean`）：① `git show HEAD:<path>` 取 blob，去 CR 后与工作树比对，确认真等价；② 把工作树内容原样折成 CRLF 写回（脚本落盘跑）；③ 复核 sha256 回到发布值、`cmp` 与已装插件副本同字节、porcelain 只剩真实改动。**通用形**：守卫用"_porcelain 为空_"当判据时，必须同时能区分"内容差"与"行尾差"，否则下一轮会把这条伪 dirty 误读成"有人改过我的文件"。
+
