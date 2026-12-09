@@ -51,6 +51,8 @@ $py = ".tools\portable-python\python-3.13.12-win-amd64\python.exe"
 
 只看两个字段：`usable`（能不能写）和 `task_present`（这个 task 是不是已经在这儿有 state 了）。
 `ABSENT` 不等于"起一个"——先确认这个 task 的 state 是不是已经在别的根里。
+已经出现两个根了？`aep coord-join-audit --root <根A> --root <根B>` 只读地告诉你哪个是原件、
+哪个该改名归档（它从不替你选，也从不删）。
 完整决策树见 `docs/MULTI_PROJECT_JOIN.zh-CN.md`。
 
 ⚠️ 不要用 `aep route` 的 `confidence` 判断路径可不可信，它只描述意图分类。

@@ -3919,6 +3919,15 @@ def coord_join_declare(args: argparse.Namespace) -> None:
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def coord_join_audit(args: argparse.Namespace) -> None:
+    """Find one task id living in two coordination roots.  Read-only."""
+    roots = [Path(item).resolve() for item in args.root]
+    result = join_target.audit(roots, task=(args.task or "").strip())
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.strict and result["verdict"] != "SINGLE":
+        raise SystemExit(1)
+
+
 def coord_journal_index(args: argparse.Namespace) -> None:
     """Rebuild and query a workspace-scoped journal SQLite projection."""
     from agent_evolution_protocol.coordination import journal_projection
@@ -4857,6 +4866,15 @@ def build_parser() -> argparse.ArgumentParser:
     jdeclare.add_argument("--note", required=True, help="why this project shares that root")
     jdeclare.add_argument("--apply", action="store_true", help="write .aep/join.json (default: preview only)")
     jdeclare.set_defaults(func=coord_join_declare)
+    jaudit = commands.add_parser(
+        "coord-join-audit",
+        help="find one task id living in two coordination roots (read-only, never picks a winner)")
+    jaudit.add_argument("--root", type=Path, action="append", required=True,
+                        help="a candidate coordination root; repeat for each root to compare")
+    jaudit.add_argument("--task", default="", help="restrict the report to one task id")
+    jaudit.add_argument("--strict", action="store_true",
+                        help="exit 1 unless the verdict is SINGLE")
+    jaudit.set_defaults(func=coord_join_audit)
     jindex = commands.add_parser("coord-journal-index",
                                  help="rebuild or search the workspace-scoped SQLite journal projection")
     jindex.add_argument("action", choices=("rebuild", "search", "status"))

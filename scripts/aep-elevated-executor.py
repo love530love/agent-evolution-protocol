@@ -235,12 +235,26 @@ def restore_target(coord_root: Path, agent: str) -> dict:
         out["status"] = "NO_PROFILE"
         return out
     try:
-        from agent_evolution_protocol.coordination import ui_fallback, uia3
+        from agent_evolution_protocol.coordination import ui_fallback
         profile = ui_fallback.load_profile(profile_path)
-        pids = uia3.pids_for_profile(profile)
     except Exception as exc:  # noqa: BLE001 - report, never raise, into a receipt
         out["status"] = "PROFILE_UNREADABLE"
         out["error"] = str(exc)
+        return out
+    try:
+        from agent_evolution_protocol.coordination import uia3
+        pids = uia3.pids_for_profile(profile)
+    except Exception as exc:  # noqa: BLE001
+        # The profile was fine; the resolver could not run.  Measured in CI on
+        # both ubuntu-latest and windows-latest: ``psutil`` lives in the
+        # ``windows`` extra, and the test job installs only ``.[test]``, so
+        # ``_pids_for`` raised ImportError.  Reporting that as
+        # PROFILE_UNREADABLE sends an operator to repair a file that is valid,
+        # which is worse than saying "this host cannot answer".
+        out["status"] = "RESOLVER_UNAVAILABLE"
+        out["error"] = str(exc)
+        out["remedy"] = ("install the `windows` extra (psutil) on this host, or "
+                         "resolve pids where the observer runs")
         return out
     out["pids"] = pids
     if not pids:

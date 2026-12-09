@@ -165,6 +165,44 @@ aep --coord-root <共享根> coord-digest --agent <你>  # 先读，别先写
 按提示恢复盘符/路径，或者重新声明。**不要**删掉 `.aep/join.json` 当作"解决了"——
 那只是把"明确知道丢了"换成"悄悄分裂"。
 
+### D. 已经有 agent 加到了错的根（要修回来）
+
+跨根**无法投递**：`coord-send` 只在同一个 `coord_root` 内工作。所以顺序只能是
+"先审计 → 再收敛根 → 最后才能通知人"，反过来一定失败。
+
+```powershell
+aep coord-join-audit --root <根A> --root <根B> --task <TASK>
+```
+
+只读，不写任何文件。输出：
+
+| 字段 | 含义 |
+| --- | --- |
+| `verdict` | `SINGLE`（无重复）/ `SPLIT`（同一 task id 在两个根都有 state）/ `NO_LAYOUT`（这些路径不是协作区） |
+| `duplicates[].recommend` | `KEEP <root>` + `reason`，或 `AMBIGUOUS` + `claimants` |
+| `unique_tasks` | 每个根独有的 task，用来判断哪些内容需要迁 |
+| `next` | 收敛步骤，**从不包含删除** |
+
+判定规则是机械的、可复算的：**有 claim 的根优先；都没有 claim 则取 `at` 最早的**；
+两个不同 agent 各自 claim 同一 task id ⇒ `AMBIGUOUS`，命令**不替你选**。
+
+收敛两步，都不删东西：
+
+```powershell
+# ① 让项目指向保留下来的根
+aep coord-join-declare --coord-root <KEEP 的根> --task <TASK> --actor <你> --note "<理由>" --apply
+
+# ② 把输掉的那份改名归档
+Rename-Item <输掉的根>\task_states\<TASK>.json "<TASK>.superseded.json"
+```
+
+`*.superseded.json` 会被审计和 `task_present` 忽略，改完再跑一次应该变 `SINGLE`。
+`--strict` 时非 `SINGLE` 退出 1，可以放进脚本。
+
+给"加错根"的 agent 的通知模板见
+`docs/coordination/REPLY_QODER_JOIN_FIX_20261209.zh-CN.md` 的【B】。
+注意：通知必须**在双方已经指向同一个根之后**才发得出去。
+
 ---
 
 ## 7. 反模式清单
@@ -175,6 +213,8 @@ aep --coord-root <共享根> coord-digest --agent <你>  # 先读，别先写
 - ❌ 用 `--coord-root` 硬顶，不声明。下一次一定忘，然后两台机器各建一个根。
 - ❌ 把 `.aep/join.json` 提交进仓库。它是机器本地事实。
 - ❌ 声明失败就手写 `.aep/join.json`。三道拒绝是防线，不是障碍。
+- ❌ 已经有两个根了就直接删其中一个。先 `coord-join-audit`，再改名成 `.superseded.json`。
+- ❌ 在根还没收敛时发通知。跨根投递不存在，消息只会消失。
 
 ---
 

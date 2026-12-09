@@ -4,10 +4,10 @@
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**115**
-- 风险分布：read-only 24、mutating 76、irreversible 15
-- 用途已记录：**53** / 115（未记录 62，只允许减少）
-- 清单摘要：`sha256:7023e09c2ca650d131dacf26ac702b73521ccfcc3e56650cddeb16d5f596c647`
+- 命令总数：**116**
+- 风险分布：read-only 24、mutating 77、irreversible 15
+- 用途已记录：**54** / 116（未记录 62，只允许减少）
+- 清单摘要：`sha256:ea60e795ade929f00f25babe98e08205e6e6a110bf9e0e290dc661fcfbba7fa4`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -89,6 +89,7 @@
 | `coord-governance` | mutating | `ACTION` | *未记录* |
 | `coord-guided-retry` | mutating | `--attempted-action --error` | *未记录* |
 | `coord-improvement` | mutating | `ACTION` | *未记录* |
+| `coord-join-audit` | mutating | `--root` | Find one task id living in two coordination roots. |
 | `coord-join-declare` | mutating | `--coord-root --actor --note` | Record which coordination root this project joins -- only if it is real. |
 | `coord-join-where` | mutating | `—` | Answer "where does this project join? |
 | `coord-joint-case` | mutating | `ACTION --task --submission` | *未记录* |

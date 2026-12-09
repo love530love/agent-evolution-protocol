@@ -32,7 +32,7 @@ from pathlib import Path
 
 __all__ = [
     "JOIN_FILE", "SCHEMA", "resolve", "declare", "read_declared",
-    "declared_root", "has_layout", "task_present",
+    "declared_root", "has_layout", "task_present", "audit",
 ]
 
 JOIN_FILE = Path(".aep") / "join.json"
@@ -305,3 +305,156 @@ def declare(workspace: Path, coord_root: Path, *, task: str = "", actor: str = "
     temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(temporary, path)
     return {"status": "DECLARED", "path": str(path), "record": record}
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _survey(root: Path) -> dict:
+    """Read one root's task states, claims and sessions.  Read-only."""
+    root = Path(root)
+    survey = {"coord_root": str(root), "exists": root.is_dir(),
+              "layout": has_layout(root), "tasks": {}, "claims": {},
+              "sessions": [], "errors": []}
+    if not survey["layout"]:
+        return survey
+    for path in sorted((root / "task_states").glob("*.json")):
+        if path.name.endswith(".superseded.json"):
+            continue
+        record = _read_json(path)
+        if record:
+            survey["tasks"][path.stem] = {
+                "owner": str(record.get("owner", "")),
+                "phase": str(record.get("phase", "")),
+                "at": str(record.get("at", "")),
+                "path": str(path),
+            }
+    for path in sorted((root / "claims").glob("*/owner.json")):
+        record = _read_json(path)
+        if record:
+            survey["claims"][path.parent.name] = {
+                "agent": str(record.get("agent", "")),
+                "expires_at": str(record.get("expires_at", "")),
+                "path": str(path),
+            }
+    for path in sorted((root / "sessions").glob("*.json")):
+        survey["sessions"].append(path.stem)
+    return survey
+
+
+def _recommend(task: str, surveys: list[dict]) -> dict:
+    """Say which copy is the original, or refuse to guess.
+
+    The rule is deliberately mechanical so the answer can be recomputed by
+    anyone: an existing claim outranks everything, then the earliest state.
+    Two different claim owners is never resolved here.
+    """
+    holders = [(s, s["claims"][task]) for s in surveys if task in s["claims"]]
+    owners = {claim["agent"] for _, claim in holders if claim["agent"]}
+    if len(owners) > 1:
+        return {"action": "AMBIGUOUS",
+                "reason": ("different agents hold a claim on this task id in "
+                           "different roots; a human must decide which is real"),
+                "claimants": sorted(owners)}
+    if holders:
+        keep = holders[0][0]
+        return {"action": "KEEP", "coord_root": keep["coord_root"],
+                "reason": ("only this root holds the claim"
+                           if len(holders) == 1 else
+                           "the same agent holds the claim in both roots"),
+                "claimed_by": sorted(owners)}
+    stamped = [(s, s["tasks"].get(task, {}).get("at", "")) for s in surveys]
+    known = [(s, at) for s, at in stamped if at]
+    if len(known) < len(stamped):
+        return {"action": "AMBIGUOUS",
+                "reason": "at least one copy has no timestamp; the original cannot be ordered"}
+    known.sort(key=lambda pair: pair[1])
+    if len(known) > 1 and known[0][1] == known[1][1]:
+        return {"action": "AMBIGUOUS",
+                "reason": "both copies carry the same timestamp"}
+    return {"action": "KEEP", "coord_root": known[0][0]["coord_root"],
+            "reason": "earliest task state is the original"}
+
+
+def audit(roots: list, task: str = "") -> dict:
+    """Find one task id living in more than one coordination root.
+
+    Read-only, and it never resolves an ambiguity: two roots that both look
+    authoritative is precisely the state a human has to see.  What it does add
+    is the *recomputation* -- claim first, then earliest timestamp -- so the
+    answer is not a matter of taste.
+
+    The convergence this supports is deliberately non-destructive: declare the
+    surviving root, then rename the losing state to ``*.superseded.json``
+    (which this module already ignores when surveying).  Nothing is deleted.
+    """
+    surveys = [_survey(root) for root in roots]
+    live = [s for s in surveys if s["layout"]]
+    everywhere: dict[str, list[dict]] = {}
+    for survey in live:
+        for name in survey["tasks"]:
+            everywhere.setdefault(name, []).append(survey)
+
+    duplicates = []
+    for name in sorted(everywhere):
+        holders = everywhere[name]
+        if len(holders) < 2:
+            continue
+        if task and name != task:
+            continue
+        duplicates.append({
+            "task": name,
+            "roots": [s["coord_root"] for s in holders],
+            "recommend": _recommend(name, holders),
+            "copies": [{"coord_root": s["coord_root"],
+                        "task_state": s["tasks"][name],
+                        "claim": s["claims"].get(name)} for s in holders],
+        })
+
+    if not live:
+        verdict = "NO_LAYOUT"
+    elif duplicates:
+        verdict = "SPLIT"
+    else:
+        verdict = "SINGLE"
+    if task and not duplicates and verdict == "SINGLE":
+        verdict = "SINGLE"
+
+    return {
+        "schema": "aep.join-audit-v1",
+        "verdict": verdict,
+        "task": task,
+        "roots": surveys,
+        "duplicates": duplicates,
+        "unique_tasks": {s["coord_root"]: sorted(set(s["tasks"]) - {d["task"] for d in duplicates})
+                         for s in live},
+        "next": _audit_next(verdict, duplicates),
+    }
+
+
+def _audit_next(verdict: str, duplicates: list[dict]) -> str:
+    if verdict == "NO_LAYOUT":
+        return ("none of these paths is a coordination root; check the paths before "
+                "concluding anything about who joined where")
+    if verdict == "SINGLE":
+        return "no task id lives in two roots; nothing to converge"
+    decided = [d for d in duplicates if d["recommend"]["action"] == "KEEP"]
+    undecided = [d for d in duplicates if d["recommend"]["action"] != "KEEP"]
+    parts = []
+    if decided:
+        first = decided[0]
+        parts.append(
+            f"declare the surviving root: aep coord-join-declare --coord-root "
+            f"{first['recommend']['coord_root']} --task {first['task']} "
+            f"--actor <you> --note '<why>' --apply")
+        parts.append(
+            "then rename the losing copy to <task>.superseded.json -- do not delete it")
+    if undecided:
+        parts.append(f"{len(undecided)} task id(s) need a human decision; this command "
+                     f"will not pick one")
+    return "; ".join(parts)

@@ -15,10 +15,15 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts" / "aep-elevated-executor.py"
+
+# Patched by the restore tests.  Imported here, not read off the executor
+# module, because ``restore_target`` imports it lazily inside the function.
+from agent_evolution_protocol.coordination import uia3
 
 
 def _module():
@@ -203,11 +208,23 @@ class WindowRestoreTests(unittest.TestCase):
         self.root = Path(self._tmp.name)
 
     def test_a_pid_without_windows_is_an_empty_answer_not_an_error(self):
+        if os.name != "nt":
+            self.skipTest("'no windows for this pid' is a Windows-only statement")
         result = EXECUTOR.restore_window(0)
         self.assertEqual(result["restored"], 0)
         self.assertEqual(result["still_iconic"], 0)
         self.assertEqual(result["windows"], [])
         self.assertNotIn("error", result)
+
+    def test_off_windows_the_restore_says_it_cannot_run(self):
+        # The mirror of the test above: off Windows there is no "no windows for
+        # this pid", there is only "this is not a Windows host".  Saying so is
+        # the honest answer; returning zeros would read as a successful restore.
+        if os.name == "nt":
+            self.skipTest("this assertion is about the non-Windows path")
+        result = EXECUTOR.restore_window(0)
+        self.assertEqual(result["error"], "NOT_WINDOWS")
+        self.assertEqual(result["restored"], 0)
 
     def test_every_result_carries_the_verification_counter(self):
         # "restored" without "still_iconic" is how the 15:2x run claimed success
@@ -256,19 +273,49 @@ class WindowRestoreTests(unittest.TestCase):
         self.assertEqual(result["restored"], 0)
 
     def test_a_profile_that_matches_no_process_is_not_a_restore(self):
+        # The resolver is patched on purpose.  What this test is about is the
+        # branch "profile is valid, no pid matches", not "this host happens to
+        # have psutil installed" -- CI installs only ``.[test]``, so psutil is
+        # absent there and the real resolver would raise before reaching it.
         self._write_profile("ghost", {
             "agent": "ghost",
             "process": "aep-no-such-process-12345.exe",
             "title": "Ghost",
-            "exe": r"C:\Windows\System32\aep-no-such-process-12345.exe",
+            # Platform-neutral on purpose: an absolute Windows path is not
+            # absolute on POSIX, and this test must mean the same thing on both.
+            "exe": str(self.root / "aep-no-such-process-12345.exe"),
             "session_marker": "ghost-session",
             "model_marker": "ghost-model",
             "transport": "uia",
         })
-        result = EXECUTOR.restore_target(self.root, "ghost")
+        with mock.patch.object(uia3, "pids_for_profile", return_value=[]):
+            result = EXECUTOR.restore_target(self.root, "ghost")
         self.assertEqual(result["status"], "NO_PROCESS")
         self.assertEqual(result["restored"], 0)
         self.assertEqual(result["pids"], [])
+
+    def test_a_resolver_that_cannot_run_is_not_a_broken_profile(self):
+        # Measured in CI on both ubuntu-latest and windows-latest: ``psutil`` is
+        # in the ``windows`` extra, the test job installs only ``.[test]``, and
+        # ``_pids_for`` raised ImportError.  Folding that into
+        # PROFILE_UNREADABLE points an operator at a file that is perfectly
+        # valid, so the two facts must stay distinguishable.
+        self._write_profile("ghost", {
+            "agent": "ghost",
+            "process": "aep-no-such-process-12345.exe",
+            "title": "Ghost",
+            "exe": str(self.root / "aep-no-such-process-12345.exe"),
+            "session_marker": "ghost-session",
+            "model_marker": "ghost-model",
+            "transport": "uia",
+        })
+        with mock.patch.object(uia3, "pids_for_profile",
+                               side_effect=ImportError("No module named 'psutil'")):
+            result = EXECUTOR.restore_target(self.root, "ghost")
+        self.assertEqual(result["status"], "RESOLVER_UNAVAILABLE")
+        self.assertIn("psutil", result["error"])
+        self.assertIn("windows", result["remedy"])
+        self.assertEqual(result["restored"], 0)
 
     @unittest.skipUnless(os.name == "nt", "window handles are a Windows question")
     def test_the_cli_refuses_to_restore_from_a_normal_token(self):

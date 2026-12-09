@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 15,
-    "mutating": 76,
+    "mutating": 77,
     "read-only": 24
   },
   "commands": [
@@ -3524,6 +3524,44 @@
       ],
       "documented": false,
       "name": "coord-improvement",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "root",
+          "flags": [
+            "--root"
+          ],
+          "help": "a candidate coordination root; repeat for each root to compare",
+          "kind": "option",
+          "required": true
+        },
+        {
+          "default": "",
+          "dest": "task",
+          "flags": [
+            "--task"
+          ],
+          "help": "restrict the report to one task id",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "strict",
+          "flags": [
+            "--strict"
+          ],
+          "help": "exit 1 unless the verdict is SINGLE",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-join-audit",
+      "purpose": "Find one task id living in two coordination roots.",
       "risk": "mutating"
     },
     {
@@ -7492,9 +7530,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 115,
-  "digest": "sha256:7023e09c2ca650d131dacf26ac702b73521ccfcc3e56650cddeb16d5f596c647",
-  "documented": 53,
+  "count": 116,
+  "digest": "sha256:ea60e795ade929f00f25babe98e08205e6e6a110bf9e0e290dc661fcfbba7fa4",
+  "documented": 54,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {
