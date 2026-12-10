@@ -23,6 +23,15 @@ import time
 from typing import Any, Callable
 from uuid import uuid4
 
+from . import process_census
+
+#: Census-visible identity of the resident service this guard starts.  The
+#: nonce is the role name, not a random id, because the *guard* has to be able
+#: to renew the claim from a later ``ensure()`` call without remembering a value.
+OWNER_AGENT = "aep"
+OWNER_TASK = "agentd"
+OWNER_NONCE = OWNER_TASK
+
 SCHEMA = "aep-agentd-guard-v1"
 DEFAULT_PORT = 8791
 STALE_AFTER = 180.0
@@ -108,12 +117,25 @@ def _default_spawn(root: Path) -> Any:
         existing = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = os.pathsep.join(
             [part for part in (str(repo / "src"), existing) if part])
+    nonce = OWNER_NONCE
     command = [sys.executable, "-m", "agent_evolution_protocol.coordination.agentd",
                "--coord-root", str(root)]
+    # ``agentd.main`` accepts this flag purely so the stamp is not a fatal
+    # unknown argument; the census is the only reader.
+    command = process_census.stamped(command, OWNER_AGENT, task=OWNER_TASK, nonce=nonce)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    return subprocess.Popen(command, shell=False, creationflags=flags, env=env,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+    process = subprocess.Popen(command, shell=False, creationflags=flags, env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+    try:
+        process_census.write_lease(root, agent=OWNER_AGENT, task=OWNER_TASK,
+                                   nonce=nonce, pid=getattr(process, "pid", None))
+    except OSError:
+        # A read-only coordination root must not turn a working service into a
+        # failed start; the process is still correctly stamped, and the census
+        # will report ATTRIBUTED_NO_LEASE rather than guessing.
+        pass
+    return process
 
 
 def status(root: Path, *, stale_after: float = STALE_AFTER,
@@ -133,6 +155,25 @@ def status(root: Path, *, stale_after: float = STALE_AFTER,
             "restarts_in_window": _recent_restarts(root / "agentd" / "restarts.jsonl")}
 
 
+def _renew_lease(root: Path, *, fresh: bool) -> None:
+    """Renew the claim only while the service it names is actually alive.
+
+    The lease is the *owner's* assertion, never the child's self-report.  That
+    asymmetry is the whole point: the moment this guard stops renewing, a
+    surviving stamped agentd turns into a ``REAP_CANDIDATE`` instead of quietly
+    looking healthy forever.  A self-renewing child could never be an orphan.
+    """
+    if not fresh:
+        return
+    try:
+        process_census.ensure_lease(root, agent=OWNER_AGENT, task=OWNER_TASK,
+                                    nonce=OWNER_NONCE)
+    except OSError:
+        # An unwritable coordination root degrades the census to
+        # ATTRIBUTED_NO_LEASE; it must not stop the service from running.
+        pass
+
+
 def ensure(root: Path, *, spawn: Spawn | None = None, stale_after: float = STALE_AFTER,
            port: int = DEFAULT_PORT, enabled: bool = True,
            budget: int = BUDGET, grace: float = GRACE_SECONDS) -> dict:
@@ -142,6 +183,7 @@ def ensure(root: Path, *, spawn: Spawn | None = None, stale_after: float = STALE
     if not enabled:
         return {"schema": SCHEMA, "status": "DISABLED"}
     current = status(root, stale_after=stale_after, port=port)
+    _renew_lease(root, fresh=bool(current["fresh"]))
     if current["serving"]:
         return {"schema": SCHEMA, "status": "ALIVE", **current}
     if current["port_open"]:

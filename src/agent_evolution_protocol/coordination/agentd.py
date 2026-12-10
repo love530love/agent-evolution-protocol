@@ -37,7 +37,7 @@ import threading
 from urllib.parse import parse_qs, urlparse
 
 from . import (ack_protocol, commander, commander_base, delivery_preflight, presence,
-               session_readiness)
+               process_census, session_readiness)
 from . import transcript_bus as bus
 
 SCHEMA = "aep-agentd-v1"
@@ -582,6 +582,7 @@ def main(argv=None) -> int:
     parser.add_argument("--token", default="", help="shared token; default reads/creates agentd/token.txt")
     parser.add_argument("--bind", default=DEFAULT_BIND)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    process_census.add_owner_argument(parser)
     args = parser.parse_args(argv)
     result = serve(args.coord_root, apply=args.apply, token=args.token,
                    bind=args.bind, port=args.port)

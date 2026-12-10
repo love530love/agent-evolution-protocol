@@ -25,6 +25,7 @@ from uuid import uuid4
 from agent_evolution_protocol.coordination import client_registry as registry
 from agent_evolution_protocol.coordination import desktop_providers
 from agent_evolution_protocol.coordination import dispatch_contract
+from agent_evolution_protocol.coordination import dispatch_depth
 from agent_evolution_protocol.coordination import dispatch_gate
 from agent_evolution_protocol.coordination import overlay_audit
 from agent_evolution_protocol.coordination import workspace_identity
@@ -155,6 +156,11 @@ def submit_order(root: Path, *, target: str, task: str, text: str, sender: str,
         preconditions = [item.strip() for item in preconditions]
     order_id = now().replace(":", "").replace(".", "").replace("+", "") + "-" + uuid4().hex[:8]
     event = event_id or ("EVT-" + uuid4().hex[:10].upper())
+    # Refuse before anything is written.  A chain that is allowed to grow is
+    # allowed to grow one more hop, so the only useful place to stop it is here.
+    depth = dispatch_depth.check(root, sender)
+    if not depth["allowed"]:
+        raise dispatch_depth.DispatchDepthExceeded(depth["reason"])
     # A generic instruction such as "include AEP-ACK" is not an event
     # acknowledgement.  Only skip augmentation when this exact event id is
     # already present; otherwise the dispatch contract cannot prove that a
@@ -186,6 +192,9 @@ def submit_order(root: Path, *, target: str, task: str, text: str, sender: str,
         "attempts": [], "ack": None,
         "candidates": _parse_candidates(candidates), "children": [], "parent": None,
         "dispatch": dispatch,
+        # Recorded on the order itself, so the *receiver's* next dispatch can be
+        # checked without trusting its environment or its self-report.
+        "dispatch_depth": depth["next_depth"],
     }
     if event not in body:
         raise ValueError("event id must appear in the message so read-back can verify it")

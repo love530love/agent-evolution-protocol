@@ -35,6 +35,7 @@ from agent_evolution_protocol.coordination import desktop_health
 from agent_evolution_protocol.coordination import overlay_audit
 from agent_evolution_protocol.coordination import dispatch_contract
 from agent_evolution_protocol.coordination import dispatch_gate
+from agent_evolution_protocol.coordination import target_cooldown
 from agent_evolution_protocol.coordination import agent_mcp_registry
 from agent_evolution_protocol.coordination import ack_protocol
 from agent_evolution_protocol.coordination import instruction_revision
@@ -849,6 +850,15 @@ def tick(root: Path, *, perceive_first: bool = True) -> dict:
     perceived = perceive(root) if perceive_first else {"skipped": True}
     acks = check_acks(root)
     dispatched = []
+    held = []
+    cooling: dict[str, dict] = {}
+
+    def cooldown_for(target: str) -> dict:
+        """One ledger read per target per tick, not one per order."""
+        if target not in cooling:
+            cooling[target] = target_cooldown.status(root, target)
+        return cooling[target]
+
     for order in _orders(root):
         # ABANDONED is skipped for the same reason AGENT_ACK is: a person has
         # already ended this order's life, so expiry and ceasefire have nothing
@@ -871,6 +881,18 @@ def tick(root: Path, *, perceive_first: bool = True) -> dict:
             _record_attempt(root, order, state="CEASED",
                             note=f"ceasefire after {CEASE_AFTER_FAILURES} failed attempts; fix the cause before resuming")
             continue
+        # A target that has been failing lately is not scheduled again for a
+        # while, no matter which order is asking.  Per-order backoff cannot see
+        # this: five orders each within their own budget are still a storm.
+        if order.get("state") in ("DEPOSITED", "DEFERRED"):
+            cooling_down = cooldown_for(str(order.get("target", "")))
+            if cooling_down["active"]:
+                held.append({"order": order["id"], "target": order["target"],
+                             "state": order.get("state"), "held_by": "COOLDOWN",
+                             "seconds_remaining": cooling_down["seconds_remaining"],
+                             "until": cooling_down["until"],
+                             "failures": cooling_down["failures"]})
+                continue
         # Only a fresh deposit is safe to dispatch. WINDOW_FOUND may have
         # reached the composer before a crash; DEFERRED needs a new preflight.
         if order.get("state") != "DEPOSITED":
@@ -903,7 +925,7 @@ def tick(root: Path, *, perceive_first: bool = True) -> dict:
         if child:
             reinforced.append({"parent": order["id"], "child": child["id"], "target": child["target"]})
     return {"at": now(), "perceived": perceived, "acks": acks,
-            "dispatched": dispatched, "reinforced": reinforced}
+            "dispatched": dispatched, "reinforced": reinforced, "held": held}
 
 
 def resume_deferred(root: Path, *, order_id: str) -> dict:

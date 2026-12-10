@@ -69,7 +69,11 @@ from agent_evolution_protocol.coordination import improvement_policy
 from agent_evolution_protocol.coordination import improvement_acceptance
 from agent_evolution_protocol.coordination import improvement_dispatch
 from agent_evolution_protocol.coordination import client_registry
+from agent_evolution_protocol.coordination import dispatch_depth
 from agent_evolution_protocol.coordination import dispatch_gate
+from agent_evolution_protocol.coordination import target_cooldown
+from agent_evolution_protocol.coordination import process_census
+from agent_evolution_protocol.coordination import acp_probe
 from agent_evolution_protocol.coordination import session_fingerprint
 from agent_evolution_protocol.coordination import ack_protocol
 from agent_evolution_protocol.coordination import transcript_bus
@@ -3928,6 +3932,73 @@ def coord_join_audit(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def coord_dispatch_depth(args: argparse.Namespace) -> None:
+    """Report how far an agent sits from a human, and whether it may dispatch.
+
+    Read-only.  The number is derived from the order ledger, not from the
+    agent's own environment, because a chat window does not inherit one -- an
+    agent cannot shed its depth by starting a fresh process, and it cannot
+    claim a smaller one either.
+    """
+    result = dispatch_depth.check(coord_root(args), args.agent)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.strict and not result["allowed"]:
+        raise SystemExit(1)
+
+
+def coord_target_cooldown(args: argparse.Namespace) -> None:
+    """Why is the scheduler not sending to this agent? Read-only.
+
+    ``tick`` reports held orders, but a held order is the symptom.  This names
+    the failures that caused it, so an operator can fix the cause instead of
+    waiting out the timer.
+    """
+    result = target_cooldown.status(coord_root(args), args.agent)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.strict and result["active"]:
+        raise SystemExit(1)
+
+
+def coord_proc_census(args: argparse.Namespace) -> None:
+    """Which live processes can AEP prove are its own? Read-only, never kills.
+
+    Process name is not evidence: this project runs ``python.exe`` and so does
+    everything else on the machine.  The only proof is the argv stamp AEP
+    appends at spawn time plus a lease that a *parent* keeps renewing, so a
+    survivor whose owner stopped renewing stands out instead of blending in.
+    """
+    result = process_census.census(coord_root(args), limit=args.limit,
+                                   verdict=args.verdict)
+    if not args.all:
+        result["processes"] = [row for row in result["processes"]
+                               if row["verdict"] != process_census.FOREIGN]
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.strict and result["reap_candidates"]:
+        raise SystemExit(1)
+
+
+def coord_acp_probe(args: argparse.Namespace) -> None:
+    """Does this program speak ACP, and can we prove it? Read-only apart from a
+    short-lived child process that is stopped before this returns.
+
+    A ``READY`` here is a handshake, never a delivery: no prompt is sent, so
+    nothing reaches the agent's conversation.  Treating a handshake as evidence
+    of delivery is the exact confusion ``coord-delivery-status`` refuses.
+    """
+    command = list(args.command)
+    # ``REMAINDER`` keeps the ``--`` separator; it is a shell convention, not
+    # part of the agent's command line.
+    while command and command[0] == "--":
+        command.pop(0)
+    if not command:
+        raise ProtocolError("coord-acp-probe needs a command after --")
+    result = acp_probe.handshake(command, cwd=args.cwd, timeout=args.timeout,
+                                open_session=not args.initialize_only)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.strict and result["status"] != acp_probe.READY:
+        raise SystemExit(1)
+
+
 def coord_journal_index(args: argparse.Namespace) -> None:
     """Rebuild and query a workspace-scoped journal SQLite projection."""
     from agent_evolution_protocol.coordination import journal_projection
@@ -4855,6 +4926,48 @@ def build_parser() -> argparse.ArgumentParser:
     jwhere.add_argument("--strict", action="store_true",
                         help="exit 1 unless the verdict is READY")
     jwhere.set_defaults(func=coord_join_where)
+    ddepth = commands.add_parser(
+        "coord-dispatch-depth",
+        help="how far is this agent from a human, and may it dispatch again? read-only")
+    ddepth.add_argument("--agent", required=True, help="agent name to evaluate")
+    ddepth.add_argument("--strict", action="store_true",
+                        help="exit 1 when this agent may not dispatch")
+    ddepth.set_defaults(func=coord_dispatch_depth)
+    dcool = commands.add_parser(
+        "coord-target-cooldown",
+        help="is this agent cooling down after failures, and why? read-only")
+    dcool.add_argument("--agent", required=True, help="agent name to evaluate")
+    dcool.add_argument("--strict", action="store_true",
+                       help="exit 1 when the agent is currently cooling down")
+    dcool.set_defaults(func=coord_target_cooldown)
+    dcensus = commands.add_parser(
+        "coord-proc-census",
+        help="which live processes can AEP prove are its own? read-only, never kills")
+    dcensus.add_argument("--all", action="store_true",
+                         help="include FOREIGN rows; the default shows only AEP-relevant ones")
+    dcensus.add_argument("--limit", type=int, default=None,
+                         help="stop after this many classified processes")
+    dcensus.add_argument("--verdict", default=None,
+                         choices=["KEEP", "REAP_CANDIDATE", "ATTRIBUTED_NO_LEASE",
+                                  "REDUNDANT_SUSPECT", "UNATTRIBUTED", "FOREIGN"],
+                         help="show only this verdict")
+    dcensus.add_argument("--strict", action="store_true",
+                         help="exit 1 when any REAP_CANDIDATE exists")
+    dcensus.set_defaults(func=coord_proc_census)
+    dacp = commands.add_parser(
+        "coord-acp-probe",
+        help="does this program speak ACP over stdio? read-only, sends no prompt")
+    dacp.add_argument("command", nargs=argparse.REMAINDER,
+                      help="the agent command, e.g. -- qoder --acp")
+    dacp.add_argument("--cwd", type=Path, default=None,
+                      help="session working directory (defaults to the current one)")
+    dacp.add_argument("--timeout", type=float, default=20.0,
+                      help="seconds to wait for each response")
+    dacp.add_argument("--initialize-only", action="store_true",
+                      help="stop after initialize; do not ask for a session")
+    dacp.add_argument("--strict", action="store_true",
+                      help="exit 1 unless the probe reaches READY")
+    dacp.set_defaults(func=coord_acp_probe)
     jdeclare = commands.add_parser(
         "coord-join-declare",
         help="declare which coordination root this project joins (refuses roots that are not real)")

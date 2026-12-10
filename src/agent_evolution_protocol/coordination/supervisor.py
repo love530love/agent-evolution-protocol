@@ -17,7 +17,7 @@ import sys
 import time
 from typing import Iterator, TextIO
 
-from . import agentd_guard, commander, process_identity, unattended_queue
+from . import agentd_guard, commander, process_census, process_identity, unattended_queue
 from .foundation import write_json_atomic
 
 
@@ -216,6 +216,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="run at most one coord-unattended task when a tick dispatched nothing")
     parser.add_argument("--no-agentd-guard", action="store_true",
                         help="do not keep the agentd service alive from this host")
+    # The Guardian appends this token so a later census can prove the process is
+    # AEP's.  Accepting it is what keeps the stamp from being a fatal unknown
+    # flag; the value itself is evidence for observers, not configuration.
+    process_census.add_owner_argument(parser)
     args = parser.parse_args(argv)
     try:
         return watch(args.coord_root, interval_seconds=args.interval_seconds,

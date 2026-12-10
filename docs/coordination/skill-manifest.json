@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 15,
-    "mutating": 77,
+    "mutating": 81,
     "read-only": 24
   },
   "commands": [
@@ -253,6 +253,63 @@
       ],
       "documented": false,
       "name": "coord-ack-topic",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "command",
+          "flags": [],
+          "help": "the agent command, e.g. -- qoder --acp",
+          "kind": "positional",
+          "nargs": "...",
+          "required": true
+        },
+        {
+          "dest": "cwd",
+          "flags": [
+            "--cwd"
+          ],
+          "help": "session working directory (defaults to the current one)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 20.0,
+          "dest": "timeout",
+          "flags": [
+            "--timeout"
+          ],
+          "help": "seconds to wait for each response",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "initialize_only",
+          "flags": [
+            "--initialize-only"
+          ],
+          "help": "stop after initialize; do not ask for a session",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "strict",
+          "flags": [
+            "--strict"
+          ],
+          "help": "exit 1 unless the probe reaches READY",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-acp-probe",
+      "purpose": "Does this program speak ACP, and can we prove it?",
       "risk": "mutating"
     },
     {
@@ -3205,6 +3262,34 @@
     {
       "arguments": [
         {
+          "dest": "agent",
+          "flags": [
+            "--agent"
+          ],
+          "help": "agent name to evaluate",
+          "kind": "option",
+          "required": true
+        },
+        {
+          "default": false,
+          "dest": "strict",
+          "flags": [
+            "--strict"
+          ],
+          "help": "exit 1 when this agent may not dispatch",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-dispatch-depth",
+      "purpose": "Report how far an agent sits from a human, and whether it may dispatch.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
           "choices": [
             "evaluate",
             "propose"
@@ -4417,6 +4502,62 @@
     {
       "arguments": [
         {
+          "default": false,
+          "dest": "all",
+          "flags": [
+            "--all"
+          ],
+          "help": "include FOREIGN rows; the default shows only AEP-relevant ones",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "dest": "limit",
+          "flags": [
+            "--limit"
+          ],
+          "help": "stop after this many classified processes",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "choices": [
+            "ATTRIBUTED_NO_LEASE",
+            "FOREIGN",
+            "KEEP",
+            "REAP_CANDIDATE",
+            "REDUNDANT_SUSPECT",
+            "UNATTRIBUTED"
+          ],
+          "dest": "verdict",
+          "flags": [
+            "--verdict"
+          ],
+          "help": "show only this verdict",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "strict",
+          "flags": [
+            "--strict"
+          ],
+          "help": "exit 1 when any REAP_CANDIDATE exists",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-proc-census",
+      "purpose": "Which live processes can AEP prove are its own?",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
           "dest": "pid",
           "flags": [
             "--pid"
@@ -5117,6 +5258,34 @@
       "documented": false,
       "name": "coord-status",
       "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "agent",
+          "flags": [
+            "--agent"
+          ],
+          "help": "agent name to evaluate",
+          "kind": "option",
+          "required": true
+        },
+        {
+          "default": false,
+          "dest": "strict",
+          "flags": [
+            "--strict"
+          ],
+          "help": "exit 1 when the agent is currently cooling down",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-target-cooldown",
+      "purpose": "Why is the scheduler not sending to this agent?",
+      "risk": "mutating"
     },
     {
       "arguments": [
@@ -7530,9 +7699,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 116,
-  "digest": "sha256:ea60e795ade929f00f25babe98e08205e6e6a110bf9e0e290dc661fcfbba7fa4",
-  "documented": 54,
+  "count": 120,
+  "digest": "sha256:b88ca2d7926b2089f9554c81659922e5564487c44dc6cca9f891cbb0d33025a5",
+  "documented": 58,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

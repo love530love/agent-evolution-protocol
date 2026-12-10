@@ -60,6 +60,12 @@ def main() -> None:
     parser.add_argument("--profile", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=30)
     parser.add_argument("--job", default="", help="parent-owned AEPProbe job; internal use only")
+    # Executed as a file by an optional SDK interpreter, so the sibling module
+    # directory is the only reliable import root -- the same reasoning as
+    # ``_join_parent_job`` above.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import process_census
+    process_census.add_owner_argument(parser)
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
     job = None

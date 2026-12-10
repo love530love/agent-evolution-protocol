@@ -34,7 +34,7 @@ import time
 from typing import Any, Callable, Iterator, Protocol
 from uuid import uuid4
 
-from . import process_identity
+from . import process_census, process_identity
 from .foundation import read_json, write_json_atomic
 from ..isotime import parse_iso_or_none
 
@@ -226,8 +226,15 @@ def _child_environment() -> dict[str, str]:
     return environment
 
 
+#: The census needs a name it can print; this host is AEP infrastructure rather
+#: than a registered agent, so it says exactly that.
+OWNER_AGENT = "aep"
+OWNER_TASK = "resident"
+
+
 def _child_command(root: Path, *, interval_seconds: float, observe_only: bool,
-                   no_perceive: bool, local_queue: bool = False) -> list[str]:
+                   no_perceive: bool, local_queue: bool = False,
+                   nonce: str = "") -> list[str]:
     command = [_child_interpreter(), "-m", "agent_evolution_protocol.coordination.supervisor",
                "--coord-root", str(Path(root).resolve()),
                "--interval-seconds", str(max(1.0, interval_seconds)),
@@ -238,6 +245,11 @@ def _child_command(root: Path, *, interval_seconds: float, observe_only: bool,
         command.append("--no-perceive")
     if local_queue:
         command.append("--local-queue")
+    if nonce:
+        # Appended last and always as one ``--flag=value`` token: a command line
+        # has to survive re-parenting, so the evidence cannot live in an
+        # inherited environment variable that a GUI session would never see.
+        command = process_census.stamped(command, OWNER_AGENT, task=OWNER_TASK, nonce=nonce)
     return command
 
 
@@ -413,7 +425,8 @@ def watch(root: Path, *, interval_seconds: float = 5.0, stale_after_seconds: flo
                         command = _child_command(root, interval_seconds=interval_seconds,
                                                  observe_only=observe_only,
                                                  no_perceive=no_perceive,
-                                                 local_queue=local_queue)
+                                                 local_queue=local_queue,
+                                                 nonce=run_id)
                         # The first child is bootstrap, not a recovery.  Only
                         # subsequent starts consume the persisted restart budget.
                         if has_attempted:
@@ -450,6 +463,12 @@ def watch(root: Path, *, interval_seconds: float = 5.0, stale_after_seconds: flo
                             child_started_at = now.isoformat()
                             startup_deadline = now + timedelta(seconds=startup_grace_seconds)
                             status, reason = "WORKER_STARTED", ""
+                            # Claim the nonce only after the pid exists: a lease
+                            # written for a failed launch would advertise a live
+                            # owner that never existed.
+                            process_census.write_lease(
+                                root, agent=OWNER_AGENT, task=OWNER_TASK, nonce=run_id,
+                                pid=getattr(candidate, "pid", None))
                 else:
                     code = child.poll()
                     if code is not None:
@@ -464,6 +483,11 @@ def watch(root: Path, *, interval_seconds: float = 5.0, stale_after_seconds: flo
                         startup_deadline = None
                     else:
                         assert startup_deadline is not None
+                        # Half-life renewal: the claim stays continuously true
+                        # without a file write on every five-second tick.
+                        process_census.ensure_lease(
+                            root, agent=OWNER_AGENT, task=OWNER_TASK, nonce=run_id,
+                            pid=getattr(child, "pid", None), now=now)
                         status, reason = _read_child_heartbeat(
                             root, child=child, now=now,
                             stale_after_seconds=stale_after_seconds,
@@ -504,6 +528,9 @@ def watch(root: Path, *, interval_seconds: float = 5.0, stale_after_seconds: flo
             finally:
                 if job is not None:
                     job.close()
+                # A claim outliving its owner is exactly the false evidence this
+                # module exists to prevent: drop it before the Job handle goes.
+                process_census.release_lease(root, run_id)
 
 
 def main(argv: list[str] | None = None) -> int:

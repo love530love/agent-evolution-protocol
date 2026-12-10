@@ -11,7 +11,11 @@ import subprocess
 import time
 from uuid import uuid4
 
-from agent_evolution_protocol.coordination import client_registry
+from agent_evolution_protocol.coordination import client_registry, process_census
+
+#: Census-visible identity of the bounded probe worker spawned below.
+OWNER_AGENT = "aep"
+OWNER_TASK = "desktopprobe"
 
 NAME = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 OPERATIONS = {"windows", "snapshot", "read", "locate", "type", "click", "keys", "select", "screenshot", "clipboard", "wait"}
@@ -100,7 +104,8 @@ def _run_json(argv: list[str], *, timeout: int) -> dict:
     return payload
 
 
-def _run_probe_worker(profile: dict, profile_path: Path, *, timeout: int) -> tuple[subprocess.CompletedProcess, dict]:
+def _run_probe_worker(profile: dict, profile_path: Path, *, timeout: int,
+                      root: Path | None = None) -> tuple[subprocess.CompletedProcess, dict]:
     """Run one MCP discovery worker with a bounded, owned process tree.
 
     A normal stdio lifecycle is one client -> one server process, so this is
@@ -109,9 +114,22 @@ def _run_probe_worker(profile: dict, profile_path: Path, *, timeout: int) -> tup
     timeout therefore terminates only that probe's worker/server descendants;
     it never matches or kills another client application's Python/Node/MCP
     process by name.
+
+    The worker also carries an argv stamp.  The Job is the containment and the
+    stamp is the *identity*: if containment ever fails, the leak is at least
+    attributable instead of being one more anonymous interpreter.
     """
+    nonce = uuid4().hex
     command = [profile["sdk_python"], str(Path(__file__).with_name("desktop_mcp_worker.py")),
                "--profile", str(profile_path.resolve()), "--timeout", str(timeout)]
+    command = process_census.stamped(command, OWNER_AGENT, task=OWNER_TASK, nonce=nonce)
+    lease_root = root
+    if lease_root is not None:
+        try:
+            process_census.write_lease(lease_root, agent=OWNER_AGENT, task=OWNER_TASK,
+                                       nonce=nonce, ttl_seconds=timeout + 120)
+        except OSError:
+            lease_root = None
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     if os.name != "nt":
         try:
@@ -171,6 +189,10 @@ def _run_probe_worker(profile: dict, profile_path: Path, *, timeout: int) -> tup
                 job.close()
             except OSError:
                 pass
+            if lease_root is not None:
+                # Released only after the tree is verified stopped below; a
+                # claim that outlives its process would read as a live owner.
+                process_census.release_lease(lease_root, nonce)
         try:
             remaining = Job.open(job_name)
             if remaining is None:
@@ -513,7 +535,7 @@ def probe(root: Path, name: str, *, timeout: int = 30) -> dict:
               "profile_sha256": _digest(profile), "status": "PROBE_FAILED", "tools": [],
               "desktop_input_performed": False, "delivery_verified": False}
     try:
-        run, containment = _run_probe_worker(profile, path, timeout=timeout)
+        run, containment = _run_probe_worker(profile, path, timeout=timeout, root=root)
         result["containment"] = containment
         if containment.get("timed_out"):
             result["error"] = "PROCESS_TIMEOUT: contained probe worker exceeded its deadline"

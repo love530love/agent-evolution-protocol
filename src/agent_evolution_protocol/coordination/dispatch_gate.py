@@ -38,6 +38,8 @@ from hashlib import sha256
 import re
 from typing import Any
 
+from agent_evolution_protocol.coordination import dispatch_depth
+
 SCHEMA = "aep-dispatch-gate-v1"
 #: Must stay identical to ``commander.ACK_TOKEN``: the gate exists to prove the
 #: acknowledgement instruction is in the message, so it has to look for the same
@@ -302,6 +304,26 @@ def check(order: dict[str, Any], *, profile: dict[str, Any] | None = None,
         note("not_expired", True, "order carries no expiry", checked=False)
     else:
         note("not_expired", now <= expires, f"expires {expires.isoformat()}")
+
+    # 5. The dispatch chain has a budget.
+    # ``submit_order`` already refused to queue a deeper hop, so this catches the
+    # other way a depth can appear: an order file edited by hand, or written by a
+    # build that predates the budget and then re-sent.
+    recorded_depth = order.get("dispatch_depth")
+    cap = dispatch_depth.limit()
+    if recorded_depth is None:
+        note("dispatch_depth_within_limit", True,
+             "order carries no depth; it predates the budget or was written by "
+             "hand, so the chain it belongs to cannot be checked", checked=False)
+    else:
+        try:
+            value = int(recorded_depth)
+        except (TypeError, ValueError):
+            note("dispatch_depth_within_limit", False,
+                 f"dispatch_depth is not an integer: {recorded_depth!r}")
+        else:
+            note("dispatch_depth_within_limit", value <= cap,
+                 f"order puts the receiver at depth {value} of a budget of {cap}")
 
     blocking = [item for item in checks
                 if item["severity"] == "block" and not item["ok"]]
