@@ -79,10 +79,70 @@ def select_resource_type(intent: str) -> dict:
     return {"kind": "task-write", "lease_type": "TASK_WRITE_LEASE", "additional_lease_types": [], "required_fields": ["resource"], "note": "Use a shared canonical resource key; reserve and reconcile external operations separately."}
 
 
+def memory_windows(events: list[dict], *, task: str = "", episodes: int = 15,
+                   frames: int = 120, force_after: int = 120) -> dict:
+    """Split the ledger into a sliding episode window and a sawtooth frame window.
+
+    The shape is borrowed from Lumine2's SASH (Sliding-And-Sawtooth Hybrid)
+    context management, and the problem is the same one: a fixed budget cannot
+    hold an unbounded run, and the agent cannot pause to take notes.  SASH keeps
+    up to 15 *episodes* (a step where the model stopped to think) above a
+    sawtooth window of the last 120 *frames* (200 ms each), and every new
+    episode resets the sawtooth.
+
+    The mapping, and where it deliberately differs:
+
+    * upper window = the last ``episodes`` ``CHECKPOINT_WRITTEN`` events.
+      A checkpoint is AEP's "step where the agent stopped to think".
+    * lower window = the events after the newest checkpoint, capped at
+      ``frames``.  A checkpoint resets it, exactly like the sawtooth.
+    * **The ledger is append-only, so nothing is deleted.** "Resetting" here
+      means the router stops *re-presenting* events that a checkpoint already
+      summarised; ``compressed`` counts them so the reduction is visible rather
+      than silent.  That is the one place this cannot copy SASH literally.
+    * ``frames`` counts events, not milliseconds.  AEP has no fixed tick, so
+      the number is shape, not timing -- do not read 120 as "24 seconds".
+    * ``force_after`` mirrors the forced-thought rule: if this many events have
+      accumulated without a checkpoint, the caller is told to write one.
+
+    Before this existed, ``analyze_route_state`` kept ``checkpoints[-3:]`` and
+    read the whole ledger, so it both lost every decision older than the last
+    three and had no bound at all.  Both halves of that are wrong.
+    """
+    def matches(event: dict) -> bool:
+        return not task or event.get("task_id") == task
+
+    checkpoints = [index for index, event in enumerate(events)
+                   if event.get("kind") == "CHECKPOINT_WRITTEN" and matches(event)]
+    upper_indexes = checkpoints[-episodes:] if episodes > 0 else []
+    upper = [events[index] for index in upper_indexes]
+    dropped_from_upper = max(0, len(checkpoints) - len(upper))
+
+    start = checkpoints[-1] + 1 if checkpoints else 0
+    tail = events[start:]
+    lower = tail[-frames:] if frames > 0 else []
+    frames_since_promotion = len(tail)
+    # Everything before the newest checkpoint has been summarised by it.
+    compressed = len([index for index in range(start)
+                      if events[index].get("kind") != "CHECKPOINT_WRITTEN"])
+
+    return {
+        "upper": upper,
+        "lower": lower,
+        "promoted": len(upper),
+        "frames_since_promotion": frames_since_promotion,
+        "should_promote": bool(force_after) and frames_since_promotion >= force_after,
+        "compressed": compressed,
+        "dropped_from_upper": dropped_from_upper,
+        "budget": {"episodes": episodes, "frames": frames, "force_after": force_after},
+    }
+
+
 def analyze_route_state(kernel_root: Path, coord_root: Path, task: str = "", agent: str = "", *, now: datetime | None = None, stale_after_seconds: float = 43200) -> dict:
     now = now or datetime.now(timezone.utc)
     warnings: list[str] = []
     events = read_events(kernel_root, warnings)
+    windows = memory_windows(events, task=task)
     leases, operations, checkpoints = {}, {}, []
     for event in events:
         kind = event.get("kind", "")
@@ -112,7 +172,7 @@ def analyze_route_state(kernel_root: Path, coord_root: Path, task: str = "", age
     related = [event for event in operations.values() if relevant(event)]
     unknown = [event for event in related if event.get("state") == "UNKNOWN"]
     inflight = [event for event in related if event.get("state") in {"RESERVED", "STARTED"}]
-    summaries = [{"task_id": event.get("task_id"), "executor_id": event.get("executor_id"), "at": event.get("at"), "checkpoint": clipped(event.get("checkpoint", {})), "checkpoint_hash": event.get("checkpoint_hash"), "source": str(Path(kernel_root) / "events.jsonl")} for event in checkpoints[-3:]]
+    summaries = [{"task_id": event.get("task_id"), "executor_id": event.get("executor_id"), "at": event.get("at"), "checkpoint": clipped(event.get("checkpoint", {})), "checkpoint_hash": event.get("checkpoint_hash"), "source": str(Path(kernel_root) / "events.jsonl")} for event in windows["upper"]]
     claim_dir = Path(coord_root) / "claims" / task if task else None
     owner = read_object(claim_dir / "owner.json", warnings) if claim_dir else {}
     state = read_object(Path(coord_root) / "task_states" / f"{task}.json", warnings) if task else {}
@@ -142,7 +202,7 @@ def analyze_route_state(kernel_root: Path, coord_root: Path, task: str = "", age
     if claim_dir and claim_dir.exists() and not owner:
         status = "claim-pending-or-unreadable"
     recovery = {"status": status, "owner": owner_id, "phase": phase, "age_seconds": age, "stale_after_seconds": ttl, "takeover_candidate": bool(owner_id) and status == "suspected-stale" and not active and not unknown and not inflight and not warnings, "automatic_takeover_allowed": False, "next_action": clipped(state.get("next_action", "")), "reason": "Age is evidence for inspection, not permission to steal a claim. Waiting requires its expected event."}
-    return {"active_leases": active, "expired_leases": expired, "unknown_operations": unknown, "inflight_operations": inflight, "latest_checkpoints": summaries, "recovery": recovery, "warnings": warnings, "owner": owner, "task_state": clipped(state), "events": events}
+    return {"active_leases": active, "expired_leases": expired, "unknown_operations": unknown, "inflight_operations": inflight, "latest_checkpoints": summaries, "memory": {"promoted": windows["promoted"], "frames_since_promotion": windows["frames_since_promotion"], "should_promote": windows["should_promote"], "compressed": windows["compressed"], "dropped_from_upper": windows["dropped_from_upper"], "budget": windows["budget"], "lower": clipped(windows["lower"][-20:])}, "recovery": recovery, "warnings": warnings, "owner": owner, "task_state": clipped(state), "events": events}
 
 
 def continuation_from_events(events: list[dict], agent: str, workspace: str, session: dict) -> dict:
