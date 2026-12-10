@@ -301,12 +301,32 @@ class RootCountTests(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 # census
 # --------------------------------------------------------------------------- #
+class _WindowsShim:
+    """``os`` as ``process_census`` sees it when the census is available.
+
+    ``census`` is Windows-only, but the *classification* logic is not, and it is
+    the part worth testing on every CI leg.  Patching the real ``os.name``
+    would make ``pathlib`` build WindowsPath objects on Linux, so only this
+    module's reference is replaced -- and only the two attributes it touches.
+    """
+
+    name = "nt"
+
+    @staticmethod
+    def getpid():
+        return os.getpid()
+
+
 class CensusTests(_TempRoot):
+    def _census(self, *args, **kwargs):
+        with mock.patch.object(pc, "os", _WindowsShim):
+            return pc.census(*args, **kwargs)
+
     def test_the_census_never_writes_and_never_stops(self):
         before = sorted(p.name for p in self.root.iterdir())
         with mock.patch.object(pc, "processes", return_value=[_entry()]), \
                 mock.patch.object(pc, "command_line", return_value="python.exe -m pytest"):
-            result = pc.census(self.root)
+            result = self._census(self.root)
         self.assertEqual(result["status"], "OK")
         self.assertEqual(result["reap_candidates"], [])
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), before)
@@ -316,7 +336,7 @@ class CensusTests(_TempRoot):
         with mock.patch.object(pc, "processes", return_value=[_entry("pythonw.exe", pid=77)]), \
                 mock.patch.object(pc, "command_line",
                                   return_value="pythonw.exe -m mod --aep-owner=aep:resident:n1"):
-            result = pc.census(self.root)
+            result = self._census(self.root)
         self.assertEqual(result["attributed"], 1)
         self.assertEqual(result["totals"], {pc.KEEP: 1})
 
@@ -326,7 +346,7 @@ class CensusTests(_TempRoot):
         with mock.patch.object(pc, "processes", return_value=[_entry("pythonw.exe", pid=77)]), \
                 mock.patch.object(pc, "command_line",
                                   return_value="pythonw.exe -m mod --aep-owner=aep:resident:n1"):
-            result = pc.census(self.root)
+            result = self._census(self.root)
         self.assertEqual(result["reap_candidates"], [77])
 
     def test_an_unreadable_command_line_is_not_evidence_of_no_stamp(self):
@@ -334,7 +354,7 @@ class CensusTests(_TempRoot):
         # were not allowed to look at it.
         with mock.patch.object(pc, "processes", return_value=[_entry("svchost.exe", pid=5)]), \
                 mock.patch.object(pc, "command_line", return_value=None):
-            result = pc.census(self.root)
+            result = self._census(self.root)
         row = result["processes"][0]
         self.assertFalse(row["command_line_read"])
         self.assertIsNone(row["owner"])
@@ -345,18 +365,21 @@ class CensusTests(_TempRoot):
                                return_value=[_entry("explorer.exe", pid=1),
                                              _entry("python.exe", pid=2)]), \
                 mock.patch.object(pc, "command_line", return_value="x.exe"):
-            result = pc.census(self.root, verdict=pc.UNATTRIBUTED)
+            result = self._census(self.root, verdict=pc.UNATTRIBUTED)
         self.assertEqual([row["pid"] for row in result["processes"]], [2])
 
     def test_off_windows_the_census_declares_itself_unavailable(self):
+        # The path is built before the patch: ``os.name`` decides the flavour
+        # ``pathlib`` instantiates, and a PosixPath cannot exist on Windows.
+        root = self.root
         with mock.patch.object(pc.os, "name", "posix"):
-            result = pc.census(Path("."))
+            result = pc.census(root)
         self.assertEqual(result["status"], "UNAVAILABLE")
         self.assertEqual(result["processes"], [])
 
     def test_the_note_states_that_a_candidate_is_a_question(self):
         with mock.patch.object(pc, "processes", return_value=[]):
-            note = pc.census(self.root)["note"]
+            note = self._census(self.root)["note"]
         self.assertIn("never stops a process", note)
 
 
@@ -480,15 +503,22 @@ class SpawnPointTests(_TempRoot):
             captured["command"] = list(command)
             return _FakeProcess(6161)
 
+        def fake_run(command, **kwargs):
+            captured["command"] = list(command)
+            return _FakeCompleted(command)
+
         profile = {"sdk_python": sys.executable, "command": "x"}
+        # Both branches are patched so the stamp is checked on every CI leg:
+        # Windows takes the Job path, POSIX takes ``subprocess.run``.
         with mock.patch.object(windows_job, "Job", _FakeJob), \
-                mock.patch.object(desktop_providers.subprocess, "Popen", fake_popen):
+                mock.patch.object(desktop_providers.subprocess, "Popen", fake_popen), \
+                mock.patch.object(desktop_providers.subprocess, "run", fake_run):
             desktop_providers._run_probe_worker(profile, self.root / "p.json",
                                                 timeout=5, root=self.root)
         parsed = pc.parse_stamp(" ".join(captured["command"]))
         self.assertEqual(parsed["agent"], "aep")
         self.assertEqual(parsed["task"], "desktopprobe")
-        # Released in the finally block, so a finished probe leaves no claim.
+        # Released on every exit path, so a finished probe leaves no claim.
         self.assertEqual(list((self.root / pc.LEASE_DIR).glob("*.lease")), [])
 
 
@@ -549,6 +579,16 @@ class _FakeProcess:
     @property
     def returncode(self):
         return self._code
+
+
+class _FakeCompleted:
+    """``subprocess.run`` result for the POSIX probe path."""
+
+    def __init__(self, command):
+        self.args = command
+        self.returncode = 0
+        self.stdout = "{}"
+        self.stderr = ""
 
 
 # --------------------------------------------------------------------------- #

@@ -131,6 +131,12 @@ def _run_probe_worker(profile: dict, profile_path: Path, *, timeout: int,
         except OSError:
             lease_root = None
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+    def _release() -> None:
+        # Called on every exit path, including the POSIX one that has no Job.
+        if lease_root is not None:
+            process_census.release_lease(lease_root, nonce)
+
     if os.name != "nt":
         try:
             completed = subprocess.run(command, capture_output=True, text=True,
@@ -140,8 +146,10 @@ def _run_probe_worker(profile: dict, profile_path: Path, *, timeout: int,
         except subprocess.TimeoutExpired as exc:
             completed = subprocess.CompletedProcess(
                 command, 124, stdout=exc.stdout or "", stderr=exc.stderr or "")
+            _release()
             return completed, {"backend": "direct", "timed_out": True,
                                "process_tree_stopped_verified": False}
+        _release()
         return completed, {"backend": "direct", "timed_out": False,
                            "process_tree_stopped_verified": False}
 
@@ -189,10 +197,9 @@ def _run_probe_worker(profile: dict, profile_path: Path, *, timeout: int,
                 job.close()
             except OSError:
                 pass
-            if lease_root is not None:
-                # Released only after the tree is verified stopped below; a
-                # claim that outlives its process would read as a live owner.
-                process_census.release_lease(lease_root, nonce)
+            # Released only after the tree is verified stopped below; a claim
+            # that outlives its process would read as a live owner.
+            _release()
         try:
             remaining = Job.open(job_name)
             if remaining is None:

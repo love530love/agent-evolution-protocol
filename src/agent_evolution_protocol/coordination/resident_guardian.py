@@ -466,9 +466,15 @@ def watch(root: Path, *, interval_seconds: float = 5.0, stale_after_seconds: flo
                             # Claim the nonce only after the pid exists: a lease
                             # written for a failed launch would advertise a live
                             # owner that never existed.
-                            process_census.write_lease(
-                                root, agent=OWNER_AGENT, task=OWNER_TASK, nonce=run_id,
-                                pid=getattr(candidate, "pid", None))
+                            try:
+                                process_census.write_lease(
+                                    root, agent=OWNER_AGENT, task=OWNER_TASK,
+                                    nonce=run_id, pid=getattr(candidate, "pid", None))
+                            except OSError:
+                                # An unwritable coordination root degrades the
+                                # census to ATTRIBUTED_NO_LEASE; it must not turn
+                                # a working supervisor into a failed start.
+                                pass
                 else:
                     code = child.poll()
                     if code is not None:
@@ -485,9 +491,12 @@ def watch(root: Path, *, interval_seconds: float = 5.0, stale_after_seconds: flo
                         assert startup_deadline is not None
                         # Half-life renewal: the claim stays continuously true
                         # without a file write on every five-second tick.
-                        process_census.ensure_lease(
-                            root, agent=OWNER_AGENT, task=OWNER_TASK, nonce=run_id,
-                            pid=getattr(child, "pid", None), now=now)
+                        try:
+                            process_census.ensure_lease(
+                                root, agent=OWNER_AGENT, task=OWNER_TASK, nonce=run_id,
+                                pid=getattr(child, "pid", None), now=now)
+                        except OSError:
+                            pass
                         status, reason = _read_child_heartbeat(
                             root, child=child, now=now,
                             stale_after_seconds=stale_after_seconds,
@@ -530,7 +539,10 @@ def watch(root: Path, *, interval_seconds: float = 5.0, stale_after_seconds: flo
                     job.close()
                 # A claim outliving its owner is exactly the false evidence this
                 # module exists to prevent: drop it before the Job handle goes.
-                process_census.release_lease(root, run_id)
+                try:
+                    process_census.release_lease(root, run_id)
+                except OSError:
+                    pass
 
 
 def main(argv: list[str] | None = None) -> int:
