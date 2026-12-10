@@ -28,7 +28,7 @@
 | 模式 | Adaptive Thinking（默认）/ Instant；每步**第一个 token** 决定模式 | 文章/README |
 | 强制思考 | 连续 119 步没思考则服务端强制触发一次，下窗不会溢出 | 文章/README |
 | 实测性能 | 与《原神》共用一张 **RTX 5090 D v2**，平均 136 ms/步，峰值 14.1 GB | 文章/README |
-| 代码规模 | 代码仓库 2246 KB（不含权重） | ✅ 本机 clone |
+| 代码规模 | 源码树 **7.0 MB**（不含 `.git`/`.venv`/`.install-cache`），其中 `server/` **5.4 MB**，`.git` **2.6 MB** | ✅ 本机 `du` 实测 |
 
 **两处需要指出的事实错误**（说明该文是二手转述，不能当硬件预算依据）：
 
@@ -210,7 +210,7 @@ torch 2.12.0+cu130 / Triton 3.7.0 / `torch.cuda.get_device_capability() == (8, 6
 
 | 项 | 实测值 | 与文章对照 |
 | --- | --- | --- |
-| 仓库可达 | ✅ `git clone` 成功，工作树 7.4 MB（含 `.git`） | 文章未给代码仓库地址 |
+| 仓库可达 | ✅ `git clone` 成功；源码树 7.0 MB、`server/` 5.4 MB、`.git` 2.6 MB | 文章未给代码仓库地址 |
 | 服务端安装 | ⚠️ 官方脚本拒绝（`detected SM86`）；**绕过闸门后装得上**，见 §3.5 | 文章默认 5090/5090D |
 | `check_install --imports-only` | ✅ 通过，自动选 `ATTENTION_BACKEND=portable` | — |
 | `check_install --smoke` | ❌ `CompilationError`：`fp8e4nv not supported in this architecture` | — |
