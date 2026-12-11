@@ -129,6 +129,37 @@ class VerdictTests(unittest.TestCase):
         self.assertIsNone(result["verified"])
         self.assertEqual(result["reason"], "NO_REQUIRED_CHECKS")
 
+    def test_a_required_check_that_came_back_unknown_is_not_a_pass(self):
+        """The rounding-up bug, found while building ``aep do``.
+
+        ``missing`` only names checks that were never supplied, so an ``unknown``
+        outcome satisfied it and the verdict returned ``True`` -- in the one
+        function whose docstring promises "True only when every required check
+        passed".  An absence is not a refutation, so the answer is None.
+        """
+        result = av.verdict([self._pass("a"),
+                             av._check("b", av.UNKNOWN, evidence={}, reason="NO_PROFILE")],
+                            required=("a", "b"))
+        self.assertIsNone(result["verified"])
+        self.assertEqual(result["reason"], "NO_PROFILE",
+                         "the check's own reason is more useful than a generic one")
+        self.assertEqual(result["unproven"], ["b"])
+
+    def test_an_unknown_without_a_reason_still_gets_one(self):
+        result = av.verdict([av._check("b", av.UNKNOWN, evidence={})], required=("b",))
+        self.assertIsNone(result["verified"])
+        self.assertEqual(result["reason"], "CHECK_UNKNOWN")
+
+    def test_an_unknown_does_not_outrank_a_failure(self):
+        result = av.verdict([av._check("a", av.UNKNOWN, evidence={}),
+                             self._fail("b", "NEVER_ARRIVED")], required=("a", "b"))
+        self.assertIs(result["verified"], False)
+        self.assertEqual(result["reason"], "NEVER_ARRIVED")
+
+    def test_a_public_check_builder_matches_the_private_one(self):
+        self.assertEqual(av.check("a", av.PASS, evidence={"k": 1}),
+                         av._check("a", av.PASS, evidence={"k": 1}))
+
 
 class SendReportTests(unittest.TestCase):
     def test_the_ocr_path_receipt_verifies_itself(self):

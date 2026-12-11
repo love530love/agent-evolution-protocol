@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 78,
+    "mutating": 79,
     "read-only": 27
   },
   "commands": [
@@ -6742,6 +6742,104 @@
       "risk": "mutating"
     },
     {
+      "arguments": [
+        {
+          "default": "",
+          "dest": "action",
+          "flags": [],
+          "help": "the action name; omit with --list to see them all",
+          "kind": "positional",
+          "nargs": "?",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "list_actions",
+          "flags": [
+            "--list"
+          ],
+          "help": "print the catalogue instead of running anything",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "to",
+          "flags": [
+            "--to"
+          ],
+          "help": "target agent, for delivery actions",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "limit",
+          "flags": [
+            "--limit"
+          ],
+          "help": "stop after this many processes (census)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "cwd",
+          "flags": [
+            "--cwd"
+          ],
+          "help": "session working directory (acp-handshake)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 20.0,
+          "dest": "timeout",
+          "flags": [
+            "--timeout"
+          ],
+          "help": "seconds to wait for each response (acp-handshake)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "apply",
+          "flags": [
+            "--apply"
+          ],
+          "help": "confirm an action registered as needing it",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "brief",
+          "flags": [
+            "--brief"
+          ],
+          "help": "print the one-line summary instead of the envelope",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "dest": "cmd",
+          "flags": [
+            "--cmd"
+          ],
+          "help": "the command to probe, for acp-handshake: --cmd opencode acp",
+          "kind": "option",
+          "nargs": "+",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "do",
+      "purpose": "Run one catalogued action and print its envelope.",
+      "risk": "mutating"
+    },
+    {
       "arguments": [],
       "documented": false,
       "name": "doctor",
@@ -7775,9 +7873,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 121,
-  "digest": "sha256:f26cc5cca4af9f857c073ae0803f34bc9d85d145925ba014539e2fb84cc10056",
-  "documented": 59,
+  "count": 122,
+  "digest": "sha256:f6aa8f8809f53f0fc35b81df5b7932e15749281f5a84b10e22cfff0cad09c2bf",
+  "documented": 60,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

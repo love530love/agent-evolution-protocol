@@ -54,6 +54,8 @@ from agent_evolution_protocol.coordination import agent_mcp_registry
 from agent_evolution_protocol.coordination import execution_provider_catalog
 from agent_evolution_protocol.coordination import input_routing
 from agent_evolution_protocol.coordination import action_verification
+from agent_evolution_protocol.coordination import action_report
+from agent_evolution_protocol.coordination import action_catalog
 from agent_evolution_protocol.coordination import skill_manifest
 from agent_evolution_protocol.coordination import trajectory
 from agent_evolution_protocol.coordination import policy_executor
@@ -4034,6 +4036,38 @@ def coord_acp_prompt(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def coord_do(args: argparse.Namespace) -> int:
+    """Run one catalogued action and print its envelope.
+
+    The exit code is the envelope's, not 0: a command whose entire purpose is
+    "did it happen" must not answer ``FAILED`` with success.  0 is DONE, 1 is
+    refuted, 2 is refused before trying, 3 is "ran but nothing proves it" --
+    and 3 is deliberately not 0, because "unknown" is the state this project
+    keeps mistaking for success.
+    """
+    if args.list_actions:
+        print(json.dumps({"schema": "aep-action-catalog-v1",
+                          "actions": action_catalog.catalog()},
+                         ensure_ascii=False, indent=2))
+        return 0
+    if not args.action:
+        raise ProtocolError(
+            "do needs an action name; run `do --list` to see them, e.g. "
+            "`do diagnose-delivery --to qoder`")
+    options = {"to": args.to, "limit": args.limit, "cwd": args.cwd,
+               "timeout": args.timeout, "command": list(args.cmd or [])}
+    try:
+        payload = action_catalog.run(args.action, root=coord_root(args),
+                                     apply=args.apply, options=options)
+    except action_catalog.UnknownAction as exc:
+        raise ProtocolError(str(exc)) from exc
+    if args.brief:
+        print(payload["summary"])
+    else:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return action_report.exit_code(payload)
+
+
 def coord_journal_index(args: argparse.Namespace) -> None:
     """Rebuild and query a workspace-scoped journal SQLite projection."""
     from agent_evolution_protocol.coordination import journal_projection
@@ -5020,6 +5054,27 @@ def build_parser() -> argparse.ArgumentParser:
     dprompt.add_argument("--strict", action="store_true",
                          help="exit 1 unless the agent produced its own text")
     dprompt.set_defaults(func=coord_acp_prompt)
+    ddo = commands.add_parser(
+        "do",
+        help="one verb, one envelope: what happened, what proves it, what was not checked")
+    ddo.add_argument("action", nargs="?", default="",
+                     help="the action name; omit with --list to see them all")
+    ddo.add_argument("--list", action="store_true", dest="list_actions",
+                     help="print the catalogue instead of running anything")
+    ddo.add_argument("--to", default="", help="target agent, for delivery actions")
+    ddo.add_argument("--limit", type=int, default=None,
+                     help="stop after this many processes (census)")
+    ddo.add_argument("--cwd", type=Path, default=None,
+                     help="session working directory (acp-handshake)")
+    ddo.add_argument("--timeout", type=float, default=20.0,
+                     help="seconds to wait for each response (acp-handshake)")
+    ddo.add_argument("--apply", action="store_true",
+                     help="confirm an action registered as needing it")
+    ddo.add_argument("--brief", action="store_true",
+                     help="print the one-line summary instead of the envelope")
+    ddo.add_argument("--cmd", nargs="+", default=None, metavar="WORD",
+                     help="the command to probe, for acp-handshake: --cmd opencode acp")
+    ddo.set_defaults(func=coord_do)
     jdeclare = commands.add_parser(
         "coord-join-declare",
         help="declare which coordination root this project joins (refuses roots that are not real)")

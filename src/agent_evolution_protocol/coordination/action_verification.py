@@ -72,6 +72,17 @@ def _check(name: str, outcome: str, *, evidence: dict[str, Any], reason: str = "
             "reason": reason, "note": note}
 
 
+def check(name: str, outcome: str, *, evidence: dict[str, Any], reason: str = "",
+          note: str = "") -> dict[str, Any]:
+    """One named check.  Public because callers outside this module build them.
+
+    ``_check`` stays as the module's own name for the same builder; rebinding it
+    to this function would make the two call each other, which is exactly what
+    happened the first time and it recursed until the stack ran out.
+    """
+    return _check(name, outcome, evidence=evidence, reason=reason, note=note)
+
+
 def text_present(text: str, scan: str) -> dict[str, Any]:
     """Was this text on screen?"""
     found, fragment = _contains(text, scan)
@@ -212,19 +223,38 @@ def verdict(checks: Iterable[dict[str, Any]], *,
     elif not checks:
         verified = None
         reason = "NO_CHECKS"
-    elif required:
-        verified = True
-        reason = ""
-    else:
+    elif not required:
         # Nothing was declared required, so nothing can be concluded from a
         # pile of passes -- the caller has not said what would count.
         verified = None
         reason = "NO_REQUIRED_CHECKS"
+    else:
+        # A required check that came back ``unknown`` is present but did not
+        # pass, and presence is not a pass.  This used to fall through to True:
+        # ``missing`` only names checks that were never supplied, so an
+        # ``unknown`` outcome satisfied it and the verdict rounded up -- the one
+        # direction this function exists to prevent, in the one function that
+        # claims not to do it.  An absence is not a refutation, so the answer is
+        # ``None`` and not ``False``.
+        unproven = [name for name in required
+                    if by_name.get(name, {}).get("outcome") != PASS]
+        if unproven:
+            verified = None
+            # The check's own reason beats a generic one: "NOTHING_SCANNED" tells
+            # the reader what happened, "CHECK_UNKNOWN" only tells them this
+            # function gave up.
+            reason = str(by_name.get(unproven[0], {}).get("reason") or "CHECK_UNKNOWN")
+        else:
+            verified = True
+            reason = ""
 
     return {"schema": SCHEMA, "verified": verified, "reason": reason,
             "checks": checks, "missing": missing,
             "passed": [check.get("check") for check in passed],
             "failed": [check.get("check") for check in failed],
+            "unproven": [name for name in required
+                         if name not in by_name
+                         or by_name[name].get("outcome") != PASS],
             "note": ("nothing refuted the action" if verified is True else
                      "a check failed, so the action is not accounted for" if verified is False
                      else "not enough was checked to conclude anything")}

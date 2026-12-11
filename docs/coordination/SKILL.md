@@ -4,10 +4,10 @@
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**121**
-- 风险分布：read-only 27、mutating 78、irreversible 16
-- 用途已记录：**59** / 121（未记录 62，只允许减少）
-- 清单摘要：`sha256:f26cc5cca4af9f857c073ae0803f34bc9d85d145925ba014539e2fb84cc10056`
+- 命令总数：**122**
+- 风险分布：read-only 27、mutating 79、irreversible 16
+- 用途已记录：**60** / 122（未记录 62，只允许减少）
+- 清单摘要：`sha256:f6aa8f8809f53f0fc35b81df5b7932e15749281f5a84b10e22cfff0cad09c2bf`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -25,6 +25,7 @@
 | `chat-dispatch` | mutating | `--event --workspace-id --task --target` | Queue a journal directive for explicit agents. |
 | `commit` | irreversible | `--round-id --card` | *未记录* |
 | `decide` | mutating | `--round-id --actor --file` | *未记录* |
+| `do` | mutating | `—` | Run one catalogued action and print its envelope. |
 | `doctor` | read-only | `—` | *未记录* |
 | `hold` | mutating | `--round-id --actor --reason` | *未记录* |
 | `init` | mutating | `--round-id --task --leader --cells --budget` | *未记录* |
