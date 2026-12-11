@@ -286,6 +286,8 @@ ACP（Agent Client Protocol）是 JSON-RPC over 子进程 stdin/stdout：**没�
 
 修法：Windows 用 `windows_job.Job`（`KILL_ON_JOB_CLOSE`）把子进程整棵树装进去，POSIX 用 `start_new_session=True` + `killpg`；`close()` 改成"先杀树 → join 读线程 → 再关管道"；字段改名为 `tree_stopped_verified`，无容器时如实为 `False`。
 
+**补充（v0.6.94）：POSIX 上的"无容器"不等于"无法验证"。** 第一版在 `job is None` 分支把 `tree_stopped_verified` 硬编码成 `False`，注释写的是"没有 Job 就无法枚举整棵树"——这句在 POSIX 上是错的，进程组本身就是可枚举的句柄。现在 `_group_survivors(pgid)` 按 `/proc/<pid>/stat` 的 pgrp 字段（按 `comm` 最后一个 `)` 切尾，字段依次为 state/ppid/pgrp/session）扫描，排除状态 `Z` 的僵尸（父已死、清理归 init，算成活的会把已停止的树报成还在跑），`_verify_group_gone()` 轮询到 3 秒 deadline。`contained` 也从"`os.name != "nt"` 就声称有机制"改为检查 `os.getpgid(pid) == pid`。
+
 对比实测（同一个假 agent，同一个孙进程）：
 
 | | 耗时 | `contained` | `tree_stopped_verified` | `pipe_drained` | 孙进程存活 |
@@ -298,6 +300,21 @@ ACP（Agent Client Protocol）是 JSON-RPC over 子进程 stdin/stdout：**没�
 附带说明：作业名必须匹配 `windows_job._name` 的 `AEP(Validation|External|Probe|Resident)-<32 hex>`。第一版用 `AEPAcp-<hex>` 被拒绝，`_contain` 静默返回 `None`，于是"有容器"变成"没有容器"而没人发现——这正是"返回 `None` 必须上报"的理由，`contained` 字段就是为此存在的。复用 `AEPProbe-` 前缀而不是新增第五个，是因为那个允许列表刻意收窄（防止损坏的回执把模块指向无关的作业对象），为了命名偏好放宽它不值得。
 
 46 个测试。
+
+### 6.1 只有 Linux 看得见的那条：`_stop_group()` 从未执行
+
+v0.6.93 的 CI 在 Ubuntu 两条腿上各红两次，报的是同一对断言：
+
+```
+AssertionError: True is not false : grandchild 2622 survived the turn
+self.assertTrue(result["tree_stopped_verified"])  ->  False
+```
+
+两条都是真话。`close()` 的第一行是 `process, self._process = self._process, None`，而 `_stop_group()` 的第一行是 `if os.name == "nt" or self._process is None: return`——**它读的是刚被清空的字段，所以在 POSIX 上每次都立刻返回，一次都没执行过**。直接子进程仍然死掉，因为后面还有一个显式 `terminate()`/`kill()` 循环；孙进程因此活下来。这正是本模块要修的那个缺陷，在修法内部复刻了一遍。
+
+三处修正：`_stop_group(process)` 收参数并返回 pgid；`tree_stopped_verified` 改为按进程组实际验证（见上）；`contained` 改为检查而非推断。
+
+这条缺陷为什么本地全绿、Windows 全绿：Windows 走的是 Job 分支，POSIX 分支在那台机器上**根本进不去**。所以"两条分支都测"不够，必须让分支**在任何平台都能被跑**——`SIGKILL` 在 Windows 不存在，`_GROUP_SIGNALS` 改用 `getattr` 构造，`_PosixShim` 只替换本模块的 `os` 引用（patch 真的 `os.name` 会让 `pathlib` 去造 `PosixPath`）。新增 5 个测试，其中一个断言的是**信号真的发出去了**，这条断言旧代码在任何平台都过不了。
 
 
 ---
