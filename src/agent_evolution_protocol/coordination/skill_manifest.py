@@ -54,6 +54,10 @@ READ_ONLY_COMMANDS = frozenset({
     "coord-mechanism-audit", "coord-result-check", "coord-runtime",
     "coord-deploy-check", "inspect", "kernel-status", "kernel-continuation-plan",
     "status", "doctor", "reveal",
+    # These four report and never write.  ``coord-proc-census`` in particular
+    # is built around having no kill verb, so a ``mutating`` label on it would
+    # be wrong in the direction that costs nothing but misleads a reader.
+    "coord-dispatch-depth", "coord-target-cooldown", "coord-proc-census",
 })
 
 #: Commands whose effect leaves this machine or destroys local state, so no
@@ -63,7 +67,7 @@ IRREVERSIBLE_COMMANDS = frozenset({
     "coord-send", "coord-wake", "coord-wake-dispatch", "coord-wake-cancel",
     "coord-commander", "coord-assign", "coord-chat-publish", "coord-transcript",
     "coord-battle-order", "coord-cdp", "coord-clawchat", "coord-uia",
-    "coord-archive-stale", "federate", "commit",
+    "coord-archive-stale", "federate", "commit", "coord-acp-prompt",
 })
 
 #: The direction the guard test polices.  Every name here reaches another
@@ -73,6 +77,7 @@ NEVER_READ_ONLY = frozenset({
     "coord-send", "coord-wake", "coord-wake-dispatch", "coord-commander",
     "coord-assign", "coord-chat-publish", "coord-transcript", "coord-battle-order",
     "coord-cdp", "coord-clawchat", "coord-uia", "federate", "commit",
+    "coord-acp-prompt",
 })
 
 FAMILIES = (

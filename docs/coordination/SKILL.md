@@ -4,10 +4,10 @@
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**120**
-- 风险分布：read-only 24、mutating 81、irreversible 15
-- 用途已记录：**58** / 120（未记录 62，只允许减少）
-- 清单摘要：`sha256:b88ca2d7926b2089f9554c81659922e5564487c44dc6cca9f891cbb0d33025a5`
+- 命令总数：**121**
+- 风险分布：read-only 27、mutating 78、irreversible 16
+- 用途已记录：**59** / 121（未记录 62，只允许减少）
+- 清单摘要：`sha256:f26cc5cca4af9f857c073ae0803f34bc9d85d145925ba014539e2fb84cc10056`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -48,6 +48,7 @@
 | `coord-ack-message` | mutating | `--agent --id` | *未记录* |
 | `coord-ack-topic` | mutating | `--agent --topic` | *未记录* |
 | `coord-acp-probe` | mutating | `COMMAND` | Does this program speak ACP, and can we prove it? |
+| `coord-acp-prompt` | irreversible | `COMMAND` | Send one prompt turn over ACP. |
 | `coord-adversarial` | mutating | `ACTION --task --submission` | *未记录* |
 | `coord-agent-mcp` | mutating | `ACTION` | Manage per-Agent MCP bundles without claiming delivery or ACK. |
 | `coord-agentd` | mutating | `—` | Resident loopback service: readiness, dispatch queue and order state. |
@@ -86,7 +87,7 @@
 | `coord-desktop-runner` | mutating | `ACTION --agent` | Plan/launch/wait for a GUI Agent in the interactive user session. |
 | `coord-digest` | read-only | `--agent` | *未记录* |
 | `coord-dispatch` | mutating | `—` | Preview and gate queued orders without touching the desktop. |
-| `coord-dispatch-depth` | mutating | `--agent` | Report how far an agent sits from a human, and whether it may dispatch. |
+| `coord-dispatch-depth` | read-only | `--agent` | Report how far an agent sits from a human, and whether it may dispatch. |
 | `coord-evolution` | mutating | `ACTION` | *未记录* |
 | `coord-governance` | mutating | `ACTION` | *未记录* |
 | `coord-guided-retry` | mutating | `--attempted-action --error` | *未记录* |
@@ -105,7 +106,7 @@
 | `coord-orca` | mutating | `ACTION` | *未记录* |
 | `coord-policy` | read-only | `ACTION --plan --window` | Validate a proposed action plan without touching the desktop. |
 | `coord-presence` | mutating | `ACTION` | Signal, inspect or reconcile expiring team presence evidence. |
-| `coord-proc-census` | mutating | `—` | Which live processes can AEP prove are its own? |
+| `coord-proc-census` | read-only | `—` | Which live processes can AEP prove are its own? |
 | `coord-process-probe` | read-only | `--pid` | *未记录* |
 | `coord-project-evidence` | mutating | `ACTION` | Seal, verify or inspect time-bounded advisory evidence from another project. |
 | `coord-provider-catalog` | read-only | `—` | List optional execution providers without installing or probing them. |
@@ -121,7 +122,7 @@
 | `coord-session-set` | mutating | `--agent` | *未记录* |
 | `coord-skill-manifest` | mutating | `—` | Describe the command surface from the parser that defines it. |
 | `coord-status` | read-only | `—` | *未记录* |
-| `coord-target-cooldown` | mutating | `--agent` | Why is the scheduler not sending to this agent? |
+| `coord-target-cooldown` | read-only | `--agent` | Why is the scheduler not sending to this agent? |
 | `coord-task-state` | mutating | `--agent --task --phase --goal` | *未记录* |
 | `coord-trajectory` | mutating | `ACTION` | Record, check and replay a run without letting the replay re-fire it. |
 | `coord-transcript` | irreversible | `ACTION` | Shared conversation bus so every agent can perceive every other session. |

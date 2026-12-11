@@ -17,7 +17,7 @@ from agent_evolution_protocol.coordination import acp_probe as acp
 #: A minimal but real ACP agent.  Behaviour is selected by the first argument so
 #: one script can play every failure mode the probe has to distinguish.
 AGENT = textwrap.dedent('''
-    import json, sys, time
+    import json, subprocess, sys, time
 
     mode = sys.argv[1] if len(sys.argv) > 1 else "happy"
     seen = []
@@ -76,6 +76,36 @@ AGENT = textwrap.dedent('''
             else:
                 send({"jsonrpc": "2.0", "id": ident,
                       "result": {"sessionId": "sess_test_1"}})
+        elif method == "session/prompt":
+            stop = {"chatty": "end_turn", "refuse": "refusal",
+                    "cancel": "cancelled", "quiet": "end_turn",
+                    "spawner": "end_turn"}.get(mode, "end_turn")
+            if mode == "spawner" and len(sys.argv) > 2:
+                # A descendant that outlives the ACP child unless the whole
+                # tree is contained.  Its pid goes to a file the test reads.
+                grandchild = subprocess.Popen(
+                    [sys.executable, "-I", "-c", "import time; time.sleep(60)"])
+                with open(sys.argv[2], "w") as handle:
+                    handle.write(str(grandchild.pid))
+            if mode in ("chatty", "refuse"):
+                # Three chunks, because the protocol does not promise one chunk
+                # per message and a client that reads only the first truncates.
+                for piece in ("PON", "G", "!"):
+                    send({"jsonrpc": "2.0", "method": "session/update",
+                          "params": {"sessionId": "sess_test_1",
+                                     "update": {"sessionUpdate": "agent_message_chunk",
+                                                "content": {"type": "text",
+                                                            "text": piece}}}})
+                send({"jsonrpc": "2.0", "method": "session/update",
+                      "params": {"sessionId": "sess_test_1",
+                                 "update": {"sessionUpdate": "tool_call",
+                                            "toolCallId": "call_1",
+                                            "title": "echo", "status": "completed"}}})
+                send({"jsonrpc": "2.0", "method": "session/update",
+                      "params": {"sessionId": "sess_test_1",
+                                 "update": {"sessionUpdate": "usage_update",
+                                            "used": 12, "size": 200000}}})
+            send({"jsonrpc": "2.0", "id": ident, "result": {"stopReason": stop}})
         elif method == "shutdown":
             send({"jsonrpc": "2.0", "id": ident, "result": {}})
             break
@@ -97,8 +127,8 @@ class _FakeAgent(unittest.TestCase):
     def tearDownClass(cls):
         cls._folder.cleanup()
 
-    def command(self, mode="happy"):
-        return [sys.executable, "-I", str(self.script), mode]
+    def command(self, mode="happy", *extra):
+        return [sys.executable, "-I", str(self.script), mode, *extra]
 
     def setUp(self):
         self._work = tempfile.TemporaryDirectory()
@@ -106,6 +136,19 @@ class _FakeAgent(unittest.TestCase):
 
     def tearDown(self):
         self._work.cleanup()
+
+
+def _alive(pid: int) -> bool:
+    """Whether *pid* still exists, using the census on Windows.
+
+    ``os.kill(pid, 0)`` is not a liveness probe on Windows -- anything other
+    than a console event calls ``TerminateProcess``, so the check would kill
+    the very process it was asked about.
+    """
+    if os.name == "nt":
+        from agent_evolution_protocol.coordination import process_census as census
+        return any(entry["pid"] == pid for entry in census.processes())
+    return Path(f"/proc/{pid}").exists()
 
 
 # --------------------------------------------------------------------------- #
@@ -270,6 +313,123 @@ class ClientTests(_FakeAgent):
         client.close()
         with self.assertRaises(acp.AcpTransportError):
             client.request("initialize", acp.initialize_params())
+
+
+# --------------------------------------------------------------------------- #
+# prompt turn
+# --------------------------------------------------------------------------- #
+class PromptTurnTests(_FakeAgent):
+    def test_a_completed_turn_reports_the_agents_own_text(self):
+        result = acp.prompt(self.command("chatty"), "reply PONG", cwd=self.cwd, timeout=30)
+        self.assertEqual(result["status"], acp.READY)
+        self.assertEqual(result["stop_reason"], "end_turn")
+        self.assertEqual(result["delivery_state"], acp.AGENT_RESPONDED)
+        self.assertEqual(result["agent_text"], "PONG!")
+
+    def test_chunks_are_joined_in_arrival_order_not_truncated(self):
+        # Reading only the first chunk would report "PON" as the whole reply.
+        result = acp.prompt(self.command("chatty"), "reply PONG", cwd=self.cwd, timeout=30)
+        self.assertEqual(result["agent_text"], "PONG!")
+        self.assertEqual(result["counts"]["agent_message_chunk"], 3)
+
+    def test_tool_calls_and_usage_are_counted_without_being_invented(self):
+        result = acp.prompt(self.command("chatty"), "go", cwd=self.cwd, timeout=30)
+        self.assertEqual(result["tool_calls"], ["call_1"])
+        self.assertEqual(result["usage"], {"used": 12, "size": 200000, "cost": None})
+
+    def test_agent_output_is_never_reported_as_an_acknowledgement(self):
+        # Nothing in the prompt asks the agent to confirm it accepted a task,
+        # so claiming an ACK would be inventing a signal that was never sent.
+        result = acp.prompt(self.command("chatty"), "reply PONG", cwd=self.cwd, timeout=30)
+        self.assertFalse(result["agent_acknowledged"])
+        self.assertIn("not an acknowledgement", result["note"])
+
+    def test_a_refusal_is_its_own_state_not_a_silent_success(self):
+        result = acp.prompt(self.command("refuse"), "go", cwd=self.cwd, timeout=30)
+        self.assertEqual(result["stop_reason"], "refusal")
+        self.assertEqual(result["delivery_state"], acp.AGENT_REFUSED)
+
+    def test_a_cancelled_turn_is_its_own_state(self):
+        result = acp.prompt(self.command("cancel"), "go", cwd=self.cwd, timeout=30)
+        self.assertEqual(result["delivery_state"], acp.TURN_CANCELLED)
+
+    def test_a_turn_that_says_nothing_is_silent_not_responded(self):
+        # A stop reason with no text is a completed turn that produced nothing;
+        # calling that a response would turn silence into a receipt.
+        result = acp.prompt(self.command("quiet"), "go", cwd=self.cwd, timeout=30)
+        self.assertEqual(result["stop_reason"], "end_turn")
+        self.assertEqual(result["delivery_state"], acp.AGENT_SILENT)
+
+    def test_an_unreachable_agent_is_not_sent(self):
+        result = acp.prompt([str(self.cwd / "nope" / "agent.exe")], "go", timeout=5)
+        self.assertEqual(result["status"], acp.UNAVAILABLE)
+        self.assertEqual(result["delivery_state"], acp.NOT_SENT)
+
+    def test_the_child_is_confirmed_stopped_after_a_turn(self):
+        result = acp.prompt(self.command("chatty"), "go", cwd=self.cwd, timeout=30)
+        self.assertTrue(result["child_stopped"])
+
+    def test_a_grandchild_does_not_outlive_the_turn(self):
+        """The measured defect: OpenCode's ``serve --service`` survived the child.
+
+        A client that kills only its direct child reports ``child_stopped:
+        true`` and is wrong about the machine.  This test spawns a real
+        grandchild and then asks the census whether it is gone.
+        """
+        pid_file = self.cwd / "grandchild.pid"
+        result = acp.prompt(self.command("spawner", str(pid_file)), "go",
+                            cwd=self.cwd, timeout=30)
+        self.assertEqual(result["status"], acp.READY, result.get("reason"))
+        self.assertTrue(pid_file.is_file(), "the agent never started a grandchild")
+        pid = int(pid_file.read_text().strip())
+        self.assertFalse(_alive(pid), f"grandchild {pid} survived the turn")
+
+    def test_containment_is_reported_rather_than_assumed(self):
+        result = acp.prompt(self.command("chatty"), "go", cwd=self.cwd, timeout=30)
+        self.assertIsInstance(result["contained"], bool)
+        self.assertTrue(result["contained"], "this host must be able to contain a child")
+        self.assertTrue(result["tree_stopped_verified"])
+        self.assertTrue(result["pipe_drained"])
+
+    def test_an_empty_prompt_is_refused_before_anything_is_spawned(self):
+        with self.assertRaises(ValueError):
+            acp.prompt_params("sess_1", "   ")
+
+    def test_a_prompt_without_a_session_is_refused(self):
+        with self.assertRaises(ValueError):
+            acp.prompt_params("", "hello")
+
+    def test_a_prompt_is_one_text_block_by_default(self):
+        params = acp.prompt_params("sess_1", "hello")
+        self.assertEqual(params["prompt"], [{"type": "text", "text": "hello"}])
+
+    def test_extra_blocks_are_appended_after_the_text(self):
+        block = {"type": "resource",
+                 "resource": {"uri": "file:///x", "mimeType": "text/plain", "text": "y"}}
+        params = acp.prompt_params("sess_1", "hello", resources=[block])
+        self.assertEqual(params["prompt"][-1], block)
+
+
+class UpdateSummaryTests(unittest.TestCase):
+    def test_no_updates_summarise_to_nothing(self):
+        summary = acp.summarise_updates([])
+        self.assertEqual(summary["agent_text"], "")
+        self.assertEqual(summary["counts"], {})
+
+    def test_malformed_updates_are_skipped_not_fatal(self):
+        summary = acp.summarise_updates([None, {}, {"update": "text"},
+                                         {"update": {"sessionUpdate": 7}}])
+        self.assertEqual(summary["counts"], {"7": 1})
+
+    def test_thought_chunks_are_kept_apart_from_the_answer(self):
+        summary = acp.summarise_updates([
+            {"update": {"sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "hmm"}}},
+            {"update": {"sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "PONG"}}},
+        ])
+        self.assertEqual(summary["thought_text"], "hmm")
+        self.assertEqual(summary["agent_text"], "PONG")
 
 
 # --------------------------------------------------------------------------- #

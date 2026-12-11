@@ -233,7 +233,72 @@ ACP（Agent Client Protocol）是 JSON-RPC over 子进程 stdin/stdout：**没�
 
 本机其余候选 `qoder`、`codex`、`claude` 的 `--help` 均未出现 acp 字样（**未声明不等于不支持**，但本次未逐个盲试——盲试会把"未知参数"和"协议不支持"混为一谈）。
 
+进一步核对了它们的子命令面：`qoder` 是 VS Code 派生（Electron 外壳，只有 `--diff/--merge/--goto` 这类编辑器参数），`codex` 有 `app-server`/`exec-server`/`mcp` 但无 `acp`，`claude` 有 `agents`/`attach`/`gateway`/`mcp` 但无 `acp`。**结论：本机已安装的四个 CLI 里只有 OpenCode 一个实现 ACP。** 这条证据很重要，它推翻了"ACP 立刻能解 UIPI"的乐观读法——ACP 是未来 agent 的通道，不是现存这四个的通道。
+
 28 个测试，全部对**真实子进程**跑，覆盖：合规、版本不匹配、JSON-RPC 错误、静默超时、stdout 打横幅、`session/new` 无 id、中途索要权限、仅 initialize、可执行文件不存在、子进程确认停止。
+
+### 6.5 投递：第一次无窗口的真实往返
+
+`handshake` 只回答"会不会说"。真正的投递是 `prompt`，它把 `session/prompt` 发出去，并在同一条管道上收 `session/update` 流和 `stopReason`。
+
+实测（OpenCode 2.3.0，Gemini 后端）：
+
+```json
+{
+  "status": "READY",
+  "stop_reason": "end_turn",
+  "delivery_state": "AGENT_RESPONDED",
+  "agent_text": "PONG2",
+  "agent_acknowledged": false,
+  "counts": { "available_commands_update": 1, "agent_message_chunk": 1, "usage_update": 1 },
+  "usage": { "used": 14217, "size": 1048576, "cost": { "amount": 0, "currency": "USD" } },
+  "elapsed_seconds": 11.739,
+  "contained": true,
+  "tree_stopped_verified": true,
+  "pipe_drained": true
+}
+```
+
+这是 AEP 第一条**自带回读**的通道：回复和请求走的是同一根管子，没有 OCR、没有转写、没有焦点要求。`used: 14217` 也证明这是真实的模型调用，不是空转。
+
+但它**仍然不是 ACK**。`agent_acknowledged` 恒为 `false`，理由写在输出里：提示词里没有任何一句要求对方确认"我接下了这个任务"，所以没有这个信号。把 `AGENT_RESPONDED` 读成 `AGENT_ACK` 是在发明一个从未发出的信号。
+
+四种投递状态，刻意分开：
+
+| `delivery_state` | 含义 |
+|---|---|
+| `NOT_SENT` | 传输层就没发出去 |
+| `AGENT_SILENT` | 回合完成了，但一个字没说 |
+| `AGENT_RESPONDED` | agent 的模型确实为本会话产出了文本 |
+| `AGENT_REFUSED` / `TURN_CANCELLED` | `stopReason` 为 `refusal` / `cancelled` |
+
+`AGENT_SILENT` 单列的理由：`stopReason` 存在但无文本，是一个"完成了但什么都没说"的回合。把它算成回应，就是把沉默变成回执。
+
+### 6.6 这一条是 P2 抓出来的
+
+第一版 `prompt` 报 `child_stopped: true`，而且它是**真的**——直接子进程确实停了。但普查发现 `opencode.exe serve --service` 还在跑，启动时间正好是探测发起的那一刻。
+
+三个连锁缺陷，全部实测：
+
+1. **杀直接子进程不等于杀树。** OpenCode 会拉一个常驻 `serve --service` 守护，它继承了子进程的 stdout 写端。
+2. **因此 `close()` 会阻塞。** 关闭一个另一线程正在 `read()` 的管道，要等那次读完成；而读要等**所有写者**放手。实测：一个本来不到 1 秒的回合，`close()` 卡了 **60.3 秒**，正好是那个守护的生命周期。
+3. **`tree_stopped: True` 在无容器时是假的。** 它只证明了直接子进程。
+
+修法：Windows 用 `windows_job.Job`（`KILL_ON_JOB_CLOSE`）把子进程整棵树装进去，POSIX 用 `start_new_session=True` + `killpg`；`close()` 改成"先杀树 → join 读线程 → 再关管道"；字段改名为 `tree_stopped_verified`，无容器时如实为 `False`。
+
+对比实测（同一个假 agent，同一个孙进程）：
+
+| | 耗时 | `contained` | `tree_stopped_verified` | `pipe_drained` | 孙进程存活 |
+|---|---|---|---|---|---|
+| 有容器 | **0.31 s** | true | true | true | **否** |
+| 无容器 | 2.32 s | false | false | false | **是** |
+
+孙进程测试也验证过**敏感性**：把 `_contain` 打桩成返回 `None`，该测试必须失败；它确实失败。一个不会失败的测试等于没写。
+
+附带说明：作业名必须匹配 `windows_job._name` 的 `AEP(Validation|External|Probe|Resident)-<32 hex>`。第一版用 `AEPAcp-<hex>` 被拒绝，`_contain` 静默返回 `None`，于是"有容器"变成"没有容器"而没人发现——这正是"返回 `None` 必须上报"的理由，`contained` 字段就是为此存在的。复用 `AEPProbe-` 前缀而不是新增第五个，是因为那个允许列表刻意收窄（防止损坏的回执把模块指向无关的作业对象），为了命名偏好放宽它不值得。
+
+46 个测试。
+
 
 ---
 
@@ -243,8 +308,9 @@ ACP（Agent Client Protocol）是 JSON-RPC over 子进程 stdin/stdout：**没�
 - `target_cooldown` 没有接进 `commander.tick()` 的 `READY_AFTER_BUSY` 续跑路径，`AGENT_BUSY` 造成的 `DEFERRED` 仍不会被自动续跑。
 - `process_census` **没有**收割动作，也没有把 `REAP_CANDIDATE` 接给任何自动清理流程。接之前需要一个人明确批准。
 - 当前正在跑的常驻进程（`supervisor` 55172、`agentd` 85604）是改动**之前**启动的，不带戳。它们会在下次守护重启后自然获得身份，本轮**没有**为此重启常驻宿主。
-- ACP 只做到 `initialize` + `session/new`。`session/prompt`、`session/load`、`session/update` 流式接收都没做——那属于"投递"，需要单独授权和单独的验收方法。
-- 只验证了 OpenCode 一个实现。ACP 是否成为 AEP 的正式通道，取决于能否至少再验证一个厂商实现，以及能否在失败时回退到 UIA。
+- ACP 只做到 `initialize` + `session/new` + `session/prompt`。`session/load`、`session/update` 的完整语义（计划、子 agent、上下文压缩）没消费——目前只统计它们、不解释它们。
+- 只验证了 OpenCode 一个实现，且它是本机唯一实现。ACP 是否成为 AEP 的正式通道，取决于能否至少再验证一个厂商实现，以及能否在失败时回退到 UIA。
+- `prompt` 遇到 `session/request_permission` 一律拒绝（回 `cancelled`）。这意味着**需要执行工具的活儿走不通**：这条通道目前只搬文字，不搬授权。放开它需要一次单独的决定。
 
 ---
 
@@ -255,6 +321,7 @@ aep coord-dispatch-depth --agent <名字> [--strict]
 aep coord-target-cooldown --agent <名字> [--strict]
 aep coord-proc-census [--all] [--verdict V] [--limit N] [--strict]
 aep coord-acp-probe [--cwd DIR] [--timeout S] [--initialize-only] [--strict] -- <命令...>
+aep coord-acp-prompt --apply [--cwd DIR] [--timeout S] [--text T | --text-file F] [--strict] -- <命令...>
 ```
 
-四个命令全部只读，`--strict` 把"有问题"变成退出码 1，便于放进 CI 或看护任务。
+前三个只读，`--strict` 把"有问题"变成退出码 1，便于放进 CI 或看护任务。`coord-acp-probe` 会起一个短命子进程但只握手。`coord-acp-prompt` **必须带 `--apply`**——它会把提示词真的送到另一个 agent，在清单里标注为 `irreversible`（对方已经读了，本机收不回来）。

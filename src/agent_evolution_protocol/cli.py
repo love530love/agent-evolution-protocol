@@ -3977,6 +3977,19 @@ def coord_proc_census(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def _strip_separator(command: list[str]) -> list[str]:
+    """Drop the ``--`` that ``argparse.REMAINDER`` keeps in the command list.
+
+    It is a shell convention for ending option parsing, not part of the
+    agent's command line; leaving it in makes ``Popen`` look for a program
+    named ``--``.
+    """
+    kept = list(command or [])
+    while kept and kept[0] == "--":
+        kept.pop(0)
+    return kept
+
+
 def coord_acp_probe(args: argparse.Namespace) -> None:
     """Does this program speak ACP, and can we prove it? Read-only apart from a
     short-lived child process that is stopped before this returns.
@@ -3985,17 +3998,39 @@ def coord_acp_probe(args: argparse.Namespace) -> None:
     nothing reaches the agent's conversation.  Treating a handshake as evidence
     of delivery is the exact confusion ``coord-delivery-status`` refuses.
     """
-    command = list(args.command)
-    # ``REMAINDER`` keeps the ``--`` separator; it is a shell convention, not
-    # part of the agent's command line.
-    while command and command[0] == "--":
-        command.pop(0)
+    command = _strip_separator(args.command)
     if not command:
         raise ProtocolError("coord-acp-probe needs a command after --")
     result = acp_probe.handshake(command, cwd=args.cwd, timeout=args.timeout,
                                 open_session=not args.initialize_only)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if args.strict and result["status"] != acp_probe.READY:
+        raise SystemExit(1)
+
+
+def coord_acp_prompt(args: argparse.Namespace) -> None:
+    """Send one prompt turn over ACP. This reaches another agent; it needs --apply.
+
+    The reply is the agent's own text on the same pipe the request left on, so
+    it is read-back in a way a UIA transcription is not. It is still not an
+    acknowledgement, and this command says so in its own output rather than
+    letting a caller read "responded" as "acked".
+    """
+    if not args.apply:
+        raise ProtocolError(
+            "coord-acp-prompt sends a prompt to another agent; pass --apply to confirm")
+    command = _strip_separator(args.command)
+    if not command:
+        raise ProtocolError("coord-acp-prompt needs a command after --")
+    if args.text_file:
+        text = args.text_file.read_text(encoding="utf-8")
+    else:
+        text = args.text or ""
+    if not text.strip():
+        raise ProtocolError("coord-acp-prompt needs --text or --text-file")
+    result = acp_probe.prompt(command, text, cwd=args.cwd, timeout=args.timeout)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.strict and result.get("delivery_state") != acp_probe.AGENT_RESPONDED:
         raise SystemExit(1)
 
 
@@ -4968,6 +5003,23 @@ def build_parser() -> argparse.ArgumentParser:
     dacp.add_argument("--strict", action="store_true",
                       help="exit 1 unless the probe reaches READY")
     dacp.set_defaults(func=coord_acp_probe)
+    dprompt = commands.add_parser(
+        "coord-acp-prompt",
+        help="send one prompt turn over ACP; reaches another agent, needs --apply")
+    dprompt.add_argument("command", nargs=argparse.REMAINDER,
+                         help="the agent command, e.g. -- opencode acp")
+    dprompt.add_argument("--cwd", type=Path, default=None,
+                         help="session working directory (defaults to the current one)")
+    dprompt.add_argument("--timeout", type=float, default=120.0,
+                         help="seconds to wait for the turn to finish")
+    dprompt.add_argument("--text", default="", help="the prompt text")
+    dprompt.add_argument("--text-file", type=Path, default=None,
+                         help="read the prompt from this file instead of --text")
+    dprompt.add_argument("--apply", action="store_true",
+                         help="confirm that this prompt is sent to another agent")
+    dprompt.add_argument("--strict", action="store_true",
+                         help="exit 1 unless the agent produced its own text")
+    dprompt.set_defaults(func=coord_acp_prompt)
     jdeclare = commands.add_parser(
         "coord-join-declare",
         help="declare which coordination root this project joins (refuses roots that are not real)")

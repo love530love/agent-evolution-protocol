@@ -1,8 +1,8 @@
 {
   "by_risk": {
-    "irreversible": 15,
-    "mutating": 81,
-    "read-only": 24
+    "irreversible": 16,
+    "mutating": 78,
+    "read-only": 27
   },
   "commands": [
     {
@@ -311,6 +311,82 @@
       "name": "coord-acp-probe",
       "purpose": "Does this program speak ACP, and can we prove it?",
       "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "command",
+          "flags": [],
+          "help": "the agent command, e.g. -- opencode acp",
+          "kind": "positional",
+          "nargs": "...",
+          "required": true
+        },
+        {
+          "dest": "cwd",
+          "flags": [
+            "--cwd"
+          ],
+          "help": "session working directory (defaults to the current one)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 120.0,
+          "dest": "timeout",
+          "flags": [
+            "--timeout"
+          ],
+          "help": "seconds to wait for the turn to finish",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "text",
+          "flags": [
+            "--text"
+          ],
+          "help": "the prompt text",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "text_file",
+          "flags": [
+            "--text-file"
+          ],
+          "help": "read the prompt from this file instead of --text",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "apply",
+          "flags": [
+            "--apply"
+          ],
+          "help": "confirm that this prompt is sent to another agent",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "strict",
+          "flags": [
+            "--strict"
+          ],
+          "help": "exit 1 unless the agent produced its own text",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-acp-prompt",
+      "purpose": "Send one prompt turn over ACP.",
+      "risk": "irreversible"
     },
     {
       "arguments": [
@@ -3285,7 +3361,7 @@
       "documented": true,
       "name": "coord-dispatch-depth",
       "purpose": "Report how far an agent sits from a human, and whether it may dispatch.",
-      "risk": "mutating"
+      "risk": "read-only"
     },
     {
       "arguments": [
@@ -4553,7 +4629,7 @@
       "documented": true,
       "name": "coord-proc-census",
       "purpose": "Which live processes can AEP prove are its own?",
-      "risk": "mutating"
+      "risk": "read-only"
     },
     {
       "arguments": [
@@ -5285,7 +5361,7 @@
       "documented": true,
       "name": "coord-target-cooldown",
       "purpose": "Why is the scheduler not sending to this agent?",
-      "risk": "mutating"
+      "risk": "read-only"
     },
     {
       "arguments": [
@@ -7699,9 +7775,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 120,
-  "digest": "sha256:b88ca2d7926b2089f9554c81659922e5564487c44dc6cca9f891cbb0d33025a5",
-  "documented": 58,
+  "count": 121,
+  "digest": "sha256:f26cc5cca4af9f857c073ae0803f34bc9d85d145925ba014539e2fb84cc10056",
+  "documented": 59,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

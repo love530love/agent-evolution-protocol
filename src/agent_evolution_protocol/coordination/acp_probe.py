@@ -12,10 +12,18 @@ so this module only answers the question and never acts on the answer.
 ``READY`` means: the program started, answered ``initialize`` with a matching
 protocol version, and answered ``session/new`` with a session id.  It does
 **not** mean a message was delivered.  A session that was created and then
-abandoned is a handshake, not a conversation, and this module never sends
-``session/prompt`` -- sending one would be an external action taken on the
-strength of a probe, which is exactly the mistake ``delivery_preflight``
-exists to prevent.
+abandoned is a handshake, not a conversation, and ``handshake`` never sends
+``session/prompt`` -- doing so would be an external action taken on the strength
+of a probe, which is exactly the mistake ``delivery_preflight`` exists to
+prevent.
+
+Sending is a separate function, ``prompt``, and it is named for what it does.
+It returns ``AGENT_RESPONDED`` only when the agent's model actually emitted text
+for this session.  That is the strongest evidence any AEP transport has produced
+so far -- the reply arrives on the same pipe the request left on, so there is no
+OCR and no transcription to trust -- and it is still **not** an acknowledgement:
+nothing in the prompt asked the agent to confirm it accepted a task, so
+``agent_acknowledged`` stays ``False``.
 
 **Wire format**
 
@@ -39,9 +47,11 @@ import json
 import os
 from pathlib import Path
 import queue
+import signal
 import subprocess
 import threading
 import time
+from uuid import uuid4
 
 SCHEMA = "aep-acp-probe-v1"
 
@@ -143,9 +153,69 @@ def session_new_request(request_id: int, cwd, *, mcp_servers=()) -> dict:
             "params": session_new_params(cwd, mcp_servers=mcp_servers)}
 
 
+def prompt_params(session_id: str, text: str, *, resources=()) -> dict:
+    """A ``session/prompt`` payload carrying text and, optionally, resources.
+
+    Only block types negotiated during ``initialize`` may be sent; this client
+    declares no prompt capabilities beyond text, so callers that pass
+    *resources* are asking the agent to accept a block the client never
+    advertised.
+    """
+    if not isinstance(session_id, str) or not session_id:
+        raise ValueError("session_id is required")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("prompt text must be a non-empty string")
+    blocks = [{"type": "text", "text": text}]
+    blocks.extend(resources)
+    return {"sessionId": session_id, "prompt": blocks}
+
+
+#: The five values ACP defines for ``stopReason``.
+STOP_REASONS = frozenset({"end_turn", "max_tokens", "max_turn_requests",
+                          "refusal", "cancelled"})
+
+#: What the turn produced, strongest evidence last.  ``AGENT_RESPONDED`` means
+#: the agent's model emitted text for this session; it is *not* an ACK, because
+#: nothing in the prompt asked for one.
+NOT_SENT = "NOT_SENT"
+AGENT_SILENT = "AGENT_SILENT"
+AGENT_RESPONDED = "AGENT_RESPONDED"
+AGENT_REFUSED = "AGENT_REFUSED"
+TURN_CANCELLED = "TURN_CANCELLED"
+
+
 # --------------------------------------------------------------------------- #
 # client
 # --------------------------------------------------------------------------- #
+def _contain(pid: int):
+    """Put *pid* in a kill-on-close Job so its descendants cannot outlive us.
+
+    Measured, not assumed: without this, an ACP turn against OpenCode left a
+    ``serve --service`` daemon running after the direct child exited, and
+    ``process_census`` is what found it.  Killing the direct child is the
+    obvious thing and it is not enough.
+
+    Returns ``None`` when containment is unavailable.  That is reported rather
+    than hidden: a caller that believes the tree was stopped when it was not is
+    worse off than one told the truth.
+
+    The ``AEPProbe`` prefix is reused deliberately.  ``windows_job._name``
+    accepts only ``AEP(Validation|External|Probe|Resident)-<32 hex>`` so that a
+    corrupted receipt cannot point the module at an unrelated job object, and
+    an ACP probe *is* a bounded probe run -- inventing a fifth prefix would
+    widen that allowlist for a naming preference.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        from .windows_job import Job
+        job = Job.create("AEPProbe-" + uuid4().hex)
+        job.assign_process(pid)
+        return job
+    except (OSError, ImportError, ValueError, AttributeError):
+        return None
+
+
 class _Reader(threading.Thread):
     """Drain the child's stdout into a queue.
 
@@ -182,8 +252,12 @@ class Client:
         self.timeout = float(timeout)
         self._env = env
         self._process: subprocess.Popen | None = None
-        self._lines: "queue.Queue[str | None]" = queue.Queue()
+        self._job = None
+        self.contained = False
+        self.tree_stopped_verified = False
+        self.pipe_drained = True
         self._reader: _Reader | None = None
+        self._lines: "queue.Queue[str | None]" = queue.Queue()
         self._next_id = 1
         self.notifications: list[str] = []
         self.junk_lines = 0
@@ -196,7 +270,12 @@ class Client:
             self.command, cwd=self.cwd, env=self._env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             shell=False, text=True, encoding="utf-8", errors="replace",
-            bufsize=1, creationflags=flags)
+            bufsize=1, creationflags=flags,
+            # POSIX has no Job Object; a new session is the equivalent handle,
+            # and it is the only way to signal the group rather than one pid.
+            start_new_session=(os.name != "nt"))
+        self._job = _contain(self._process.pid)
+        self.contained = self._job is not None or os.name != "nt"
         self._reader = _Reader(self._process.stdout, self._lines)
         self._reader.start()
         return self
@@ -204,16 +283,52 @@ class Client:
     def __exit__(self, *exc_info) -> None:
         self.close()
 
-    def close(self) -> bool:
-        """Stop the exact handle this client opened, never a process by name.
+    def _stop_group(self) -> None:
+        """Signal the child's whole session on POSIX, where there is no Job."""
+        if os.name == "nt" or self._process is None:
+            return
+        try:
+            pgid = os.getpgid(self._process.pid)
+        except (OSError, AttributeError):
+            return
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(pgid, sig)
+            except OSError:
+                return
+            try:
+                self._process.wait(timeout=3)
+                return
+            except subprocess.TimeoutExpired:
+                continue
 
-        Returns whether the child is confirmed gone.  ``terminate()`` returning
-        without error says nothing about the process state, so the exit code is
-        the only thing trusted here.
+    def close(self) -> bool:
+        """Stop the exact tree this client opened, never a process by name.
+
+        Returns whether every descendant is confirmed gone.  Killing only the
+        direct child is not enough and the difference is not theoretical:
+        OpenCode spawns a persistent ``serve --service`` daemon, and the first
+        version of this module reported ``child_stopped: true`` while that
+        daemon kept running.  ``process_census`` is what found it.
+
+        The order below is load-bearing.  Closing a pipe that another thread is
+        blocked reading waits for the read to finish, and the read only
+        finishes when *every* writer lets go -- so a surviving grandchild holds
+        ``close()`` open for its whole lifetime.  Measured: 60.3 s for a turn
+        that had finished in under a second.  Kill the tree first, join the
+        reader, and only then close the pipes.
         """
         process, self._process = self._process, None
+        job, self._job = self._job, None
         if process is None:
             return True
+        if job is not None:
+            try:
+                job.terminate()
+            except OSError:
+                pass
+        else:
+            self._stop_group()
         for step in (process.terminate, process.kill):
             if process.poll() is not None:
                 break
@@ -225,12 +340,41 @@ class Client:
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 continue
-        for stream in (process.stdin, process.stdout, process.stderr):
+        if job is not None:
             try:
-                if stream is not None:
-                    stream.close()
+                deadline = time.monotonic() + 3.0
+                while job.active_processes() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.tree_stopped_verified = not job.active_processes()
             except OSError:
-                pass
+                self.tree_stopped_verified = False
+            finally:
+                try:
+                    job.close()
+                except OSError:
+                    pass
+        else:
+            # No Job, so no way to enumerate the tree.  Saying "stopped" here
+            # would be a claim about processes this client never observed --
+            # measured: without a Job the direct child dies and a grandchild
+            # keeps running for its full lifetime.
+            self.tree_stopped_verified = False
+        reader, self._reader = self._reader, None
+        if reader is not None:
+            reader.join(2.0)
+        if reader is None or not reader.is_alive():
+            for stream in (process.stdin, process.stdout, process.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except OSError:
+                    pass
+            self.pipe_drained = True
+        else:
+            # A writer still holds the pipe.  Leaking one handle until it exits
+            # is cheaper than blocking the caller for that long, and the
+            # census reports the survivor instead of this function hiding it.
+            self.pipe_drained = False
         return process.poll() is not None
 
     # -- messaging ---------------------------------------------------------
@@ -261,8 +405,15 @@ class Client:
         except AcpTransportError:
             pass
 
-    def request(self, method: str, params: dict, *, timeout: float | None = None) -> dict:
+    def request(self, method: str, params: dict, *, timeout: float | None = None,
+                sink: list | None = None) -> dict:
         """Send one request and return its ``result``.
+
+        ``sink`` collects the ``params`` of every ``session/update``
+        notification seen while waiting.  A prompt turn answers on the same
+        pipe it streams on, so the updates *are* the read-back -- but they
+        arrive interleaved with the response, and dropping them would throw
+        away the only evidence the agent produced anything.
 
         Raises ``AcpTransportError`` on a JSON-RPC error, a timeout, or EOF --
         the three ways a peer can fail to answer.
@@ -291,6 +442,10 @@ class Client:
                     self._answer(message)
                 else:
                     self.notifications.append(str(message["method"]))
+                    if sink is not None and message["method"] == "session/update":
+                        params_seen = message.get("params")
+                        if isinstance(params_seen, dict):
+                            sink.append(params_seen)
                 continue
             if message.get("id") != request_id:
                 continue
@@ -382,6 +537,9 @@ def handshake(command: list[str], *, cwd=None, timeout: float = 20.0,
         evidence["client_requests_refused"] = list(client.refused)
         evidence["non_acp_lines"] = client.junk_lines
         evidence["child_stopped"] = client.close()
+        evidence["contained"] = client.contained
+        evidence["tree_stopped_verified"] = client.tree_stopped_verified
+        evidence["pipe_drained"] = client.pipe_drained
 
 
 def looks_like_acp_argv(argv: list[str]) -> bool:
@@ -392,3 +550,131 @@ def looks_like_acp_argv(argv: list[str]) -> bool:
     """
     return any(str(part).lower() in ("acp", "--acp", "--stdio-acp")
                or "acp" in str(part).lower() for part in argv[1:])
+
+
+# --------------------------------------------------------------------------- #
+# prompt turn
+# --------------------------------------------------------------------------- #
+def summarise_updates(updates: list[dict]) -> dict:
+    """Fold ``session/update`` notifications into counts and the agent's text.
+
+    Text is joined in arrival order because the protocol does not promise one
+    chunk per message and a caller that reads only the first chunk will report
+    a truncated reply as a complete one.
+    """
+    counts: dict[str, int] = {}
+    agent_text: list[str] = []
+    thought_text: list[str] = []
+    tool_calls: list[str] = []
+    usage: dict = {}
+    for params in updates:
+        if not isinstance(params, dict):
+            continue
+        update = params.get("update")
+        if not isinstance(update, dict):
+            continue
+        kind = str(update.get("sessionUpdate") or "")
+        if not kind:
+            continue
+        counts[kind] = counts.get(kind, 0) + 1
+        content = update.get("content")
+        if isinstance(content, dict) and content.get("type") == "text":
+            text = content.get("text")
+            if isinstance(text, str):
+                if kind == "agent_message_chunk":
+                    agent_text.append(text)
+                elif kind == "agent_thought_chunk":
+                    thought_text.append(text)
+        if kind in ("tool_call", "tool_call_update"):
+            identifier = update.get("toolCallId")
+            if isinstance(identifier, str) and identifier not in tool_calls:
+                tool_calls.append(identifier)
+        if kind == "usage_update":
+            usage = {"used": update.get("used"), "size": update.get("size"),
+                     "cost": update.get("cost")}
+    return {"counts": counts, "agent_text": "".join(agent_text),
+            "thought_text": "".join(thought_text), "tool_calls": tool_calls,
+            "usage": usage}
+
+
+def prompt(command: list[str], text: str, *, cwd=None, timeout: float = 120.0,
+           env: dict | None = None) -> dict:
+    """Send one prompt turn and report exactly what came back.
+
+    This is the first transport that can produce its own read-back: the agent
+    answers on the same pipe it streams on, so the reply text is evidence in a
+    way a UIA transcription is not.
+
+    It is still **not** an acknowledgement.  ``AGENT_RESPONDED`` means the model
+    emitted text for this session; nothing in the prompt asked the agent to
+    confirm it accepted a task, so a caller that treats this as ``AGENT_ACK``
+    is inventing a signal that was never sent.
+    """
+    evidence: dict = {"schema": SCHEMA,
+                      "command": [str(part) for part in (command or [])],
+                      "delivery_state": NOT_SENT,
+                      "agent_acknowledged": False,
+                      "note": ("The agent's own output is the evidence here. It is "
+                               "not an acknowledgement of a task: no prompt asks "
+                               "for one, so none is claimed.")}
+    missing = _missing_executable(command)
+    if missing is not None:
+        evidence.update(status=UNAVAILABLE, reason=missing)
+        return evidence
+
+    started = time.monotonic()
+    client = Client(command, cwd=cwd, timeout=timeout, env=env)
+    try:
+        client.__enter__()
+    except (OSError, ValueError) as exc:
+        evidence.update(status=UNAVAILABLE, reason=f"{type(exc).__name__}: {exc}")
+        return evidence
+
+    try:
+        initialized = client.request("initialize", initialize_params())
+        evidence["agent_info"] = initialized.get("agentInfo")
+        version = initialized.get("protocolVersion")
+        if version != PROTOCOL_VERSION:
+            evidence.update(status=PROTOCOL_MISMATCH,
+                            reason=f"agent answered protocolVersion {version!r}")
+            return evidence
+        session = client.request("session/new", session_new_params(cwd or Path.cwd()))
+        session_id = session.get("sessionId")
+        if not isinstance(session_id, str) or not session_id:
+            evidence.update(status=NO_HANDSHAKE,
+                            reason="session/new returned no sessionId")
+            return evidence
+        evidence["session_opened"] = True
+
+        updates: list[dict] = []
+        result = client.request("session/prompt", prompt_params(session_id, text),
+                                timeout=timeout, sink=updates)
+        stop_reason = result.get("stopReason")
+        summary = summarise_updates(updates)
+        evidence.update(status=READY, stop_reason=stop_reason,
+                        stop_reason_known=stop_reason in STOP_REASONS,
+                        **summary)
+        if stop_reason == "refusal":
+            evidence["delivery_state"] = AGENT_REFUSED
+        elif stop_reason == "cancelled":
+            evidence["delivery_state"] = TURN_CANCELLED
+        elif summary["agent_text"].strip():
+            evidence["delivery_state"] = AGENT_RESPONDED
+        else:
+            # A stop reason with no text is a completed turn that said nothing.
+            # Reporting it as a response would turn silence into a receipt.
+            evidence["delivery_state"] = AGENT_SILENT
+        return evidence
+    except AcpTransportError as exc:
+        message = str(exc)
+        evidence.update(status=TIMEOUT if "within the deadline" in message else REFUSED,
+                        reason=message[:500])
+        return evidence
+    finally:
+        evidence["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        evidence["client_requests_refused"] = list(client.refused)
+        evidence["non_acp_lines"] = client.junk_lines
+        evidence["child_stopped"] = client.close()
+        evidence["contained"] = client.contained
+        evidence["tree_stopped_verified"] = client.tree_stopped_verified
+        evidence["pipe_drained"] = client.pipe_drained
