@@ -30,6 +30,7 @@ from . import action_verification as av
 from . import acp_probe
 from . import delivery_audit
 from . import delivery_preflight
+from . import host_capabilities
 from . import presence
 from . import process_census
 from . import target_cooldown
@@ -262,6 +263,61 @@ def acp_handshake(root, options: dict) -> dict:
         not_checked=("delivery",))
 
 
+def host_capabilities_action(root, options: dict) -> dict:
+    """What can this host read state with, and which rows were actually run?"""
+    result = host_capabilities.matrix()
+    errors = result.get("errors") or []
+    check = av.check("probes_completed", av.FAIL if errors else av.PASS,
+                     evidence={"rows": len(result.get("capabilities") or []),
+                               "errors": errors},
+                     reason="PROBE_ERROR" if errors else "",
+                     note="a probe that raised is reported as an error, not as absent")
+    verdict = av.verdict([check], required=("probes_completed",))
+    missing = result.get("missing") or []
+    return report.from_verdict(
+        "capabilities", verdict,
+        evidence={"available": result.get("available"),
+                  "missing": missing,
+                  "exercised": result.get("exercised"),
+                  "unexercised": result.get("unexercised"),
+                  "tiers": result.get("tiers"),
+                  "capabilities": result.get("capabilities")},
+        next_step=("nothing is missing on this host" if not missing else
+                   "the missing rows are tools this host does not have; "
+                   "a missing tool is not a broken check"),
+        intent="what can this host read state with",
+        not_checked=("clipboard_channel", "ocr_engine", "elevated_targets"))
+
+
+def window_geometry(root, options: dict) -> dict:
+    """Monitor work areas and DPI, as numbers, for callers that scale coordinates."""
+    result = host_capabilities.monitors()
+    if not result.get("available"):
+        return report.report(
+            "window-geometry", verified=None, reason=str(result.get("why_not") or ""),
+            evidence={"format": result.get("format"),
+                      "stdout": result.get("stdout", "")},
+            next_step="install PowerToys, or do not scale coordinates by DPI",
+            intent="what is the monitor geometry",
+            not_checked=("window_position", "composer_band"))
+    complete = bool(result.get("complete"))
+    check = av.check("geometry_parsed", av.PASS if complete else av.FAIL,
+                     evidence={"monitors": len(result.get("monitors") or []),
+                               "incomplete": [row["label"] for row
+                                              in result.get("monitors") or []
+                                              if not row.get("complete")]},
+                     reason="" if complete else "UNPARSED_FIELD",
+                     note="text output: a format change shows up here as a failure, "
+                          "not as zeros")
+    verdict = av.verdict([check], required=("geometry_parsed",))
+    return report.from_verdict(
+        "window-geometry", verdict,
+        evidence={"monitors": result.get("monitors"), "format": result.get("format")},
+        next_step="" if complete else "read the raw output and update the parser",
+        intent="what is the monitor geometry",
+        not_checked=("window_position", "composer_band"))
+
+
 ACTIONS = {spec.name: spec for spec in (
     Action("diagnose-delivery",
            "Name the one thing blocking delivery to an agent (read-only, 3 checks)",
@@ -275,6 +331,12 @@ ACTIONS = {spec.name: spec for spec in (
     Action("acp-handshake",
            "Does a command speak ACP (spawns one short-lived child, sends no prompt)",
            acp_handshake, reads_only=False, options=("command", "cwd", "timeout")),
+    Action("capabilities",
+           "What can this host read state with, ordered by source of truth (read-only)",
+           host_capabilities_action),
+    Action("window-geometry",
+           "Monitor work areas and DPI as numbers, for coordinate scaling (read-only)",
+           window_geometry),
 )}
 
 
