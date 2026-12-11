@@ -261,3 +261,73 @@ class ApplyGateTests(unittest.TestCase):
         with mock.patch.dict(catalog.ACTIONS, {"pretend": self._spec()}):
             payload = catalog.run("pretend", root=".", apply=True)
         self.assertEqual(payload["status"], ar.DONE)
+
+
+class FleetTests(unittest.TestCase):
+    """The sweep reads presence once, and says how complete its picture is."""
+
+    def _snapshot(self, names):
+        calls = []
+
+        def snapshot(root):
+            calls.append(1)
+            return {"agents": [{"agent": name, "state": "online"} for name in names]}
+
+        return snapshot, calls
+
+    def test_the_presence_directory_is_read_once_per_sweep(self):
+        """Measured 2026-12-11: one snapshot costs 2.1-3.3 s for 20 agents.
+
+        Reading it per agent made a 12-agent sweep take 61 s, which is the
+        difference between a hub decision and a coffee break.
+        """
+        snapshot, calls = self._snapshot(["a", "b", "c"])
+        with mock.patch.object(catalog.presence, "snapshot", snapshot), \
+                mock.patch.object(catalog, "_channel_check", lambda root, agent: _ok("channel")), \
+                mock.patch.object(catalog, "_cooldown_check", lambda root, agent: _ok("cooldown")):
+            payload = catalog.run("fleet", root=".", options={})
+        self.assertEqual(len(calls), 1, "presence was read once per agent")
+        self.assertEqual(payload["evidence"]["counts"]["total"], 3)
+
+    def test_no_agents_is_unverified_not_an_empty_success(self):
+        snapshot, _ = self._snapshot([])
+        with mock.patch.object(catalog.presence, "snapshot", snapshot):
+            payload = catalog.run("fleet", root=".", options={})
+        self.assertEqual(payload["status"], ar.UNVERIFIED)
+        self.assertEqual(payload["why_not"], "NO_AGENTS")
+
+    def test_a_reachable_agent_is_named(self):
+        snapshot, _ = self._snapshot(["qoder"])
+        with mock.patch.object(catalog.presence, "snapshot", snapshot), \
+                mock.patch.object(catalog, "_channel_check", lambda root, agent: _ok("channel")), \
+                mock.patch.object(catalog, "_cooldown_check", lambda root, agent: _ok("cooldown")):
+            payload = catalog.run("fleet", root=".", options={})
+        self.assertEqual(payload["status"], ar.DONE)
+        self.assertEqual(payload["evidence"]["reachable"], ["qoder"])
+        self.assertIn("1 of 1", payload["summary"])
+
+    def test_an_unjudged_agent_makes_the_picture_incomplete(self):
+        snapshot, _ = self._snapshot(["ghost"])
+        with mock.patch.object(catalog.presence, "snapshot",
+                               lambda root: {"agents": []}), \
+                mock.patch.object(catalog, "_channel_check", lambda root, agent: _ok("channel")), \
+                mock.patch.object(catalog, "_cooldown_check", lambda root, agent: _ok("cooldown")):
+            payload = catalog.run("fleet", root=".", options={"to": "ghost"})
+        self.assertEqual(payload["status"], ar.UNVERIFIED)
+        self.assertEqual(payload["evidence"]["unknown"], ["ghost"])
+
+    def test_a_named_target_does_not_need_discovery(self):
+        with mock.patch.object(catalog.presence, "snapshot",
+                               lambda root: {"agents": []}), \
+                mock.patch.object(catalog, "_channel_check", lambda root, agent: _ok("channel")), \
+                mock.patch.object(catalog, "_cooldown_check", lambda root, agent: _ok("cooldown")):
+            payload = catalog.run("fleet", root=".", options={"to": "qoder"})
+        self.assertEqual(payload["evidence"]["counts"]["total"], 1)
+
+    def test_the_limit_caps_the_sweep(self):
+        snapshot, _ = self._snapshot(["a", "b", "c", "d"])
+        with mock.patch.object(catalog.presence, "snapshot", snapshot), \
+                mock.patch.object(catalog, "_channel_check", lambda root, agent: _ok("channel")), \
+                mock.patch.object(catalog, "_cooldown_check", lambda root, agent: _ok("cooldown")):
+            payload = catalog.run("fleet", root=".", options={"limit": 2})
+        self.assertEqual(payload["evidence"]["counts"]["total"], 2)

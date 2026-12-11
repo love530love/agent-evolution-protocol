@@ -66,3 +66,10 @@ src/agent_evolution_protocol/coordination/messages/
 # committing it would push one machine's shared root onto every clone, which is
 # the copy-poisoning vector that .aep/workspace.json is already excluded for.
 /.aep/join.json
+
+# `coord-improvement self-test` output. Each run creates a throwaway workspace and
+# coordination root under here; the evidence is meant to be read on the machine
+# that produced it, not carried into every clone.
+/.ci-acceptance/
+# Machine-local scratch: probe dumps, one-off scripts, captured output.
+/.local/

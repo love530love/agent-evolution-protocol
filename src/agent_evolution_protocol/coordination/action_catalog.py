@@ -69,8 +69,15 @@ class UnknownAction(ValueError):
 # --------------------------------------------------------------------------- #
 # individual checks
 # --------------------------------------------------------------------------- #
-def _presence_check(root, agent: str) -> dict:
-    snapshot = presence.snapshot(root)
+def _presence_check(root, agent: str, snapshot: dict | None = None) -> dict:
+    """Is this agent online, by its own heartbeat?
+
+    ``snapshot`` is accepted so a sweep can read the presence directory once.
+    Measured 2026-12-11: one snapshot costs 2.1-3.3 s for 20 agents (it globs
+    messages and assignments per agent), so a 12-agent sweep that re-read it per
+    agent spent 61 s doing the same work twelve times.
+    """
+    snapshot = snapshot if isinstance(snapshot, dict) else presence.snapshot(root)
     rows = snapshot.get("agents") or []
     row = next((item for item in rows if item.get("agent") == agent), None)
     if row is None:
@@ -318,6 +325,82 @@ def window_geometry(root, options: dict) -> dict:
         not_checked=("window_position", "composer_band"))
 
 
+def _discover_targets(root, options: dict, snapshot: dict | None = None) -> list[str]:
+    """Who is in the picture: the named target, or everyone with a heartbeat."""
+    wanted = str(options.get("to") or "").strip()
+    if wanted:
+        return [wanted]
+    snapshot = snapshot if isinstance(snapshot, dict) else presence.snapshot(root)
+    return sorted({row.get("agent") for row in snapshot.get("agents") or []
+                   if isinstance(row.get("agent"), str) and row.get("agent")})
+
+
+def fleet(root, options: dict) -> dict:
+    """One sweep: who can be reached right now, and the single blocker for each.
+
+    A hub that has to run four commands per agent is not a hub; it is a
+    checklist.  This calls exactly the checks ``diagnose-delivery`` calls -- no
+    new rule, no new claim -- and returns them side by side so a coordinator can
+    decide in one look instead of N.
+
+    ``verified`` here is about the *sweep*, not the fleet: ``DONE`` means every
+    discovered agent got a definite answer, ``UNVERIFIED`` means at least one
+    could not be judged.  A fleet where nobody is reachable is still a complete
+    answer, and saying otherwise would turn a bad result into a broken tool.
+    """
+    snapshot = presence.snapshot(root)
+    targets = _discover_targets(root, options, snapshot)
+    if not targets:
+        return report.report(
+            "fleet", verified=None, reason="NO_AGENTS",
+            evidence={"presence_agents": 0},
+            next_step="no heartbeat exists yet; an agent has to signal presence before "
+                      "it can be considered",
+            intent="who can be reached right now",
+            not_checked=("os_process", "window"))
+    limit = int(options.get("limit") or 0)
+    if limit > 0:
+        targets = targets[:limit]
+
+    rows = []
+    for agent in targets:
+        checks = [_presence_check(root, agent, snapshot),
+                  _channel_check(root, agent),
+                  _cooldown_check(root, agent)]
+        verdict = av.verdict(checks, required=("presence", "channel", "cooldown"))
+        first_failure = next((check for check in checks
+                              if check.get("outcome") == av.FAIL), None)
+        rows.append({
+            "agent": agent,
+            "status": report.status_for(verdict.get("verified")),
+            "verified": verdict.get("verified"),
+            "why_not": "" if verdict.get("verified") is True
+                        else str(verdict.get("reason") or ""),
+            "blocking_check": str((first_failure or {}).get("check") or ""),
+            "readiness": str((checks[1].get("evidence") or {}).get("readiness") or ""),
+        })
+
+    reachable = [row["agent"] for row in rows if row["status"] == report.DONE]
+    unknown = [row["agent"] for row in rows if row["status"] == report.UNVERIFIED]
+    check = av.check("sweep_complete", av.UNKNOWN if unknown else av.PASS,
+                     evidence={"agents": len(rows), "reachable": len(reachable),
+                               "unknown": unknown},
+                     reason="CHECK_UNKNOWN" if unknown else "",
+                     note="a sweep with an unjudged agent is not a complete picture")
+    verdict = av.verdict([check], required=("sweep_complete",))
+    return report.from_verdict(
+        "fleet", verdict,
+        evidence={"agents": rows, "reachable": reachable, "unknown": unknown,
+                  "counts": {"total": len(rows), "reachable": len(reachable),
+                             "unknown": len(unknown)}},
+        next_step=("" if len(reachable) == len(rows) else
+                   "run diagnose-delivery for any agent whose blocking_check is set"),
+        intent="who can be reached right now",
+        not_checked=("os_process", "window"),
+        detail=f"{len(reachable)} of {len(rows)} reachable"
+               + (f"; {len(unknown)} unjudged" if unknown else "") + ".")
+
+
 ACTIONS = {spec.name: spec for spec in (
     Action("diagnose-delivery",
            "Name the one thing blocking delivery to an agent (read-only, 3 checks)",
@@ -337,6 +420,9 @@ ACTIONS = {spec.name: spec for spec in (
     Action("window-geometry",
            "Monitor work areas and DPI as numbers, for coordinate scaling (read-only)",
            window_geometry),
+    Action("fleet",
+           "One sweep: who can be reached now and the single blocker for each (read-only)",
+           fleet, options=("to", "limit")),
 )}
 
 

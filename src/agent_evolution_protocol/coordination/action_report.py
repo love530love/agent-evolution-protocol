@@ -61,7 +61,8 @@ _FALLBACK_REASON = {
 }
 
 
-def _sentence(action: str, status: str, why_not: str, next_step: str) -> str:
+def _sentence(action: str, status: str, why_not: str, next_step: str,
+              detail: str = "") -> str:
     """One line a person can read without knowing the schema."""
     if status == DONE:
         line = f"{action}: done, and checked."
@@ -71,29 +72,39 @@ def _sentence(action: str, status: str, why_not: str, next_step: str) -> str:
         line = f"{action}: ran, but nothing proves it -- {why_not}."
     else:
         line = f"{action}: not attempted -- {why_not}."
+    if detail:
+        line += " " + str(detail).strip()
     if next_step:
         line += f" Next: {next_step}"
     return line
 
 
+def status_for(verified: "bool | None") -> str:
+    """The status a tri-state verdict maps to.  One place, no exceptions."""
+    if verified is True:
+        return DONE
+    if verified is False:
+        return FAILED
+    if verified is None:
+        return UNVERIFIED
+    raise ValueError("verified must be True, False or None")
+
+
 def report(action: str, *, verified: "bool | None", reason: str = "",
            checks: Iterable[dict] = (), evidence: dict | None = None,
            next_step: str = "", intent: str = "",
-           not_checked: Iterable[str] = ()) -> dict:
+           not_checked: Iterable[str] = (), detail: str = "") -> dict:
     """Build the envelope from a tri-state verdict.
 
     ``verified`` must be one of the three values ``action_verification`` uses.
     ``None`` is not a stand-in for ``False``: it means the question was never
     answered, and it maps to ``UNVERIFIED`` rather than to a failure.
+
+    ``detail`` is appended to the summary and nothing else.  It exists so a
+    composite action can say "2 of 6 reachable" without touching the fields
+    that carry the claim -- prose may add facts, never soften a verdict.
     """
-    if verified is True:
-        status = DONE
-    elif verified is False:
-        status = FAILED
-    elif verified is None:
-        status = UNVERIFIED
-    else:
-        raise ValueError("verified must be True, False or None")
+    status = status_for(verified)
 
     action = str(action or "").strip()
     if not action:
@@ -118,13 +129,14 @@ def report(action: str, *, verified: "bool | None", reason: str = "",
         "not_checked": [str(item) for item in not_checked],
         "next": str(next_step or ""),
     }
-    payload["summary"] = _sentence(action, status, why_not, payload["next"])
+    payload["summary"] = _sentence(action, status, why_not, payload["next"],
+                                   detail=detail)
     return payload
 
 
 def from_verdict(action: str, verdict: dict, *, evidence: dict | None = None,
                  next_step: str = "", intent: str = "",
-                 not_checked: Iterable[str] = ()) -> dict:
+                 not_checked: Iterable[str] = (), detail: str = "") -> dict:
     """Adapt an ``action_verification.verdict()`` result.
 
     One conversion point, so the two vocabularies cannot drift apart.  The
@@ -137,7 +149,7 @@ def from_verdict(action: str, verdict: dict, *, evidence: dict | None = None,
                   reason=str(verdict.get("reason") or ""),
                   checks=verdict.get("checks") or (),
                   evidence=evidence, next_step=next_step, intent=intent,
-                  not_checked=not_checked)
+                  not_checked=not_checked, detail=detail)
 
 
 def refuse(action: str, reason: str, *, next_step: str = "",
