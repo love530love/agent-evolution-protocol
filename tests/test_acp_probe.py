@@ -7,10 +7,12 @@ mock of itself would only prove the mock works.
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 from agent_evolution_protocol.coordination import acp_probe as acp
 
@@ -139,16 +141,27 @@ class _FakeAgent(unittest.TestCase):
 
 
 def _alive(pid: int) -> bool:
-    """Whether *pid* still exists, using the census on Windows.
+    """Whether *pid* is a process that can still do anything.
 
     ``os.kill(pid, 0)`` is not a liveness probe on Windows -- anything other
     than a console event calls ``TerminateProcess``, so the check would kill
     the very process it was asked about.
+
+    On POSIX a zombie counts as gone.  It has exited; the only thing left is a
+    ``/proc`` entry its parent has not reaped, and its parent here is the agent
+    we just killed, so init owns that cleanup.  Counting the entry as alive
+    would fail a correct implementation on a timing detail -- and it did, on
+    the first Linux CI run.
     """
     if os.name == "nt":
         from agent_evolution_protocol.coordination import process_census as census
         return any(entry["pid"] == pid for entry in census.processes())
-    return Path(f"/proc/{pid}").exists()
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    fields = text.rsplit(")", 1)[-1].split()
+    return bool(fields) and fields[0] != "Z"
 
 
 # --------------------------------------------------------------------------- #
@@ -443,3 +456,116 @@ class ArgvHintTests(unittest.TestCase):
     def test_a_plain_command_is_not_mistaken_for_acp(self):
         self.assertFalse(acp.looks_like_acp_argv(["python", "-m", "pytest"]))
         self.assertFalse(acp.looks_like_acp_argv(["agent"]))
+
+
+# --------------------------------------------------------------------------- #
+# the group signal
+# --------------------------------------------------------------------------- #
+class _PosixShim:
+    """Just enough of ``os`` to run the POSIX branch on any host.
+
+    Patching the real ``os.name`` would break ``pathlib`` -- ``Path`` picks its
+    flavour from that field -- so only this module's reference is replaced.
+    """
+
+    name = "posix"
+
+    def __init__(self, *, leader=True):
+        self.leader = leader
+        self.signalled = []
+
+    def getpgid(self, pid):
+        return pid if self.leader else pid + 1
+
+    def killpg(self, pgid, sig):
+        self.signalled.append((pgid, sig))
+
+
+class _StubProcess:
+    """A child that dies the moment anyone asks it to."""
+
+    def __init__(self, pid=4321):
+        self.pid = pid
+        self.returncode = None
+        self.stdin = self.stdout = self.stderr = None
+        self.terminated = 0
+        self.killed = 0
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.returncode = -15
+        return self.returncode
+
+    def terminate(self):
+        self.terminated += 1
+        self.returncode = -15
+
+    def kill(self):
+        self.killed += 1
+        self.returncode = -9
+
+
+class GroupStopTests(unittest.TestCase):
+    """The POSIX branch, exercised on every host.
+
+    The first Linux CI run found this branch was never entered at all, and the
+    Windows legs could not see it.  These tests run everywhere.
+    """
+
+    def _client(self, process):
+        client = acp.Client([sys.executable, "-I", "-c", "pass"])
+        client._process = process
+        return client
+
+    def test_the_group_is_signalled_even_though_close_clears_the_process(self):
+        """``close()`` nulls ``self._process`` before it stops anything.
+
+        ``_stop_group`` used to read that field, take its early return, and
+        leave every grandchild running -- the very defect this module was
+        written to fix, reproduced inside the fix.  Asserting on the signal
+        rather than on the outcome keeps this honest on a host with no /proc.
+        """
+        process = _StubProcess()
+        shim = _PosixShim()
+        client = self._client(process)
+        with mock.patch.object(acp, "os", shim), \
+                mock.patch.object(acp, "_group_survivors", lambda pgid: []):
+            client.close()
+        self.assertEqual([call[0] for call in shim.signalled], [4321])
+        self.assertEqual(process.terminated, 0,
+                         "the direct child was killed, so the group never got the signal")
+
+    def test_containment_needs_a_group_the_child_actually_leads(self):
+        client = self._client(_StubProcess(4321))
+        with mock.patch.object(acp, "os", _PosixShim(leader=True)):
+            self.assertTrue(acp._leads_its_own_group(client._process.pid))
+        with mock.patch.object(acp, "os", _PosixShim(leader=False)):
+            self.assertFalse(acp._leads_its_own_group(client._process.pid))
+
+    def test_an_empty_group_is_reported_as_stopped(self):
+        client = self._client(_StubProcess())
+        with mock.patch.object(acp, "_group_survivors", lambda pgid: []):
+            self.assertTrue(client._verify_group_gone(4321, deadline=0.0))
+
+    def test_a_group_that_still_has_members_is_not_reported_as_stopped(self):
+        client = self._client(_StubProcess())
+        with mock.patch.object(acp, "_group_survivors", lambda pgid: [99]):
+            self.assertFalse(client._verify_group_gone(4321, deadline=0.0))
+
+    def test_a_group_that_cannot_be_enumerated_is_not_called_stopped(self):
+        client = self._client(_StubProcess())
+        with mock.patch.object(acp, "_group_survivors", lambda pgid: None):
+            self.assertFalse(client._verify_group_gone(4321, deadline=0.0))
+
+    @unittest.skipUnless(Path("/proc").is_dir(), "this host cannot enumerate /proc")
+    def test_a_live_process_is_found_in_its_own_group(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", "import time; time.sleep(30)"],
+            start_new_session=True)
+        try:
+            self.assertIn(proc.pid, acp._group_survivors(proc.pid))
+        finally:
+            proc.kill()
+            proc.wait()

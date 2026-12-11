@@ -216,6 +216,64 @@ def _contain(pid: int):
         return None
 
 
+#: Escalation for a process group.  ``SIGKILL`` does not exist on Windows, so
+#: the tuple is built by name -- otherwise the POSIX branch cannot even be
+#: imported there, let alone tested.
+_GROUP_SIGNALS = tuple(sig for sig in (getattr(signal, "SIGTERM", None),
+                                       getattr(signal, "SIGKILL", None))
+                       if sig is not None)
+
+
+def _leads_its_own_group(pid: int) -> bool:
+    """Whether *pid* is the leader of a process group of its own.
+
+    ``start_new_session=True`` is what makes that true, but asserting it is
+    cheap and the alternative is claiming containment from the flag alone.
+    """
+    try:
+        return os.getpgid(pid) == pid
+    except (OSError, AttributeError):
+        return False
+
+
+def _group_survivors(pgid: int):
+    """PIDs still in *pgid* that have not exited, or ``None`` if unknowable.
+
+    A process group is the POSIX analogue of a Job Object: it can be
+    enumerated, so "no way to verify" is not an excuse.  Zombies are excluded
+    -- an unreaped entry belongs to a parent that is already gone, so init owns
+    the cleanup, and counting it would report a stopped tree as running.
+    """
+    folder = Path("/proc")
+    if folder.is_dir():
+        survivors = []
+        for entry in folder.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            # ``comm`` can contain spaces and parentheses, so everything after
+            # the last ')' is the fixed-width tail: state ppid pgrp session.
+            fields = text.rsplit(")", 1)[-1].split()
+            if len(fields) < 3:
+                continue
+            if fields[2] == str(pgid) and fields[0] != "Z":
+                survivors.append(int(entry.name))
+        return survivors
+    probe = getattr(os, "killpg", None)
+    if probe is None:
+        return None
+    try:
+        probe(pgid, 0)
+    except ProcessLookupError:
+        return []
+    except OSError:
+        return None
+    return [-1]  # the group exists but cannot be enumerated here
+
+
 class _Reader(threading.Thread):
     """Drain the child's stdout into a queue.
 
@@ -275,7 +333,15 @@ class Client:
             # and it is the only way to signal the group rather than one pid.
             start_new_session=(os.name != "nt"))
         self._job = _contain(self._process.pid)
-        self.contained = self._job is not None or os.name != "nt"
+        if self._job is not None:
+            self.contained = True
+        elif os.name != "nt":
+            # A new session is the POSIX equivalent of a Job: the child leads
+            # its own group, so one signal reaches every descendant.  Verified
+            # rather than assumed -- the flag only asks for the session.
+            self.contained = _leads_its_own_group(self._process.pid)
+        else:
+            self.contained = False
         self._reader = _Reader(self._process.stdout, self._lines)
         self._reader.start()
         return self
@@ -283,24 +349,49 @@ class Client:
     def __exit__(self, *exc_info) -> None:
         self.close()
 
-    def _stop_group(self) -> None:
-        """Signal the child's whole session on POSIX, where there is no Job."""
-        if os.name == "nt" or self._process is None:
-            return
+    def _stop_group(self, process) -> "int | None":
+        """Signal the child's whole session on POSIX, where there is no Job.
+
+        *process* is passed in rather than read off ``self``: ``close()``
+        clears ``self._process`` before it stops anything, and an earlier
+        version of this method took its early return on that cleared field --
+        so it never ran, and only the direct child was ever killed.  That is
+        exactly the defect this module exists to fix, reproduced inside the
+        fix, and the Linux CI caught it.  Returns the group id so the caller
+        can verify the group afterwards.
+        """
+        if os.name == "nt" or process is None:
+            return None
         try:
-            pgid = os.getpgid(self._process.pid)
+            pgid = os.getpgid(process.pid)
         except (OSError, AttributeError):
-            return
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+            return None
+        for sig in _GROUP_SIGNALS:
             try:
                 os.killpg(pgid, sig)
             except OSError:
-                return
+                return pgid
             try:
-                self._process.wait(timeout=3)
-                return
+                process.wait(timeout=3)
+                break
             except subprocess.TimeoutExpired:
                 continue
+        return pgid
+
+    def _verify_group_gone(self, pgid: "int | None", deadline: float = 3.0) -> bool:
+        """Whether the group we signalled is empty, polled to a deadline."""
+        if pgid is None:
+            return False
+        end = time.monotonic() + deadline
+        while True:
+            survivors = _group_survivors(pgid)
+            if survivors is None:
+                return False
+            if not survivors:
+                return True
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.02)
 
     def close(self) -> bool:
         """Stop the exact tree this client opened, never a process by name.
@@ -322,13 +413,14 @@ class Client:
         job, self._job = self._job, None
         if process is None:
             return True
+        pgid = None
         if job is not None:
             try:
                 job.terminate()
             except OSError:
                 pass
         else:
-            self._stop_group()
+            pgid = self._stop_group(process)
         for step in (process.terminate, process.kill):
             if process.poll() is not None:
                 break
@@ -354,11 +446,11 @@ class Client:
                 except OSError:
                     pass
         else:
-            # No Job, so no way to enumerate the tree.  Saying "stopped" here
-            # would be a claim about processes this client never observed --
-            # measured: without a Job the direct child dies and a grandchild
-            # keeps running for its full lifetime.
-            self.tree_stopped_verified = False
+            # No Job.  On POSIX the group *is* the handle, so ask it whether
+            # anyone is left instead of assuming either answer.  Measured
+            # before this check existed: the direct child died and a
+            # grandchild kept running for its full lifetime.
+            self.tree_stopped_verified = self._verify_group_gone(pgid)
         reader, self._reader = self._reader, None
         if reader is not None:
             reader.join(2.0)

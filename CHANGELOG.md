@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.94 — The tree-killing code never ran, and only Linux could see it
+
+0.6.93 shipped a `close()` that was supposed to signal the whole process group on POSIX. The Linux CI legs failed twice each, with the same two assertions, and both were telling the truth.
+
+- **`_stop_group()` read a field `close()` had already cleared.** `close()` does `process, self._process = self._process, None` and only then calls `self._stop_group()`; `_stop_group()` began `if os.name == "nt" or self._process is None: return`. So on POSIX it returned immediately, every time. The direct child still died — the next loop kills it explicitly — and the grandchild kept running, which is exactly the defect this module was written to fix, reproduced inside the fix. The method now takes the process as an argument. `AssertionError: True is not false : grandchild 2622 survived the turn` was not a flaky test.
+- **`tree_stopped_verified` was hardcoded `False` whenever there was no Job.** The comment claimed there was "no way to enumerate the tree", which is wrong on POSIX: a process group *is* enumerable. `_group_survivors()` scans `/proc` for the group id and ignores zombies; `_verify_group_gone()` polls it to a deadline. The field now means what its name says on both platforms, and it still reports `False` when the group cannot be enumerated — a check that cannot be performed is not a check that passed.
+- **A zombie is not a survivor.** An unreaped `/proc` entry belongs to a parent that is already gone, so init owns the cleanup. Both the new scanner and the test's liveness probe exclude state `Z`; the first Linux run failed partly because the test counted one.
+- **`contained` is now verified instead of inferred.** POSIX used to set it from `os.name != "nt"` alone, which claims a mechanism rather than checking one. It now requires `os.getpgid(pid) == pid`, i.e. that the child really leads the group that will be signalled.
+- **The POSIX branch is testable on Windows, so it is tested there.** `SIGKILL` does not exist on Windows, so the escalation tuple is built with `getattr` and the branch can be imported; a `_PosixShim` replaces only this module's `os` reference (patching the real `os.name` breaks `pathlib`, which picks its flavour from that field). Five tests cover the group signal, the containment check, and the three verification outcomes — including one that asserts the *signal* was sent, which is the assertion the old code would have failed on every platform.
+- **Full suite: 2722 passed, 1 failed, 8 skipped.** The failure is the known environmental `test_contained_test_cannot_request_breakaway`; the assertion was not relaxed. Linux is verified by CI, not by this machine: WSL is unavailable here, so the POSIX integration path could not be reproduced locally and is reported as CI-verified rather than locally verified.
+
 ## 0.6.93 — The first delivery that carries its own read-back, and the orphan that found it
 
 0.6.92 shipped `acp_probe`, which could say whether a program speaks ACP but never sent a prompt. This adds the turn itself. It is the first AEP transport where the reply arrives on the same pipe the request left on -- no window, no focus, no OCR, no UIPI.
