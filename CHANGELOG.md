@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.98 — Can this machine work at all, and a red CI caused by a hardcoded version
+
+0.6.97 shipped and its CI went red on every leg, for one reason: `tests/test_version_consistency.py` asserts the version literal a third time. Bumping two sources of truth and not the third copy is not a bug in the system, it is the test duplicating a fact it already checks twice. The literal is kept (a release gate someone else may be relying on) and updated; the friction is recorded rather than quietly removed.
+
+- **`aep do self-check`** answers "can this machine do the work at all" in three checks: is the interpreter self-sufficient (a host interpreter reproduces here and nowhere else), can state be read at all (the capability probes), and is this directory a coordination root rather than a directory that merely exists. Measured on this host: **0.05 s**, `DONE`, `available: 8`, `verdict: READY`.
+- **It deliberately does not sweep the fleet.** "Can this machine work" costs 0.05 s and "who is online right now" costs 12 s, and merging them makes the diagnostic slowest on exactly the busy machines where someone is most likely to run it. `fleet` is named in `next` and in `not_checked` instead, and a test asserts the sweep does not happen.
+- **A directory is not a coordination root.** The third check calls `join_target.resolve` and branches on `usable`, the one boolean that module says to branch on — not on the verdict string, which is evidence rather than a second source of truth. This is the 2026-12-09 lesson in check form: a computed default printed next to `confidence: high` is trusted as a discovered fact.
+- **A broken instrument is not a missing capability.** A capability probe that raises yields `FAILED / PROBE_ERROR`, not a pass and not "install something you already have"; `available` is reported as a count so zero available rows is visible without inventing a verdict for it.
+- **Found while wiring it: `runtime_portability` returns `checks` as a name-to-row mapping, not a list.** The first run raised `AttributeError: 'str' object has no attribute 'get'` because the code assumed a list of rows. Both shapes are legitimate in this codebase, so the reader now accepts either instead of assuming one.
+- **Named `self-check` rather than `doctor`** because `aep doctor` already exists and covers the layout directories. Two commands called doctor, one shallow and one in the envelope, is the kind of duplicate naming that later reads as a contradiction. The summary says which one covers what.
+- **6 tests** (`SelfCheckTests`) pin the four directions: a host interpreter is `FAILED / HOST_INTERPRETER` with the failing rows named, a raised probe is `PROBE_ERROR` rather than absent, a non-root directory is `FAILED` with the resolver's own verdict, and no workspace is `UNVERIFIED / NO_WORKSPACE` rather than a pass.
+
 ## 0.6.97 — The whole fleet at once, and what the charter admits it has not done
 
 Two things landed together: one action that answers "who can I reach right now" in a single read, and a written answer to the four questions that had been answered only in conversation.
@@ -112,7 +124,7 @@ The premise was "many agents spawning many processes makes this machine slow". I
 
 - **Measured on windows-latest, both 3.10 and 3.12.** `'C:\Users\RUNNER~1\AppData\Local\Temp\...\a' != 'C:\Users\runneradmin\AppData\Local\Temp\...\a'`. Same directory, two spellings: `tempfile` returns the 8.3 short name, `Path.resolve()` returns the long one. The audit reported the root exactly as it was handed in, so a caller that spelled it differently got a different string back.
 - **That was a real defect, not just a brittle assertion.** `audit` compared roots by the string it was given. Two spellings of one directory — a short name, a trailing separator, a symlink — would each be surveyed separately and the task would be reported as living in "two" roots. A tool whose job is to detect duplicate state must not manufacture duplicates itself.
-- **Roots are now resolved and de-duplicated before surveying.** `C:\a`, `C:\a\`, and `C:\Users\RUNNER~1\...` for the same folder collapse to one entry, so `verdict` is `SINGLE` and `roots` has one element. A new test passes the same root three times, in two spellings, and asserts exactly that.
+- **Roots are now resolved and de-duplicated before surveying.** `C:\a`, `C:\a`, and `C:\Users\RUNNER~1\...` for the same folder collapse to one entry, so `verdict` is `SINGLE` and `roots` has one element. A new test passes the same root three times, in two spellings, and asserts exactly that.
 - **The test fixtures now resolve too.** Comparing paths as strings without resolving them is what let this through: the assertion looked like a path comparison but was really a spelling comparison.
 - **0.6.89's CI claim was half wrong.** Ubuntu passed; Windows did not. The `psutil` diagnosis and the `RESOLVER_UNAVAILABLE` split were correct and are unchanged — this is the second, independent defect that the same run exposed.
 
@@ -1708,7 +1720,7 @@ Browser Bridge is not yet a live execution adapter.
   records the fingerprint in the `WINDOW_FOUND` receipt; `False` defers with
   `SESSION_FINGERPRINT_MISMATCH` and a `diff` naming the differing fields.
 - Fixed during the WSL run: `_normalise()` used `os.path.normcase`, which on
-  POSIX is the identity function and does not treat `\` as a separator, so the
+  POSIX is the identity function and does not treat `` as a separator, so the
   same path produced two different fingerprints on two hosts. The normalisation
   is now implemented here instead of delegated to the host.
 - Not done, deliberately: session *content* is not in the fingerprint (the two

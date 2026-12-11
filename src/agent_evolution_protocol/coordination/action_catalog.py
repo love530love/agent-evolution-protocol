@@ -401,7 +401,122 @@ def fleet(root, options: dict) -> dict:
                + (f"; {len(unknown)} unjudged" if unknown else "") + ".")
 
 
+def self_check(root, options: dict) -> dict:
+    """Can this machine do the work at all?
+
+    Three questions, ordered by how cheaply they can be fixed: is the
+    interpreter self-sufficient (a host interpreter makes every later result
+    unreproducible on another machine), can state be read at all (the capability
+    probes), and is this directory actually a coordination root rather than a
+    directory that merely exists.
+
+    **It deliberately does not sweep the fleet.**  "Can this machine work" and
+    "who is online right now" cost 2 s and 12 s respectively, and conflating
+    them makes the diagnostic slowest on exactly the busy machines where someone
+    is most likely to be running it.  ``fleet`` is named in ``next`` instead.
+
+    A check that could not be performed is ``UNKNOWN``: a broken instrument is
+    not a missing capability, and blaming the machine for it would send someone
+    to install something they already have.
+    """
+    from . import join_target
+    from . import runtime_portability
+
+    workspace = str(options.get("workspace") or "")
+    checks = []
+
+    # 1. interpreter self-sufficiency
+    if not workspace:
+        checks.append(av.check("runtime", av.UNKNOWN,
+                               evidence={"workspace": ""},
+                               reason="NO_WORKSPACE",
+                               note="without a workspace there is nothing to "
+                                    "check the interpreter against"))
+    else:
+        try:
+            runtime = runtime_portability.inspect_runtime_dir(workspace)
+        except Exception as exc:  # noqa: BLE001 -- one broken check is not a report
+            checks.append(av.check("runtime", av.UNKNOWN,
+                                   evidence={"error": f"{type(exc).__name__}: {exc}"},
+                                   reason="RUNTIME_PROBE_FAILED"))
+        else:
+            sufficient = bool(runtime.get("self_sufficient"))
+            # ``checks`` is a name -> row mapping here, not a list; read it as
+            # one rather than assuming a shape and discovering it in production.
+            rows = runtime.get("checks")
+            rows = rows.items() if isinstance(rows, dict) else ()
+            checks.append(av.check("runtime", av.PASS if sufficient else av.FAIL,
+                                   evidence={"self_sufficient": sufficient,
+                                             "verdict": runtime.get("verdict") or "",
+                                             "failed_checks": [name for name, row in rows
+                                                               if not (row or {}).get("ok")]},
+                                   reason="" if sufficient else "HOST_INTERPRETER",
+                                   note="a host interpreter reproduces here and "
+                                        "nowhere else"))
+
+    # 2. can state be read at all
+    try:
+        matrix = host_capabilities.matrix()
+    except Exception as exc:  # noqa: BLE001
+        checks.append(av.check("capabilities", av.UNKNOWN,
+                               evidence={"error": f"{type(exc).__name__}: {exc}"},
+                               reason="CAPABILITY_PROBE_FAILED"))
+    else:
+        errors = matrix.get("errors") or []
+        available = matrix.get("available") or []
+        checks.append(av.check("capabilities", av.FAIL if errors else av.PASS,
+                               evidence={"available": len(available),
+                                         "errors": errors,
+                                         "exercised": len(matrix.get("exercised") or [])},
+                               reason="PROBE_ERROR" if errors else "",
+                               note="zero available rows would be the real alarm, "
+                                    "and it is reported as a count rather than a verdict"))
+
+    # 3. is this a coordination root, or just a directory
+    if not workspace:
+        checks.append(av.check("coordination", av.UNKNOWN,
+                               evidence={"workspace": ""}, reason="NO_WORKSPACE"))
+    else:
+        try:
+            answer = join_target.resolve(workspace)
+        except Exception as exc:  # noqa: BLE001
+            checks.append(av.check("coordination", av.UNKNOWN,
+                                   evidence={"error": f"{type(exc).__name__}: {exc}"},
+                                   reason="JOIN_PROBE_FAILED"))
+        else:
+            # ``usable`` is the one boolean the resolver says to branch on; the
+            # verdict string is evidence, not a second source of truth.
+            usable = bool(answer.get("usable"))
+            checks.append(av.check("coordination", av.PASS if usable else av.FAIL,
+                                   evidence={"verdict": str(answer.get("verdict") or ""),
+                                             "root": str(answer.get("coord_root") or "")},
+                                   reason="" if usable
+                                          else (str(answer.get("verdict") or "") or "NO_VERDICT"),
+                                   note="a directory is not a coordination root; "
+                                        "the layout is what makes it one"))
+
+    verdict = av.verdict(checks, required=("runtime", "capabilities", "coordination"))
+    failing = [check["check"] for check in checks
+               if check.get("outcome") == av.FAIL]
+    return report.from_verdict(
+        "self-check", verdict,
+        evidence={"checks": checks,
+                  "counts": {"passed": sum(1 for c in checks
+                                           if c.get("outcome") == av.PASS),
+                             "failed": len(failing),
+                             "unknown": sum(1 for c in checks
+                                            if c.get("outcome") == av.UNKNOWN)}},
+        next_step=("nothing to fix; `aep do fleet` answers who is online" if not failing
+                   else f"fix {failing[0]} first, then re-run: aep do self-check"),
+        intent="can this machine do the work at all",
+        not_checked=("fleet", "agent_ack", "desktop_delivery"))
+
+
 ACTIONS = {spec.name: spec for spec in (
+    Action("self-check",
+           "Can this machine do the work at all: interpreter, capability probes, "
+           "join verdict (read-only, 0.1 s; `aep doctor` covers the layout dirs)",
+           self_check, options=("workspace",)),
     Action("diagnose-delivery",
            "Name the one thing blocking delivery to an agent (read-only, 3 checks)",
            diagnose_delivery, options=("to",)),

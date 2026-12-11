@@ -331,3 +331,62 @@ class FleetTests(unittest.TestCase):
                 mock.patch.object(catalog, "_cooldown_check", lambda root, agent: _ok("cooldown")):
             payload = catalog.run("fleet", root=".", options={"limit": 2})
         self.assertEqual(payload["evidence"]["counts"]["total"], 2)
+
+
+class SelfCheckTests(unittest.TestCase):
+    """`self-check` answers "can this machine work", not "who is online"."""
+
+    def _run(self, *, runtime=None, matrix=None, join=None, workspace="C:/ws"):
+        runtime = runtime if runtime is not None else {"self_sufficient": True,
+                                                      "verdict": "SELF_SUFFICIENT",
+                                                      "checks": {}}
+        matrix = matrix if matrix is not None else {"available": ["uia"], "errors": [],
+                                                    "exercised": ["uia"]}
+        join = join if join is not None else {"usable": True, "verdict": "READY",
+                                             "coord_root": "C:/ws/coordination"}
+        from agent_evolution_protocol.coordination import join_target, runtime_portability
+        with mock.patch.object(runtime_portability, "inspect_runtime_dir",
+                               lambda path: runtime), \
+                mock.patch.object(catalog.host_capabilities, "matrix", lambda: matrix), \
+                mock.patch.object(join_target, "resolve", lambda path: join):
+            return catalog.run("self-check", root=".", options={"workspace": workspace})
+
+    def test_all_three_checks_pass_is_done(self):
+        payload = self._run()
+        self.assertEqual(payload["status"], ar.DONE)
+        self.assertEqual([c["check"] for c in payload["checks"]],
+                         ["runtime", "capabilities", "coordination"])
+
+    def test_a_host_interpreter_is_a_failure_with_its_own_reason(self):
+        payload = self._run(runtime={"self_sufficient": False,
+                                     "verdict": "UNVERIFIED",
+                                     "checks": {"runtime_inside_repo": {"ok": False}}})
+        self.assertEqual(payload["status"], ar.FAILED)
+        self.assertEqual(payload["why_not"], "HOST_INTERPRETER")
+        self.assertEqual(payload["checks"][0]["evidence"]["failed_checks"],
+                         ["runtime_inside_repo"])
+
+    def test_a_probe_that_raised_is_a_failure_not_a_missing_capability(self):
+        payload = self._run(matrix={"available": ["uia"], "errors": ["etw"],
+                                    "exercised": []})
+        self.assertEqual(payload["status"], ar.FAILED)
+        self.assertEqual(payload["why_not"], "PROBE_ERROR")
+
+    def test_a_directory_that_is_not_a_coordination_root_fails(self):
+        payload = self._run(join={"usable": False, "verdict": "NO_LAYOUT",
+                                  "coord_root": "C:/ws/coordination"})
+        self.assertEqual(payload["status"], ar.FAILED)
+        self.assertEqual(payload["why_not"], "NO_LAYOUT")
+
+    def test_without_a_workspace_the_answer_is_unknown_not_pass(self):
+        payload = self._run(workspace="")
+        self.assertEqual(payload["status"], ar.UNVERIFIED)
+        self.assertEqual(payload["why_not"], "NO_WORKSPACE")
+
+    def test_it_does_not_sweep_the_fleet(self):
+        """"Can this machine work" is 0.1 s; "who is online" is 12 s."""
+        with mock.patch.object(catalog.presence, "snapshot",
+                               side_effect=AssertionError("self-check swept the fleet")):
+            payload = self._run()
+        self.assertEqual(payload["status"], ar.DONE)
+        self.assertIn("fleet", payload["not_checked"])

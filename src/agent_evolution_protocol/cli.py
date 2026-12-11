@@ -4055,7 +4055,8 @@ def coord_do(args: argparse.Namespace) -> int:
             "do needs an action name; run `do --list` to see them, e.g. "
             "`do diagnose-delivery --to qoder`")
     options = {"to": args.to, "limit": args.limit, "cwd": args.cwd,
-               "timeout": args.timeout, "command": list(args.cmd or [])}
+               "timeout": args.timeout, "command": list(args.cmd or []),
+               "workspace": str(workspace_root(args))}
     try:
         payload = action_catalog.run(args.action, root=coord_root(args),
                                      apply=args.apply, options=options)
