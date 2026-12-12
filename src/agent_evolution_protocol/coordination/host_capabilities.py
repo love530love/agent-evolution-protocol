@@ -35,6 +35,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -244,6 +246,155 @@ def probe_schtasks() -> dict:
     return _present("path", exercised=False, path=str(exe))
 
 
+#: Client applications that display a remaining-quota number in their sidebar.
+QUOTA_APPS = ("Qoder", "WorkBuddy", "CodeBuddy", "Trae", "Trae CN", "Lingma")
+#: Key shapes that were actually found on a real machine.
+#:
+#: An allowlist, not a keyword scan.  A scan for "usage" matches
+#: ``icube.dollarUsageBillingNotice.hasSeen`` (a "have you seen this notice"
+#: flag), ``...-usages`` (a last-used marker), and -- most expensively -- this
+#: repository's own source code, which Qoder indexes into ``graph.db``.  A grep
+#: that finds the word "usage" is not a usage record.
+QUOTA_KEY_SHAPES = ("creditusage", "creditbalance", "userplan", "quota")
+#: Shapes that look like counts and are not.
+QUOTA_KEY_DECOYS = ("hasseen", "lastused", "billingnotice")
+
+
+def _quota_databases() -> list[tuple[str, Path]]:
+    base = os.environ.get("APPDATA")
+    if os.name != "nt" or not base:
+        return []
+    found = []
+    for app in QUOTA_APPS:
+        path = Path(base) / app / "User" / "globalStorage" / "state.vscdb"
+        if path.is_file():
+            found.append((app, path))
+    return found
+
+
+def _quota_rows(path: Path) -> list[tuple[str, str]]:
+    """Key/value pairs in a VS Code state database, read without taking a lock."""
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True, timeout=1.0)
+        try:
+            rows = con.execute("select key, value from ItemTable").fetchall()
+        finally:
+            con.close()
+    except (OSError, ValueError, sqlite3.Error):
+        # A locked or corrupt database is not an answer either way.
+        raise
+    out = []
+    for key, value in rows:
+        if isinstance(value, bytes):
+            value = value.decode("utf-8", "replace")
+        out.append((str(key), str(value)))
+    return out
+
+
+def _numbers_in(value: str) -> dict:
+    """Numeric fields of a plaintext record, or ``{}``.
+
+    Only numbers count.  A record full of strings may still be a quota, but
+    reporting it as readable would be the same guess this probe exists to avoid.
+    """
+    try:
+        data = json.loads(value)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: item for key, item in data.items()
+            if isinstance(item, (int, float)) and not isinstance(item, bool)}
+
+
+def _short_key(key: str) -> str:
+    """``secret://{"extensionId":"x","key":"y"}`` becomes ``x:y``."""
+    match = re.search(r'"extensionId"\s*:\s*"([^"]*)".*?"key"\s*:\s*"([^"]*)"', key)
+    if match:
+        return f"{match.group(1)}:{match.group(2)}"
+    return key.replace("secret://", "")
+
+
+def probe_usage_quota() -> dict:
+    """Can a remaining-quota number be read as state?  On this host: no.
+
+    Measured 2026-12-12, and recorded because every tier was tried:
+
+    * **protocol** -- Qoder and WorkBuddy do listen on loopback
+      (``127.0.0.1:9089``, ``18488``, ``18489``) and answer JSON, but every
+      documented-looking route returns 404.  An internal RPC with undiscoverable
+      paths is not an interface.
+    * **file** -- the only structured record is a ``secret://`` value, stored as
+      a ``v10`` Chromium envelope.  ``CryptUnprotectData`` on it is refused; the
+      AES key lives in ``Local State`` behind DPAPI, so decrypting it means
+      building a secret-store decryptor.  That is not a metrics read and it does
+      not belong in a diagnostic.
+    * **file, tempting but false** -- ``CodeBuddy-auth-...-usages`` reads like a
+      count and is 113 bytes of ``{extensionId, extensionName, scopes,
+      lastUsed}``: which extension was used, not how much.
+    * **file, false positive worth naming** -- searching these directories for
+      ``prompt_tokens`` finds matches in ``ai_tracker/*.jsonl`` and ``graph.db``,
+      because Qoder indexes *source code* and this repository contains that word.
+      A grep that finds the word "usage" is not a usage record.
+    * **uia** -- ``Qoder`` exposes 14 elements, 5 named, all window chrome.  The
+      sidebar is not in the tree.
+    * **ocr** -- the sidebar is readable, but the number appears only after
+      navigating to the panel, and an OCR'd number has no cross-check: ``10.0``
+      and ``100`` are the same readback.
+
+    So the answer is a measured absence, and the reason distinguishes "no record
+    exists" from "a record exists and is encrypted" -- the remedies differ.
+    """
+    databases = _quota_databases()
+    records: list[dict] = []
+    readable: list[dict] = []
+    unreadable: list[str] = []
+    for app, path in databases:
+        try:
+            rows = _quota_rows(path)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            unreadable.append(f"{app}: {type(exc).__name__}")
+            continue
+        for key, value in rows:
+            low = key.lower()
+            if any(decoy in low for decoy in QUOTA_KEY_DECOYS):
+                continue
+            if not any(shape in low for shape in QUOTA_KEY_SHAPES):
+                continue
+            encrypted = key.startswith("secret://")
+            record = {"app": app, "key": _short_key(key), "encrypted": encrypted}
+            if not encrypted:
+                numbers = _numbers_in(value)
+                if numbers:
+                    record["numbers"] = numbers
+                    readable.append(record)
+            records.append(record)
+    if not databases:
+        return _absent("NO_CLIENT_STATE", method="sqlite", searched=list(QUOTA_APPS))
+    if readable:
+        # Found a plaintext record with numbers in it.  Reported as available and
+        # *not* exercised: whether those numbers are a quota is the caller's call,
+        # and calling one would be the guess this probe refuses to make.
+        return _present("sqlite", exercised=False, records=readable,
+                        note="plaintext numeric fields found; check which one is the "
+                             "count before using it")
+    if not records:
+        return _absent("NO_QUOTA_RECORD", method="sqlite",
+                       databases=[app for app, _ in databases],
+                       unreadable=unreadable,
+                       note="nothing in these databases looks like a count; the "
+                            "number is displayed in the UI and nowhere else")
+    if any(not row["encrypted"] for row in records):
+        return _absent("QUOTA_RECORD_NOT_A_COUNT", method="sqlite",
+                       records=records, unreadable=unreadable,
+                       note="a plaintext record exists but holds no numbers")
+    return _absent("QUOTA_RECORD_ENCRYPTED", method="sqlite",
+                   records=records, unreadable=unreadable,
+                   note="a v10 Chromium secret; the AES key is in Local State behind "
+                        "DPAPI, so reading it means building a secret-store decryptor "
+                        "for a cached number of unknown age")
+
+
 def probe_uia() -> dict:
     try:
         from . import a11y
@@ -362,6 +513,9 @@ CAPABILITIES = (    Capability("powertoys", PROTOCOL, "the PowerToys CLI surface
                probe_awake),
     Capability("etw", FILE, "process start/stop with command line, from a trace",
                probe_etw),
+    Capability("usage-quota", FILE,
+               "a remaining-quota or credit number, readable as state",
+               probe_usage_quota),
     Capability("schtasks", FILE, "scheduling that outlives this process",
                probe_schtasks),
     Capability("uia", UIA, "the element tree of a window", probe_uia),
@@ -413,6 +567,8 @@ def matrix() -> dict:
                         if row["available"] is True and row["exercised"] is not True],
         "strongest": available[0] if available else "",
         "note": ("Ordered by source of truth, strongest first. 'path' means the "
-                 "executable was found and not run; 'run' means it answered once. "
-                 "Found is not the same as works, which is what 'exercised' says."),
+                 "executable was found and not run; 'run' means it answered once; "
+                 "'sqlite' means the answer came from parsing another application's "
+                 "state database. Found is not the same as works, which is what "
+                 "'exercised' says."),
     }

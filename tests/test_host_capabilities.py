@@ -7,7 +7,9 @@ zeros for a format it did not understand -- a caller scaling coordinates by a
 silent zero lands nowhere.
 """
 
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from agent_evolution_protocol.coordination import host_capabilities as hc
@@ -117,7 +119,11 @@ class MatrixTests(unittest.TestCase):
         result = hc.matrix()
         for row in result["capabilities"]:
             self.assertIn(row["available"], (True, False, None))
-            self.assertIn(row["method"], ("path", "run", "error"))
+            # The vocabulary stays closed on purpose: a row must say how it knows.
+            # "sqlite" was added for usage-quota, where the answer comes from
+            # parsing another application's state database rather than from a
+            # path check -- a different kind of evidence, not a looser one.
+            self.assertIn(row["method"], ("path", "run", "sqlite", "error"))
             self.assertIn(row["tier"], hc.TIERS)
 
     def test_rows_are_ordered_strongest_tier_first(self):
@@ -150,3 +156,79 @@ class MatrixTests(unittest.TestCase):
         result = hc.matrix()
         self.assertTrue(result["capabilities"])
         self.assertEqual(result["errors"], [], result["errors"])
+
+
+class UsageQuotaTests(unittest.TestCase):
+    """Where a quota number would be, and why finding it is not reading it."""
+
+    def _state_db(self, app_root, rows):
+        """Build a VS Code style state database with the given key/value rows."""
+        import sqlite3
+        folder = app_root / "User" / "globalStorage"
+        folder.mkdir(parents=True)
+        path = folder / "state.vscdb"
+        con = sqlite3.connect(path)
+        con.execute("create table ItemTable (key TEXT, value BLOB)")
+        con.executemany("insert into ItemTable (key, value) values (?, ?)", rows)
+        con.commit()
+        con.close()
+        return path
+
+    def _probe(self, appdata, apps=("Qoder",)):
+        from agent_evolution_protocol.coordination import host_capabilities as hc
+        with mock.patch.object(hc.os, "name", "nt"), \
+                mock.patch.object(hc.os, "environ", {"APPDATA": str(appdata)}), \
+                mock.patch.object(hc, "QUOTA_APPS", apps):
+            return hc.probe_usage_quota()
+
+    def test_no_client_state_is_its_own_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._probe(Path(tmp))
+        self.assertFalse(result["available"])
+        self.assertEqual(result["why_not"], "NO_CLIENT_STATE")
+
+    def test_an_encrypted_secret_is_not_a_readable_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._state_db(Path(tmp) / "Qoder",
+                           [('secret://{"extensionId":"aicoding","key":"creditUsage"}',
+                             b'{"type":"Buffer","data":[118,49,48,1,2,3]}')])
+            result = self._probe(Path(tmp))
+        self.assertFalse(result["available"])
+        self.assertEqual(result["why_not"], "QUOTA_RECORD_ENCRYPTED")
+        self.assertEqual(result["evidence"]["records"][0]["key"], "aicoding:creditUsage")
+
+    def test_a_last_used_marker_is_not_a_count(self):
+        """`CodeBuddy-auth-...-usages` reads like a count and is a timestamp."""
+        with tempfile.TemporaryDirectory() as tmp:
+            self._state_db(Path(tmp) / "CodeBuddy",
+                           [("CodeBuddy-auth-me@example.com-usages",
+                             b'[{"extensionId":"x","lastUsed":1755829132715}]')])
+            result = self._probe(Path(tmp), apps=("CodeBuddy",))
+        self.assertEqual(result["why_not"], "NO_QUOTA_RECORD")
+
+    def test_a_plaintext_record_without_numbers_is_not_available(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._state_db(Path(tmp) / "Qoder",
+                           [("aicoding.quotaNotice", b'{"state":"dismissed"}')])
+            result = self._probe(Path(tmp))
+        self.assertFalse(result["available"])
+        self.assertEqual(result["why_not"], "QUOTA_RECORD_NOT_A_COUNT")
+
+    def test_a_plaintext_record_with_numbers_is_found_but_not_exercised(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._state_db(Path(tmp) / "Qoder",
+                           [("aicoding.creditUsage", b'{"remaining":42,"total":100}')])
+            result = self._probe(Path(tmp))
+        self.assertTrue(result["available"])
+        self.assertFalse(result["exercised"])
+        self.assertEqual(result["evidence"]["records"][0]["numbers"],
+                         {"remaining": 42, "total": 100})
+
+    def test_an_unreadable_database_does_not_become_an_absence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "Qoder" / "User" / "globalStorage"
+            folder.mkdir(parents=True)
+            (folder / "state.vscdb").write_bytes(b"not a database")
+            result = self._probe(Path(tmp))
+        self.assertFalse(result["available"])
+        self.assertTrue(result["evidence"]["unreadable"])

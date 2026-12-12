@@ -282,17 +282,29 @@ def host_capabilities_action(root, options: dict) -> dict:
                      note="a probe that raised is reported as an error, not as absent")
     verdict = av.verdict([check], required=("probes_completed",))
     missing = result.get("missing") or []
+    reasons = {row["name"]: row.get("why_not", "") for row
+               in result.get("capabilities") or [] if row.get("available") is False}
+    # "not installed" and "there is a record and it is encrypted" are different
+    # absences with different remedies, so they do not share a sentence.
+    absent_tool = [name for name, why in reasons.items() if why.endswith("_NOT_FOUND")]
+    other = {name: why for name, why in reasons.items() if name not in absent_tool}
+    if other:
+        next_step = "; ".join(f"{name}: {why}" for name, why in other.items()) + \
+                    " -- these are not missing tools, so installing something will not fix them"
+    elif absent_tool:
+        next_step = "the missing rows are tools this host does not have; a missing tool is not a broken check"
+    else:
+        next_step = "nothing is missing on this host"
     return report.from_verdict(
         "capabilities", verdict,
         evidence={"available": result.get("available"),
                   "missing": missing,
+                  "missing_reasons": reasons,
                   "exercised": result.get("exercised"),
                   "unexercised": result.get("unexercised"),
                   "tiers": result.get("tiers"),
                   "capabilities": result.get("capabilities")},
-        next_step=("nothing is missing on this host" if not missing else
-                   "the missing rows are tools this host does not have; "
-                   "a missing tool is not a broken check"),
+        next_step=next_step,
         intent="what can this host read state with",
         not_checked=("clipboard_channel", "ocr_engine", "elevated_targets"))
 
