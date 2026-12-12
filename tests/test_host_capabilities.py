@@ -175,11 +175,18 @@ class UsageQuotaTests(unittest.TestCase):
         return path
 
     def _probe(self, appdata, apps=("Qoder",)):
+        """Call the probe with the state folder passed in.
+
+        The folder is injected rather than reached through ``APPDATA``, and the
+        app list is passed rather than patched, because the obvious shortcut --
+        ``mock.patch.object(os, "name", "nt")`` -- also changes which ``Path``
+        flavour ``pathlib`` builds.  On Linux that raises
+        ``NotImplementedError: cannot instantiate 'WindowsPath'`` inside the
+        test, so the branch would look covered on Windows and be untested
+        everywhere else.  The probe has no platform branch for the same reason.
+        """
         from agent_evolution_protocol.coordination import host_capabilities as hc
-        with mock.patch.object(hc.os, "name", "nt"), \
-                mock.patch.object(hc.os, "environ", {"APPDATA": str(appdata)}), \
-                mock.patch.object(hc, "QUOTA_APPS", apps):
-            return hc.probe_usage_quota()
+        return hc.probe_usage_quota(appdata=str(appdata), apps=apps)
 
     def test_no_client_state_is_its_own_reason(self):
         with tempfile.TemporaryDirectory() as tmp:

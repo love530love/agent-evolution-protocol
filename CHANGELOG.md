@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.2 — A branch that could only be tested on one platform was not needed
+
+0.7.1 went red on both Ubuntu legs: six errors, all `NotImplementedError: cannot instantiate 'WindowsPath' on your system`. The cause was in the tests, not the probe — `mock.patch.object(hc.os, "name", "nt")` patches the *shared* `os` module, and `pathlib` picks its `Path` flavour from that same attribute, so simulating Windows on Linux made `Path(...)` itself raise. The Windows legs were green the whole time.
+
+- **The fix is to delete the branch, not to work around it.** `_quota_databases` had `if os.name != "nt": return []` in front of a lookup that already depends on `%APPDATA%`. A host without that variable has no client state to read whatever it calls itself, so the platform test was a second fact to keep true and nothing more. It is gone; the layout decides.
+- **The consequence is the honest one**: on Linux the probe now reports `NO_CLIENT_STATE` for the same reason it does on Windows with no client installed — there is no state database at that path — instead of claiming a platform verdict it never verified.
+- **The path is injectable, so the test needs no global patching.** `probe_usage_quota(appdata=..., apps=...)` takes the folder and the app list as arguments. Reaching them through `os.environ` and `QUOTA_APPS` would have worked on one platform and been untestable on the other, which is the shape of a test that proves nothing: green where the branch runs, red where it cannot.
+- **This is the 2026-12-12 lesson applied to itself.** The rule recorded after the last time this happened was "a platform branch has to be runnable on any platform — make the branch injectable, do not rely on CI to land on the right OS". 0.7.1 wrote the branch anyway. Removing it is cheaper than making it injectable.
+- **No probe behaviour changed on Windows**: same four reasons, same `0.03 s`, same `QUOTA_RECORD_ENCRYPTED` verdict on this host. 64 tests in the two affected modules, full suite unchanged.
+
 ## 0.7.1 — "There is no record" and "the record is locked" are different answers
 
 0.7.0 shipped with a sentence in the positioning document saying credit routing **cannot be measured**, on the evidence that ACP replies carry `stopReason` but no token count and GUI clients expose no quota. That sentence was wrong, and the correction came from the user, who pointed at the obvious place: **the count is in the agent's sidebar or settings**. A number a person can read is stored somewhere. The mistake was not the failed search, it was writing "unmeasurable" when the search had only covered one tier.

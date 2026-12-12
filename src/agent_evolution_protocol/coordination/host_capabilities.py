@@ -260,12 +260,23 @@ QUOTA_KEY_SHAPES = ("creditusage", "creditbalance", "userplan", "quota")
 QUOTA_KEY_DECOYS = ("hasseen", "lastused", "billingnotice")
 
 
-def _quota_databases() -> list[tuple[str, Path]]:
-    base = os.environ.get("APPDATA")
-    if os.name != "nt" or not base:
+def _quota_databases(appdata: str | None = None,
+                     apps: tuple[str, ...] | None = None) -> list[tuple[str, Path]]:
+    """Client state databases under the roaming AppData folder.
+
+    There is deliberately **no** ``os.name`` branch.  The layout is defined by
+    ``%APPDATA%``, so a host without that variable has no client state to read
+    whatever it calls itself; branching on the platform as well would only add a
+    second fact to keep true.  It also keeps the branch testable: patching
+    ``os.name`` in a test breaks ``pathlib`` on Linux, because ``Path`` picks its
+    flavour from that same attribute, which is how such a branch gets "tested"
+    without ever being exercised.
+    """
+    base = appdata if appdata is not None else os.environ.get("APPDATA")
+    if not base:
         return []
     found = []
-    for app in QUOTA_APPS:
+    for app in (QUOTA_APPS if apps is None else apps):
         path = Path(base) / app / "User" / "globalStorage" / "state.vscdb"
         if path.is_file():
             found.append((app, path))
@@ -315,7 +326,8 @@ def _short_key(key: str) -> str:
     return key.replace("secret://", "")
 
 
-def probe_usage_quota() -> dict:
+def probe_usage_quota(appdata: str | None = None,
+                      apps: tuple[str, ...] | None = None) -> dict:
     """Can a remaining-quota number be read as state?  On this host: no.
 
     Measured 2026-12-12, and recorded because every tier was tried:
@@ -345,7 +357,7 @@ def probe_usage_quota() -> dict:
     So the answer is a measured absence, and the reason distinguishes "no record
     exists" from "a record exists and is encrypted" -- the remedies differ.
     """
-    databases = _quota_databases()
+    databases = _quota_databases(appdata, apps)
     records: list[dict] = []
     readable: list[dict] = []
     unreadable: list[str] = []
@@ -370,7 +382,8 @@ def probe_usage_quota() -> dict:
                     readable.append(record)
             records.append(record)
     if not databases:
-        return _absent("NO_CLIENT_STATE", method="sqlite", searched=list(QUOTA_APPS))
+        return _absent("NO_CLIENT_STATE", method="sqlite",
+                       searched=list(QUOTA_APPS if apps is None else apps))
     if readable:
         # Found a plaintext record with numbers in it.  Reported as available and
         # *not* exercised: whether those numbers are a quota is the caller's call,
