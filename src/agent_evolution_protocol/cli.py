@@ -1006,7 +1006,9 @@ def coord_improvement(args: argparse.Namespace) -> None:
             result = improvement_work.claim(coord_root(args), args.id, actor=args.actor, ttl=args.ttl)
         elif args.action in {"complete", "release"}:
             result = improvement_work.finish(coord_root(args), args.id, actor=args.actor, token=args.token,
-                                             evidence=args.evidence, note=args.note, release=args.action == "release")
+                                             evidence=args.evidence, note=args.note,
+                                             release=args.action == "release",
+                                             reviewer_kind=args.reviewer_kind)
         elif args.action == "overview":
             result = improvement_spool.overview(coord_root(args))
         elif args.action == "drain":
@@ -1030,7 +1032,8 @@ def coord_improvement(args: argparse.Namespace) -> None:
             result = improvement.propose(coord_root(args), json.loads(args.request_file.read_text(encoding="utf-8")))
         elif args.action == "advance":
             result = improvement.advance(coord_root(args), args.id, state=args.state,
-                                         actor=args.actor, evidence=args.evidence, note=args.note, token=args.token)
+                                         actor=args.actor, evidence=args.evidence, note=args.note,
+                                         token=args.token, reviewer_kind=args.reviewer_kind)
         else:
             result = improvement.status(coord_root(args), args.id)
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -4689,6 +4692,9 @@ def build_parser() -> argparse.ArgumentParser:
     changes.add_argument("--actor")
     changes.add_argument("--note")
     changes.add_argument("--evidence", nargs="+", default=[])
+    changes.add_argument("--reviewer-kind", choices=list(improvement.REVIEWER_KINDS),
+                         help="how the REVIEWED decision was actually made; required for REVIEWED, "
+                              "because a different actor name is not a second opinion")
     changes.set_defaults(func=coord_improvement)
     reasoning = commands.add_parser("coord-reasoning"); reasoning.add_argument("action", choices=("create", "status")); reasoning.add_argument("--request-file", type=Path); reasoning.add_argument("--task"); reasoning.set_defaults(func=coord_reasoning)
     result_check = commands.add_parser("coord-result-check", help="verify declared task deliverables exist and match their declared path/hash/keys")

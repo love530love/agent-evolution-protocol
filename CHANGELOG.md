@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.99 — A different name is not a second opinion
+
+The `REVIEWED` guard compared actor strings. A script passes `--actor fixture-reviewer` and satisfies it. Meanwhile `scripted_roles` lived only in the acceptance report and never entered the proposal, so a scripted review and a real one were **indistinguishable in `coord-improvement status`** apart from free-text `note` — and free text is something anyone can write. The pipeline has therefore never been able to say whether any review it recorded was real, and `independent_agent_review: false` was a hardcoded literal rather than a finding.
+
+- **`REVIEWED` now requires `--reviewer-kind`**: `agent-session`, `independent-process`, `human`, or `scripted`. Required rather than optional, because an optional field that defaults to "fine" is never filled in.
+- **`scripted` may advance.** Refusing it would make the acceptance drill impossible. What it may not do is look like a real review afterwards: the kind is written onto the event, and `status` reports `reviewer_kind` plus `scripted_review`.
+- **The flag is refused outside `REVIEWED`.** A flag sprinkled over every transition creates a false impression of coverage; passing `--reviewer-kind` to `TRIAL` raises.
+- **Old journals stay readable and are not guessed at.** A `REVIEWED` event written before this field existed yields `scripted_review: None` — neither provably scripted nor provably real. Returning `False` there would be a guess dressed as a fact, in the one field that exists to stop exactly that. Same rule as "an absence is not a refutation".
+- **`independent_agent_review` in the acceptance report is now derived** from `reviewer_kind` instead of hardcoded to `False`. The drill uses `scripted`, so the value is unchanged — but it is now a finding, not an assertion. A 15th check, `scripted_review_recorded`, asserts the flag actually reached the journal rather than assuming it would.
+- **What this does not fix.** `reviewer_kind` is a declaration, not authentication. Someone can still report `scripted` as `agent-session`; a same-machine file writer has always had that power. What changed is that an honest record is now **distinguishable**, where before it was not.
+- **Charter amended**: `docs/EVOLUTION_EXECUTION_PACT.zh-CN.md` records the new clause, the drill's changed derivation, and the boundary above.
+- **7 tests** (`ReviewerKindTests`) plus the lifecycle guard updated: a review with no kind is refused, an unknown kind is refused, a kind on a non-review stage is refused, `scripted` reports itself, an independent kind does not, and a legacy row reads as unknown rather than as `False`.
+
 ## 0.6.98 — Can this machine work at all, and a red CI caused by a hardcoded version
 
 0.6.97 shipped and its CI went red on every leg, for one reason: `tests/test_version_consistency.py` asserts the version literal a third time. Bumping two sources of truth and not the third copy is not a bug in the system, it is the test duplicating a fact it already checks twice. The literal is kept (a release gate someone else may be relying on) and updated; the friction is recorded rather than quietly removed.

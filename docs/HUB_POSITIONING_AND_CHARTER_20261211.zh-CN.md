@@ -52,7 +52,7 @@ security_sandbox = false
 
 下面每一条都给了**可验证判据**——判据不成立的，宁可先不改。
 
-### 2.1 `REVIEWED` 必须记录"复核是怎么做的"（最该改的一条）
+### 2.1 `REVIEWED` 必须记录"复核是怎么做的"（最该改的一条）——**已实现，v0.6.99**
 
 **现状（已核实代码）**：`improvement.py:111` 只做一件事——
 
@@ -66,6 +66,10 @@ if state == "REVIEWED" and actor in {e["actor"] for e in events}:
 **建议条款**：`REVIEWED` 转换新增必填 `--reviewer-kind`，取值 `agent-session` / `independent-process` / `human` / `scripted`。`scripted` 允许推进（否则演练做不了），但该提案在 `status` 里恒带 `scripted_review=true`，且**不得计入** `independent_agent_review`。
 
 **可验证判据**：跑一次 self-test，然后 `coord-improvement status --id <那个提案>`，输出里必须能看出 `scripted_review=true`。现在看不出来。
+
+**已落地**：`advance`/`complete` 新增 `--reviewer-kind`（`agent-session`/`independent-process`/`human`/`scripted`），`REVIEWED` 不带它直接报错；标记写进事件，`status` 暴露 `reviewer_kind` 与 `scripted_review`；验收第 15 项 `scripted_review_recorded` 断言它真的落进了日志。旧记录（字段引入之前）返回 `scripted_review: None`——不能证明是脚本，也不能证明是真实复核。
+
+**它不解决什么**：`reviewer_kind` 是**声明**，不是身份认证。把 `scripted` 谎报成 `agent-session` 仍然做得到。它买到的是"诚实的记录从此可区分"，不是"谎报被阻止"。
 
 ### 2.2 "同一失败不得重复消耗额度"缺可执行判据
 
@@ -205,7 +209,7 @@ Hermes Desktop 也已经作为**对等 Agent 接进过本协作区**（`docs/coo
 ## 7. 本轮之后最该做的三件事
 
 1. ~~**`aep do self-check`**（§2.6）——把"新机安装即用"从承诺变成可测。~~ **已做（v0.6.98）**，0.05 s。
-2. **`--reviewer-kind`**（§2.1）——让 `scripted` 和真实复核在流水线记录里长得不一样。不改这条，`independent_agent_review` 永远是 false 且没人知道为什么。**这是剩下两件里更该先做的一件。**
+2. ~~**`--reviewer-kind`**（§2.1）——让 `scripted` 和真实复核在流水线记录里长得不一样。~~ **已做（v0.6.99）**。
 3. **`why_not` 指纹 + 连续三次换路**（§5④）——最便宜的鲶鱼，不需要模型、不需要额度、当天能验证。
 
 三件都不需要新架构，都是在已有的信封、账本、计数上加一列。做完第一件之后，剩下两件各自都还能再拆成"只改一列"的一轮。

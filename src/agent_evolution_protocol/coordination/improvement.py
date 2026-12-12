@@ -13,6 +13,16 @@ TRANSITIONS = {"PROPOSED": {"VALIDATED", "REJECTED"}, "VALIDATED": {"REVIEWED", 
                "REVIEWED": {"TRIAL", "REJECTED"}, "TRIAL": {"ADOPTED", "ROLLED_BACK"},
                "ADOPTED": {"ROLLED_BACK"}, "REJECTED": set(), "ROLLED_BACK": set()}
 
+#: How a review was actually performed.
+#:
+#: The distinction that matters is not who signed it -- a script can type any
+#: name, and the ``REVIEWED`` guard only compares strings -- but whether a
+#: second independent judgement existed at all.  ``scripted`` is allowed to
+#: advance, because refusing it would make the acceptance drill impossible; what
+#: it may not do is look like a real review afterwards.
+REVIEWER_KINDS = ("agent-session", "independent-process", "human", "scripted")
+INDEPENDENT_REVIEWER_KINDS = frozenset({"agent-session", "independent-process", "human"})
+
 
 def _hash(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -72,7 +82,18 @@ def status(root, identity):
         rows.append({**row, "sha256": digest})
     if not rows:
         raise ValueError("improvement not found")
+    reviewed = next((row for row in rows if row["state"] == "REVIEWED"), None)
+    reviewer_kind = str((reviewed or {}).get("reviewer_kind") or "")
+    # ``None`` is not ``False``: a review that happened before this field existed
+    # cannot be proven scripted and cannot be proven real.  Saying "not scripted"
+    # would be a guess dressed as a fact, in the one field that exists to stop
+    # exactly that.
+    if reviewed is None or not reviewer_kind:
+        scripted_review = None
+    else:
+        scripted_review = reviewer_kind == "scripted"
     return {"id": identity, "state": rows[-1]["state"], "events": rows,
+            "reviewer_kind": reviewer_kind, "scripted_review": scripted_review,
             "deployment_performed": False, "identity_authenticated": False}
 
 
@@ -93,7 +114,7 @@ def propose(root, request):
     return status(root, identity)
 
 
-def advance(root, identity, *, state, actor, evidence, note, token=None):
+def advance(root, identity, *, state, actor, evidence, note, token=None, reviewer_kind=None):
     from . import improvement_policy, improvement_work
     enforced = improvement_policy.read(root)["mode"] == "enforced"
     if state in {"VALIDATED", "REVIEWED", "TRIAL", "ADOPTED"} and (enforced or token is not None):
@@ -110,6 +131,17 @@ def advance(root, identity, *, state, actor, evidence, note, token=None):
     events = current["events"]
     if state == "REVIEWED" and actor in {e["actor"] for e in events}:
         raise ValueError("reviewer must differ from author and validator")
+    # A different name is not a second opinion.  This field records which kind of
+    # review actually happened, and it is required here rather than optional,
+    # because an optional field that defaults to "fine" is never filled in.
+    if state == "REVIEWED":
+        if reviewer_kind not in REVIEWER_KINDS:
+            raise ValueError(
+                "REVIEWED requires reviewer_kind one of "
+                + ", ".join(REVIEWER_KINDS)
+                + ": a different actor name is not a second opinion")
+    elif reviewer_kind is not None:
+        raise ValueError("reviewer_kind is only meaningful on REVIEWED")
     # Freeze evidence at every stage and reject evidence changed since earlier stages.
     for event in events if state != "ROLLED_BACK" else []:
         for record in event.get("evidence", event.get("proposal", {}).get("evidence", [])):
@@ -122,7 +154,8 @@ def advance(root, identity, *, state, actor, evidence, note, token=None):
     if state in {"VALIDATED", "REVIEWED", "TRIAL", "ADOPTED"} and (enforced or token is not None):
         improvement_work.check_claim(root, identity, actor=actor, token=token)
     _save(_folder(root, identity), len(events), {"state": state, "actor": actor, "note": note,
-          "evidence": records, "previous": events[-1]["sha256"]})
+          "evidence": records, "previous": events[-1]["sha256"],
+          **({"reviewer_kind": reviewer_kind} if state == "REVIEWED" else {})})
     return status(root, identity)
 
 

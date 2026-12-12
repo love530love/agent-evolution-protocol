@@ -71,8 +71,17 @@ def run(root):
             evidence = folder / f"{expected.lower()}.txt"
             evidence.write_text(f"Scripted {expected} record; no independent Agent or deployment.\n", encoding="utf-8")
             result = improvement_work.finish(coord, identity, actor=actor, token=lease["token"],
-                                             evidence=[str(evidence)], note="scripted API contract exercise")
+                                             evidence=[str(evidence)], note="scripted API contract exercise",
+                                             reviewer_kind="scripted" if expected == "REVIEWED" else None)
             record("scripted_" + expected.lower(), result["state"] == expected)
+        # The point of the flag: after the drill, the record itself says the
+        # review was scripted.  A scripted review that reads like a real one is
+        # the defect this field exists to prevent, so the drill proves the field
+        # survives into the journal rather than trusting that it would.
+        drilled = improvement.status(coord, identity)
+        record("scripted_review_recorded", drilled["reviewer_kind"] == "scripted"
+               and drilled["scripted_review"] is True)
+        report["independent_agent_review"] = drilled["reviewer_kind"] in improvement.INDEPENDENT_REVIEWER_KINDS
         final = improvement.advance(coord, identity, state="ROLLED_BACK", actor="fixture-operator",
                                     evidence=[str(proof)], note="scripted rollback record, no deployment")
         record("rollback_recorded", final["state"] == "ROLLED_BACK")

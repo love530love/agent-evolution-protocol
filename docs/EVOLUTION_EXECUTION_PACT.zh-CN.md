@@ -21,6 +21,22 @@ PROPOSED → VALIDATED → REVIEWED → TRIAL → ADOPTED → ROLLED_BACK。
 
 前三阶段也可 REJECTED；试运行可直接 ROLLED_BACK。不得跳级。REVIEWED 的声明身份必须不同于作者和验证者。每次转换需要 actor、note、evidence；证据文件冻结 SHA-256，变动阻止晋级，但不阻止记录紧急回滚。
 
+#### REVIEWED 必须记录复核是怎么做的（2026-12-12）
+
+只检查"声明的名字不同"是不够的：脚本传一个没出现过的名字就能通过，于是脚本扮演的复核和真实独立复核在流水线记录里长得一样。因此 `REVIEWED` 转换新增**必填** `--reviewer-kind`，取值 `agent-session` / `independent-process` / `human` / `scripted`。
+
+- `scripted` **允许推进**（否则一键验收做不了），但该提案在 `status` 里恒带 `scripted_review=true`，且**不得计入** `independent_agent_review`。
+- 该字段只在 `REVIEWED` 上有意义；在其他阶段传它会直接报错，避免把标记撒得到处都是、让人误以为到处都复核过。
+- **旧记录保持可读**：本字段引入之前的 `REVIEWED` 事件没有它，`scripted_review` 返回 `None`——既不能证明是脚本，也不能证明是真实复核。"未标记为脚本"不等于"是真实复核"，这条与"缺席不是反驳"是同一条。
+
+```powershell
+aep --coord-root coordination coord-improvement advance --id <ID> --state REVIEWED `
+    --actor reviewer-b --note '独立复核 diff 与回归结果' --evidence review.txt `
+    --reviewer-kind agent-session
+```
+
+边界：`reviewer_kind` 是**声明**，不是身份认证。它把"我们声称这是谁审的"变成一条可查询的记录，仍然无法阻止有人把 `scripted` 谎报成 `agent-session`——同机文件修改者始终有这个能力。它的价值在于：诚实的记录从此**可区分**，而以前不可区分。
+
 ```powershell
 aep --coord-root coordination coord-improvement propose --request-file proposal.json
 aep --coord-root coordination coord-improvement status --id <返回的24位ID>
@@ -42,6 +58,8 @@ proposal.json 必须包含 author/change/acceptance/rollback/scope（非空字�
 `aep --coord-root <验收产物父目录> coord-improvement self-test` 在 acceptance_runs/唯一ID 下创建全新工作区和协作区，不改变父目录的生产策略或订单。串联事件排队/去重、强制策略、认领与简报、真实 unittest 子进程、独立身份约束、脚本角色推进及回滚记录，保存 acceptance-report.json、测试输出与完整阶段日志。失败返回 CLI 2，不自动清理证据或重试。
 
 报告的 actual_test_process 表示确实运行测试；scripted_roles=true 明确说明复核/试运行/采纳是脚本 API 演练，不是真实独立 Agent 作出技术判断。desktop_delivery_verified、agent_ack_verified、deployment_performed 均为 false。此验收不等于原会话双向投递、全局取消、真实部署或无人值守作战验收。
+
+自 v0.6.99 起，`independent_agent_review` **不再是硬编码的 false**，而是从提案记录里的 `reviewer_kind` 推导（演练用 `scripted`，所以结果仍为 false，但现在这个 false 有据可查）；同时新增第 15 项检查 `scripted_review_recorded`，验证该标记真的落进了日志，而不是"按理说会落进去"。
 
 CI 扩展至 Ubuntu/Windows × Python 3.10/3.12，分别跑单测、pytest 和上述集成验收；fail-fast=false 保留各平台失败证据。工作流已配置不代表远程结果已通过，发布时必须再核对。
 

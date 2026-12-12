@@ -3681,6 +3681,21 @@
           "kind": "option",
           "nargs": "+",
           "required": false
+        },
+        {
+          "choices": [
+            "agent-session",
+            "human",
+            "independent-process",
+            "scripted"
+          ],
+          "dest": "reviewer_kind",
+          "flags": [
+            "--reviewer-kind"
+          ],
+          "help": "how the REVIEWED decision was actually made; required for REVIEWED, because a different actor name is not a second opinion",
+          "kind": "option",
+          "required": false
         }
       ],
       "documented": false,
@@ -7874,7 +7889,7 @@
     }
   ],
   "count": 122,
-  "digest": "sha256:f6aa8f8809f53f0fc35b81df5b7932e15749281f5a84b10e22cfff0cad09c2bf",
+  "digest": "sha256:72b2f13386713665cc30ae13d7e97c5596b7fdd91f7b3bf4f55ed58b6870934b",
   "documented": 60,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
