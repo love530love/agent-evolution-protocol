@@ -33,6 +33,7 @@ from . import delivery_preflight
 from . import host_capabilities
 from . import presence
 from . import process_census
+from . import route_ledger
 from . import target_cooldown
 
 #: A probe that never answered is not a "no".  The agent may be slow, or the
@@ -370,6 +371,7 @@ def fleet(root, options: dict) -> dict:
         verdict = av.verdict(checks, required=("presence", "channel", "cooldown"))
         first_failure = next((check for check in checks
                               if check.get("outcome") == av.FAIL), None)
+        route = route_ledger.strikes(root, agent)
         rows.append({
             "agent": agent,
             "status": report.status_for(verdict.get("verified")),
@@ -378,27 +380,38 @@ def fleet(root, options: dict) -> dict:
                         else str(verdict.get("reason") or ""),
             "blocking_check": str((first_failure or {}).get("check") or ""),
             "readiness": str((checks[1].get("evidence") or {}).get("readiness") or ""),
+            # A blocker that has come back unchanged is not a new problem, and
+            # a hub that cannot see the difference keeps assigning the same work
+            # to the same agent down the same broken route.
+            "route_strikes": route.get("strikes", 0),
+            "route_exhausted": bool(route.get("exhausted")),
         })
 
     reachable = [row["agent"] for row in rows if row["status"] == report.DONE]
     unknown = [row["agent"] for row in rows if row["status"] == report.UNVERIFIED]
+    exhausted = [row["agent"] for row in rows if row["route_exhausted"]]
     check = av.check("sweep_complete", av.UNKNOWN if unknown else av.PASS,
                      evidence={"agents": len(rows), "reachable": len(reachable),
-                               "unknown": unknown},
+                               "unknown": unknown, "route_exhausted": exhausted},
                      reason="CHECK_UNKNOWN" if unknown else "",
                      note="a sweep with an unjudged agent is not a complete picture")
     verdict = av.verdict([check], required=("sweep_complete",))
     return report.from_verdict(
         "fleet", verdict,
         evidence={"agents": rows, "reachable": reachable, "unknown": unknown,
+                  "route_exhausted": exhausted,
                   "counts": {"total": len(rows), "reachable": len(reachable),
-                             "unknown": len(unknown)}},
+                             "unknown": len(unknown), "route_exhausted": len(exhausted)}},
         next_step=("" if len(reachable) == len(rows) else
-                   "run diagnose-delivery for any agent whose blocking_check is set"),
+                   ("change the route for " + ", ".join(exhausted) +
+                    "; the same blocker has come back unchanged"
+                    if exhausted else
+                    "run diagnose-delivery for any agent whose blocking_check is set")),
         intent="who can be reached right now",
         not_checked=("os_process", "window"),
         detail=f"{len(reachable)} of {len(rows)} reachable"
-               + (f"; {len(unknown)} unjudged" if unknown else "") + ".")
+               + (f"; {len(unknown)} unjudged" if unknown else "")
+               + (f"; {len(exhausted)} route-exhausted" if exhausted else "") + ".")
 
 
 def self_check(root, options: dict) -> dict:
@@ -512,6 +525,116 @@ def self_check(root, options: dict) -> dict:
         not_checked=("fleet", "agent_ack", "desktop_delivery"))
 
 
+def _named_blocker(payload: dict) -> "tuple[str, str]":
+    """The (check, reason) pair a diagnosis is actually about.
+
+    A ``FAILED`` envelope has a failing check; an ``UNVERIFIED`` one has an
+    unknown check and no failure.  Both name exactly one thing, and taking the
+    first of the right kind keeps the fingerprint stable across re-runs -- which
+    is the only property the route ledger depends on.
+    """
+    checks = payload.get("checks") or []
+    for wanted in (av.FAIL, av.UNKNOWN):
+        for check in checks:
+            if check.get("outcome") == wanted:
+                return str(check.get("check") or ""), str(payload.get("why_not") or "")
+    return "", str(payload.get("why_not") or "")
+
+
+def record_route(root, options: dict) -> dict:
+    """Diagnose, then remember the blocker.  The remembering is the point.
+
+    This is deliberately a separate action from ``diagnose-delivery``: that one
+    is read-only and stays that way.  A flag on it that sometimes writes would
+    make its declared ``reads_only`` a lie, and the manifest rule against that
+    is the reason the flag is not there.
+    """
+    agent = str(options.get("to") or "").strip()
+    if not agent:
+        return report.refuse("record-route", "NO_TARGET", next_step="pass --to <agent>")
+    payload = diagnose_delivery(root, options)
+    status = payload.get("status")
+    if status == report.REFUSED:
+        return report.refuse("record-route", str(payload.get("why_not") or "NO_TARGET"),
+                             next_step="pass --to <agent>")
+    try:
+        if status == report.DONE:
+            state = route_ledger.record(root, agent, outcome=route_ledger.CLEARED,
+                                        source="record-route",
+                                        note="diagnosis found no blocker")
+        else:
+            blocking_check, why_not = _named_blocker(payload)
+            state = route_ledger.record(
+                root, agent, blocking_check=blocking_check, why_not=why_not,
+                outcome=(route_ledger.BLOCKED if status == report.FAILED
+                         else route_ledger.UNPROVEN),
+                source="record-route")
+    except ValueError as exc:
+        return report.refuse("record-route", f"NOT_RECORDED: {exc}",
+                             next_step="the diagnosis named nothing to fingerprint; "
+                                       "re-run diagnose-delivery and read why_not")
+    # Verify the write instead of asserting it: read the file back and compare
+    # the fingerprint.  A recorder that trusts its own return value is a recorder
+    # that reports success after a failed fsync.
+    stored = route_ledger.history(root, agent, limit=1)
+    last = (stored.get("entries") or [{}])[-1]
+    written = last.get("fingerprint") == state["entry"]["fingerprint"] and \
+        last.get("at") == state["entry"]["at"]
+    check = av.check("recorded", av.PASS if written else av.FAIL,
+                     evidence={"agent": agent, "outcome": state["entry"]["outcome"],
+                               "blocking_check": state["entry"]["blocking_check"],
+                               "why_not": state["entry"]["why_not"],
+                               "strikes": state["strikes"],
+                               "threshold": state["threshold"]},
+                     reason="" if written else "WRITE_NOT_READ_BACK",
+                     note="read back from disk, not from the return value")
+    verdict = av.verdict([check], required=("recorded",))
+    return report.from_verdict(
+        "record-route", verdict,
+        evidence={"agent": agent, "route": state, "diagnosis": payload},
+        next_step=route_ledger.next_step(state),
+        intent=f"remember why nothing reaches {agent}, and say whether that route is spent",
+        not_checked=("os_process", "window"),
+        detail=(f"{state['entry']['outcome']}: {state['entry']['blocking_check'] or '-'} / "
+                f"{state['entry']['why_not'] or '-'}; {state['strikes']} of "
+                f"{state['threshold']} identical."))
+
+
+def route_status(root, options: dict) -> dict:
+    """Is this route still worth walking?  Exhausted is a finding, not a failure."""
+    agent = str(options.get("to") or "").strip()
+    if not agent:
+        return report.refuse("route-status", "NO_TARGET", next_step="pass --to <agent>")
+    result = route_ledger.history(root, agent, limit=int(options.get("limit") or 5))
+    if not result.get("total"):
+        return report.report(
+            "route-status", verified=None, reason="NO_HISTORY",
+            evidence={"agent": agent},
+            next_step="nothing is on record for this agent; run `aep do record-route --to "
+                      f"{agent}` after a diagnosis to start one",
+            intent=f"is the route to {agent} still worth walking",
+            not_checked=("os_process", "window"))
+    exhausted = bool(result.get("exhausted"))
+    check = av.check("route_available", av.FAIL if exhausted else av.PASS,
+                     evidence={"strikes": result.get("strikes"),
+                               "threshold": result.get("threshold"),
+                               "blocking_check": result.get("blocking_check"),
+                               "why_not": result.get("why_not"),
+                               "since": result.get("since"),
+                               "total": result.get("total")},
+                     reason="ROUTE_EXHAUSTED" if exhausted else "",
+                     note="the same blocker returning unchanged is one route, not many attempts")
+    verdict = av.verdict([check], required=("route_available",))
+    return report.from_verdict(
+        "route-status", verdict,
+        evidence={"agent": agent, "route": result},
+        next_step=route_ledger.next_step(result),
+        intent=f"is the route to {agent} still worth walking",
+        not_checked=("os_process", "window"),
+        detail=(f"{result.get('strikes')} of {result.get('threshold')} identical "
+                f"({result.get('blocking_check') or '-'} / {result.get('why_not') or '-'})."))
+
+
 ACTIONS = {spec.name: spec for spec in (
     Action("self-check",
            "Can this machine do the work at all: interpreter, capability probes, "
@@ -538,6 +661,14 @@ ACTIONS = {spec.name: spec for spec in (
     Action("fleet",
            "One sweep: who can be reached now and the single blocker for each (read-only)",
            fleet, options=("to", "limit")),
+    Action("record-route",
+           "Diagnose a target and remember the blocker, so a repeated one is visible "
+           "(writes a capped counter, not evidence)",
+           record_route, reads_only=False, options=("to",)),
+    Action("route-status",
+           "Is this route still worth walking, or has the same blocker come back "
+           "unchanged (read-only)",
+           route_status, options=("to", "limit")),
 )}
 
 

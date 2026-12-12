@@ -36,6 +36,7 @@ from agent_evolution_protocol.coordination import overlay_audit
 from agent_evolution_protocol.coordination import dispatch_contract
 from agent_evolution_protocol.coordination import dispatch_gate
 from agent_evolution_protocol.coordination import target_cooldown
+from agent_evolution_protocol.coordination import route_ledger
 from agent_evolution_protocol.coordination import agent_mcp_registry
 from agent_evolution_protocol.coordination import ack_protocol
 from agent_evolution_protocol.coordination import instruction_revision
@@ -852,12 +853,25 @@ def tick(root: Path, *, perceive_first: bool = True) -> dict:
     dispatched = []
     held = []
     cooling: dict[str, dict] = {}
+    spent: dict[str, dict] = {}
 
     def cooldown_for(target: str) -> dict:
         """One ledger read per target per tick, not one per order."""
         if target not in cooling:
             cooling[target] = target_cooldown.status(root, target)
         return cooling[target]
+
+    def route_for(target: str) -> dict:
+        """Same memo, different question: has this route already been used up?
+
+        The cooldown says *wait*; this says *stop walking this way*.  Both gate
+        the automatic tick and neither gates a person -- a human who reads the
+        finding and dispatches anyway is exercising judgement the scheduler does
+        not have.
+        """
+        if target not in spent:
+            spent[target] = route_ledger.strikes(root, target)
+        return spent[target]
 
     for order in _orders(root):
         # ABANDONED is skipped for the same reason AGENT_ACK is: a person has
@@ -892,6 +906,19 @@ def tick(root: Path, *, perceive_first: bool = True) -> dict:
                              "seconds_remaining": cooling_down["seconds_remaining"],
                              "until": cooling_down["until"],
                              "failures": cooling_down["failures"]})
+                continue
+            # A blocker that has come back unchanged three times is not a new
+            # attempt waiting to happen; it is one route that has already been
+            # shown not to work.  Holding here is the difference between a
+            # scheduler that retries and a scheduler that thinks.
+            spent_route = route_for(str(order.get("target", "")))
+            if spent_route["exhausted"]:
+                held.append({"order": order["id"], "target": order["target"],
+                             "state": order.get("state"), "held_by": "ROUTE_EXHAUSTED",
+                             "blocking_check": spent_route["blocking_check"],
+                             "why_not": spent_route["why_not"],
+                             "strikes": spent_route["strikes"],
+                             "since": spent_route["since"]})
                 continue
         # Only a fresh deposit is safe to dispatch. WINDOW_FOUND may have
         # reached the composer before a crash; DEFERRED needs a new preflight.

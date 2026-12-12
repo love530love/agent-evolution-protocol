@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.0 — The same blocker three times is one route, not three attempts
+
+`target_cooldown` asks "has this target been failing lately" and its remedy is *wait*. That is the wrong remedy for the case that actually wastes a fleet: a stale heartbeat does not become fresh because an hour passed, and an unreadable transcript does not become readable because we tried again. The remedy is to **change the route**. This release makes a repeated blocker visible, and stops the scheduler from walking it again.
+
+- **The unit is a fingerprint**: `(blocking_check, why_not)`, both structured tokens from `diagnose-delivery` (`presence` / `PRESENCE_STALE`). "The same blocker" is therefore a string comparison, not a judgement call. The two halves are separated by `\0` rather than concatenated, so `("ab","c")` and `("a","bc")` cannot collide.
+- **Three rules that do not bend.** A blocker with no name is refused, because three empty reasons compare equal and look exactly like a repetition. A success breaks the run, because reaching the agent is proof the route works and a counter that survives one is a counter that lies. An entry without a fingerprint breaks the run, because an unlabelled observation cannot be evidence of repetition.
+- **`aep do record-route --to X`** diagnoses and remembers; **`aep do route-status --to X`** answers whether the route is still worth walking (`FAILED / ROUTE_EXHAUSTED` when spent); **`fleet`** gains `route_strikes` and `route_exhausted` per row.
+- **`record-route` is a separate verb on purpose.** `diagnose-delivery` is read-only and stays read-only; a flag on it that sometimes writes would make its declared `reads_only` a lie, and the manifest rule against that is why the flag is not there. A test asserts the catalogue still declares which verbs write.
+- **The write is verified by reading it back**, fingerprint and timestamp, rather than by trusting the return value. A recorder that trusts itself reports success after a failed fsync.
+- **The gate is symmetric with the cooldown**: `commander.tick` now holds an order with `held_by: ROUTE_EXHAUSTED`, naming the check, the reason, the count and the moment the run started. It gates the automatic tick and **not** an explicit dispatch — a person who reads the finding and sends anyway is exercising judgement the scheduler does not have.
+- **It is a counter, not evidence.** Capped at 50 entries per agent, because a supervisor loop may write it every tick and an uncapped append-only file in that position fills a disk. Deleting `route_ledger/` disables the gate and destroys nothing else, which is exactly why the cap is safe.
+- **Stated rather than implied: the automatic path does not record fingerprints yet.** Measured on real orders, adapter receipts carry `input_found`, `status` and `method` but no `why_not`/`blocking_check`, so there is nothing structured to fingerprint. The only writer today is `record-route` — that is, the hub or a supervisor loop calling it once per agent per round.
+- **25 tests** in `test_route_ledger.py`: six on the arithmetic, three on fingerprints, seven on storage (including an agent name that cannot escape its folder and a corrupt file that reads as no-history rather than crashing), four on the scheduler gate, four on the verbs.
+
 ## 0.6.99 — A different name is not a second opinion
 
 The `REVIEWED` guard compared actor strings. A script passes `--actor fixture-reviewer` and satisfies it. Meanwhile `scripted_roles` lived only in the acceptance report and never entered the proposal, so a scripted review and a real one were **indistinguishable in `coord-improvement status`** apart from free-text `note` — and free text is something anyone can write. The pipeline has therefore never been able to say whether any review it recorded was real, and `independent_agent_review: false` was a hardcoded literal rather than a finding.
