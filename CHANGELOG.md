@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.3 — The document said "no data" where the truth was "locked data"
+
+A correction to `docs/HUB_POSITIONING_AND_CHARTER_20261211.zh-CN.md`, which is where the wrong claim was written down. 0.7.1 fixed the probe; this fixes the sentence that made the probe necessary.
+
+- **§2.5 said "各家 GUI 客户端不暴露额度".** That is not what was measured. What was measured is that one tier — protocol replies — carried no quota, and the conclusion was written as though all four tiers had been tried. The client state database does expose it. The sentence now carries a dated correction block rather than being silently edited, because a document that quietly changes its mind cannot be cited.
+- **The direction of the conclusion did not change; the reason did.** Cost routing is still not built. But "the number cannot be measured" is a dead end that can only be waited out, while "the number is there and reading it needs a decision" is a cost someone can accept or refuse. Those two states call for different next actions, and only one of them is true.
+- **The gap table in §5 now reflects both releases**: gap ④ is marked done (v0.7.0) rather than proposed, and gap ③ moves from "cannot be verified" to "verifiable at a price", naming `QUOTA_RECORD_ENCRYPTED` as the evidence.
+- **No code change.** Version bumped so the corrected document is a citable point rather than an unversioned edit.
+
 ## 0.7.2 — A branch that could only be tested on one platform was not needed
 
 0.7.1 went red on both Ubuntu legs: six errors, all `NotImplementedError: cannot instantiate 'WindowsPath' on your system`. The cause was in the tests, not the probe — `mock.patch.object(hc.os, "name", "nt")` patches the *shared* `os` module, and `pathlib` picks its `Path` flavour from that same attribute, so simulating Windows on Linux made `Path(...)` itself raise. The Windows legs were green the whole time.
