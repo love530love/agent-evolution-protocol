@@ -50,6 +50,30 @@ UNPROVEN = "unproven"
 CLEARED = "cleared"
 OUTCOMES = (BLOCKED, UNPROVEN, CLEARED)
 
+#: Reasons that retrying cannot fix.  A route that keeps producing one of these
+#: is not unlucky, it is pointed at something that will not answer.
+#:
+#: An allowlist, not "any failure", because most failures are about the *order*
+#: and not about the *route*: ``EXPIRED`` means a deadline passed,
+#: ``INSTRUCTION_REVISION_SUPERSEDED`` means the task text changed,
+#: ``STALE_IMPROVEMENT_STAGE`` means the proposal moved on.  Recording those as
+#: route blockers would hold an agent off the whole fleet because one order ran
+#: out of time -- the same collapsing error that made ``0 of 20 reachable``
+#: unreadable.
+ROUTE_BLOCKERS = frozenset({
+    "EXECUTOR_TOO_LOW",        # UIPI: the executor cannot reach the target at all
+    "SESSION_MARKER_MISSING",  # the profile's marker is wrong; the same profile fails again
+    "DISPATCH_ERROR",          # the adapter raised; the transport itself is broken
+    "NO_WINDOW",               # the profile no longer resolves to a window
+    "WINDOW_NOT_FOUND",
+})
+
+#: The check name for a blocker found during delivery.  ``diagnose-delivery``
+#: names ``presence``/``channel``/``cooldown``; a failure inside the send is a
+#: fourth, different place to look, and it needs a different fix than any of
+#: those three.
+DISPATCH_CHECK = "dispatch"
+
 
 def _folder(root) -> Path:
     return Path(root) / "route_ledger"
@@ -90,13 +114,19 @@ def _load(root, agent: str) -> list[dict]:
 
 
 def record(root, agent: str, *, blocking_check: str = "", why_not: str = "",
-           outcome: str = BLOCKED, source: str = "", note: str = "") -> dict:
+           outcome: str = BLOCKED, source: str = "", note: str = "",
+           order_id: str = "", attempt_at: str = "") -> dict:
     """Append one observation.  Returns the entry and the resulting run.
 
     ``outcome`` is ``blocked`` (the route was walked and failed), ``unproven``
     (walked and nothing could be concluded) or ``cleared`` (the route worked).
     ``blocked`` and ``unproven`` both need a fingerprint; ``cleared`` must not
     carry one, because a success is not a blocker that happened to match.
+
+    ``order_id``/``attempt_at`` identify the attempt this entry came from, so
+    :func:`observe` can tell "the same failure, seen again" from "the same
+    failure, happened again".  Callers that are not observing an order attempt
+    leave them empty.
     """
     if outcome not in OUTCOMES:
         raise ValueError(f"outcome must be one of {', '.join(OUTCOMES)}")
@@ -116,6 +146,8 @@ def record(root, agent: str, *, blocking_check: str = "", why_not: str = "",
         "fingerprint": mark,
         "source": str(source or ""),
         "note": str(note or ""),
+        "order": str(order_id or ""),
+        "attempt_at": str(attempt_at or ""),
     }
     entries = _load(root, agent)
     entries.append(entry)
@@ -164,6 +196,65 @@ def run(entries: list[dict]) -> dict:
 def strikes(root, agent: str) -> dict:
     """The trailing run for *agent*, read from disk."""
     return run(_load(root, agent))
+
+
+def blocker_of(attempt: dict) -> tuple[str, str]:
+    """``(blocking_check, why_not)`` for one order attempt, or ``("", "")``.
+
+    Only the structured ``receipt.status`` is read, and only a reason in
+    :data:`ROUTE_BLOCKERS` counts.  A free-text note is deliberately not parsed:
+    ``"ceasefire after 4 failed attempts"`` describes the counter, not the
+    blocker, and two different blockers produce the same sentence.
+    """
+    if not isinstance(attempt, dict):
+        return ("", "")
+    receipt = attempt.get("receipt")
+    if not isinstance(receipt, dict):
+        return ("", "")
+    status = str(receipt.get("status") or "").strip()
+    if status in ROUTE_BLOCKERS:
+        return (DISPATCH_CHECK, status)
+    return ("", "")
+
+
+def observe(root, order: dict, *, source: str = "commander.tick") -> dict | None:
+    """Record what the newest attempt of *order* proves, at most once per attempt.
+
+    Returns the :func:`record` result (entry plus the resulting run), or
+    ``None`` when the attempt said nothing about the route.  It does not raise
+    for a nameless blocker: the scheduler must not stop because a receipt was
+    vague, and :func:`record` would refuse exactly that.
+
+    **One attempt is one entry, however many ticks look at it.**  ``tick``
+    observes every order it touched, so without this an order parked at a
+    blocker would write the same entry every tick and reach the threshold in
+    three ticks -- reporting a route as exhausted because the clock moved,
+    which is the precise confusion this module exists to remove.  The identity
+    is the order id plus the attempt's own timestamp.
+    """
+    order = order if isinstance(order, dict) else {}
+    agent = str(order.get("target") or "")
+    order_id = str(order.get("id") or "")
+    attempts = order.get("attempts") or []
+    if not agent or not attempts:
+        return None
+    last = attempts[-1] if isinstance(attempts[-1], dict) else {}
+    attempt_at = str(last.get("at") or "")
+    if not attempt_at:
+        return None
+    for entry in reversed(_load(root, agent)):
+        if entry.get("order") == order_id and entry.get("attempt_at") == attempt_at:
+            return None
+    if str(last.get("state") or "") == "AGENT_ACK":
+        return record(root, agent, outcome=CLEARED, source=source,
+                      order_id=order_id, attempt_at=attempt_at,
+                      note="the route reached the agent")
+    blocking, why = blocker_of(last)
+    if not blocking:
+        return None
+    return record(root, agent, blocking_check=blocking, why_not=why,
+                  outcome=BLOCKED, source=source,
+                  order_id=order_id, attempt_at=attempt_at)
 
 
 def history(root, agent: str, *, limit: int = 10) -> dict:

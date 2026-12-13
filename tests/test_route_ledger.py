@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from agent_evolution_protocol.coordination import commander, commander_base
 from agent_evolution_protocol.coordination import route_ledger as rl
@@ -185,6 +186,154 @@ class TickTests(unittest.TestCase):
             rl.record(Path(tmp), "alice", outcome=rl.CLEARED, source="test")
             result = self._tick(tmp)
         self.assertEqual(result["held"], [])
+
+
+class ObserveTests(unittest.TestCase):
+    """The automatic writer: what an attempt proves, and what it does not.
+
+    The distinction this class exists to protect is **route failure vs order
+    failure**.  ``EXECUTOR_TOO_LOW`` says the executor can never reach this
+    target; ``EXPIRED`` says this order ran out of time.  Recording the second
+    as the first would hold an agent off the fleet because one deadline passed.
+    """
+
+    def _order(self, tmp, target="alice"):
+        return commander_base.submit_order(
+            Path(tmp), target=target, task="T", text="do it", sender="human")
+
+    def _attempt(self, tmp, order, *, state, status="", note="", at=None):
+        """Append one attempt with a chosen timestamp.
+
+        ``_record_attempt`` stamps ``now()``, and the identity of an observation
+        is (order, attempt timestamp), so a test that wants three distinct
+        attempts has to say so rather than rely on the clock ticking between
+        calls.
+        """
+        order = commander_base._record_attempt(
+            Path(tmp), order, state=state,
+            receipt={"status": status} if status else {}, note=note)
+        if at is not None:
+            order["attempts"][-1]["at"] = at
+            commander_base._atomic(commander_base._state_path(Path(tmp), order["id"]), order)
+            commander_base._atomic(commander_base._root(Path(tmp)) / "inbox" / f"{order['id']}.json", order)
+        return order
+
+    def test_a_structural_failure_is_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            order = self._attempt(tmp, self._order(tmp), state="DEFERRED",
+                                  status="EXECUTOR_TOO_LOW")
+            written = rl.observe(Path(tmp), order)
+            state = rl.strikes(Path(tmp), "alice")
+        self.assertEqual(written["entry"]["why_not"], "EXECUTOR_TOO_LOW")
+        self.assertEqual(written["entry"]["blocking_check"], rl.DISPATCH_CHECK)
+        self.assertEqual(state["strikes"], 1)
+
+    def test_the_same_attempt_seen_twice_is_recorded_once(self):
+        """A tick observes every order it touched; a parked order must not
+        reach the threshold because the clock moved."""
+        with tempfile.TemporaryDirectory() as tmp:
+            order = self._attempt(tmp, self._order(tmp), state="DEFERRED",
+                                  status="EXECUTOR_TOO_LOW")
+            rl.observe(Path(tmp), order)
+            again = rl.observe(Path(tmp), order)
+            state = rl.strikes(Path(tmp), "alice")
+        self.assertIsNone(again)
+        self.assertEqual(state["strikes"], 1)
+
+    def test_three_distinct_attempts_exhaust_the_route(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            order = self._order(tmp)
+            for index in range(rl.EXHAUST_AFTER):
+                order = self._attempt(tmp, order, state="DEFERRED",
+                                      status="EXECUTOR_TOO_LOW",
+                                      at=f"2026-01-0{index + 1}T00:00:00+00:00")
+                rl.observe(Path(tmp), order)
+            state = rl.strikes(Path(tmp), "alice")
+        self.assertTrue(state["exhausted"])
+        self.assertEqual(state["strikes"], rl.EXHAUST_AFTER)
+
+    def test_an_order_level_failure_is_not_a_route_blocker(self):
+        """EXPIRED is about this order, not about whether the route works."""
+        with tempfile.TemporaryDirectory() as tmp:
+            order = self._attempt(tmp, self._order(tmp), state="FAILED", note="EXPIRED")
+            written = rl.observe(Path(tmp), order)
+            state = rl.strikes(Path(tmp), "alice")
+        self.assertIsNone(written)
+        self.assertEqual(state["strikes"], 0)
+
+    def test_a_busy_target_is_not_a_route_blocker(self):
+        """"Not yet" is the cooldown's question, and its remedy is waiting."""
+        with tempfile.TemporaryDirectory() as tmp:
+            order = self._attempt(tmp, self._order(tmp), state="DEFERRED",
+                                  status="AGENT_BUSY")
+            written = rl.observe(Path(tmp), order)
+        self.assertIsNone(written)
+
+    def test_a_nameless_attempt_is_ignored_rather_than_refused(self):
+        """The scheduler must not stop because a receipt said nothing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            order = self._attempt(tmp, self._order(tmp), state="FAILED")
+            written = rl.observe(Path(tmp), order)
+        self.assertIsNone(written)
+
+    def test_reaching_the_agent_clears_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            order = self._order(tmp)
+            for index in range(rl.EXHAUST_AFTER - 1):
+                order = self._attempt(tmp, order, state="DEFERRED",
+                                      status="EXECUTOR_TOO_LOW",
+                                      at=f"2026-01-0{index + 1}T00:00:00+00:00")
+                rl.observe(Path(tmp), order)
+            self.assertEqual(rl.strikes(Path(tmp), "alice")["strikes"], 2)
+            order = self._attempt(tmp, order, state="AGENT_ACK",
+                                  at="2026-01-09T00:00:00+00:00")
+            rl.observe(Path(tmp), order)
+            state = rl.strikes(Path(tmp), "alice")
+        self.assertEqual(state["strikes"], 0)
+        self.assertFalse(state["exhausted"])
+
+    def test_a_tick_records_what_its_dispatch_proved(self):
+        """The point of the whole change: the counter fills itself."""
+        with tempfile.TemporaryDirectory() as tmp:
+            self._order(tmp)
+
+            def fake_dispatch(root, *, order):
+                return commander_base._record_attempt(
+                    Path(root), order, state="DEFERRED",
+                    receipt={"status": "EXECUTOR_TOO_LOW"}, note="EXECUTOR_TOO_LOW")
+
+            with mock.patch.object(commander, "dispatch", fake_dispatch):
+                result = commander.tick(Path(tmp), perceive_first=False)
+            state = rl.strikes(Path(tmp), "alice")
+        self.assertEqual(len(result["recorded"]), 1)
+        self.assertEqual(result["recorded"][0]["why_not"], "EXECUTOR_TOO_LOW")
+        self.assertEqual(state["strikes"], 1)
+
+    def test_an_ack_outside_the_dispatch_loop_clears_the_route(self):
+        """A success that arrives by read-back must break the streak too.
+
+        Otherwise a route stays exhausted after the agent answers, which is the
+        one direction this counter must never lie in.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            order = self._order(tmp)
+            for index in range(rl.EXHAUST_AFTER):
+                order = self._attempt(tmp, order, state="DEFERRED",
+                                      status="EXECUTOR_TOO_LOW",
+                                      at=f"2026-01-0{index + 1}T00:00:00+00:00")
+                rl.observe(Path(tmp), order)
+            self.assertTrue(rl.strikes(Path(tmp), "alice")["exhausted"])
+            order = self._attempt(tmp, order, state="AGENT_ACK",
+                                  at="2026-01-09T00:00:00+00:00")
+            with mock.patch.object(commander, "check_acks",
+                                   lambda root: {"acked": [{"order": order["id"],
+                                                            "target": "alice",
+                                                            "token": "T"}]}):
+                result = commander.tick(Path(tmp), perceive_first=False)
+            state = rl.strikes(Path(tmp), "alice")
+        self.assertEqual(result["held"], [])
+        self.assertEqual(state["strikes"], 0)
+        self.assertFalse(state["exhausted"])
 
 
 class ActionTests(unittest.TestCase):

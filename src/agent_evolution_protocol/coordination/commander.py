@@ -850,7 +850,7 @@ def reinforce(root: Path, order_id: str) -> dict | None:
 def tick(root: Path, *, perceive_first: bool = True) -> dict:
     perceived = perceive(root) if perceive_first else {"skipped": True}
     acks = check_acks(root)
-    dispatched = []
+    touched: list[dict] = []
     held = []
     cooling: dict[str, dict] = {}
     spent: dict[str, dict] = {}
@@ -932,18 +932,30 @@ def tick(root: Path, *, perceive_first: bool = True) -> dict:
                         _record_attempt(root, order, state="DEPOSITED", receipt=readiness,
                                         note="READY_AFTER_BUSY: pre-input resume")
                         fresh = _persisted_order(root, order["id"])
-                        dispatched.append({"order": fresh["id"], "target": fresh["target"],
-                                           "state": dispatch(root, order=fresh)["state"]})
+                        touched.append(dispatch(root, order=fresh))
                 elif _auto_resume_due(order):
                     count = _deferred_count(order)
                     _record_attempt(root, order, state="DEPOSITED",
                                     note=f"AUTO_PREINPUT_RESUME: deferral {count} of "
                                          f"{AUTO_RESUME_LIMIT} with nothing typed; retrying the same event id")
                     fresh = _persisted_order(root, order["id"])
-                    dispatched.append({"order": fresh["id"], "target": fresh["target"],
-                                       "state": dispatch(root, order=fresh)["state"]})
+                    touched.append(dispatch(root, order=fresh))
             continue
-        dispatched.append({"order": order["id"], "target": order["target"], "state": dispatch(root, order=order)["state"]})
+        touched.append(dispatch(root, order=order))
+    # The rows are derived from what dispatch returned, not from a second read
+    # of the order files.  Reading them again here would be O(orders) disk reads
+    # per dispatched order, and the answer would be the same object.
+    dispatched = [{"order": row.get("id"), "target": row.get("target"),
+                   "state": row.get("state")} for row in touched]
+    # An ACK that arrived outside the dispatch loop is still a success on this
+    # route, and a success has to break the streak.  Without this a route stays
+    # "exhausted" after the agent answers -- the one direction this counter must
+    # never lie in.  Kept out of `dispatched`: nothing was dispatched to learn it.
+    for row in (acks.get("acked") or []):
+        try:
+            touched.append(_persisted_order(root, row["order"]))
+        except (OSError, ValueError, KeyError):
+            continue
     reinforced = []
     for order in _orders(root):
         if order.get("state") in ("AGENT_ACK", "RETIRED"):
@@ -951,8 +963,32 @@ def tick(root: Path, *, perceive_first: bool = True) -> dict:
         child = reinforce(root, order["id"])
         if child:
             reinforced.append({"parent": order["id"], "child": child["id"], "target": child["target"]})
+    # Learn from what this tick actually did.  Recorded after the loop, not
+    # during it, because a tick decides from the state it read at the start --
+    # the same rule the cooldown and the route gate already follow.  Writing
+    # mid-loop would make the outcome depend on the order the orders happened to
+    # be iterated in, which is not a fact about any of them.
+    recorded = []
+    for fresh in touched:
+        if not isinstance(fresh, dict):
+            continue
+        try:
+            written = route_ledger.observe(root, fresh)
+        except (OSError, ValueError):
+            # The counter is derived state.  A full disk or a corrupt file must
+            # not stop delivery, and it must not be silently reset either.
+            continue
+        if not written:
+            continue
+        spent.pop(str(fresh.get("target") or ""), None)
+        recorded.append({"order": fresh.get("id"), "target": fresh.get("target"),
+                         "outcome": written["entry"]["outcome"],
+                         "why_not": written["entry"]["why_not"],
+                         "strikes": written["strikes"],
+                         "route_exhausted": written["exhausted"]})
     return {"at": now(), "perceived": perceived, "acks": acks,
-            "dispatched": dispatched, "reinforced": reinforced, "held": held}
+            "dispatched": dispatched, "reinforced": reinforced, "held": held,
+            "recorded": recorded}
 
 
 def resume_deferred(root: Path, *, order_id: str) -> dict:
@@ -1007,6 +1043,7 @@ def watch(root: Path, *, interval: float = 30.0, max_ticks: int = 0,
         if stream is not None:
             print(json.dumps({"tick": count, "at": result.get("at"),
                               "dispatched": result.get("dispatched") or [],
+                              "recorded": result.get("recorded") or [],
                               "perceived": bool(result.get("perceived")
                                                 and not result["perceived"].get("skipped"))},
                              ensure_ascii=False), file=stream, flush=True)
