@@ -147,6 +147,32 @@ def watch(root: Path, *, interval_seconds: float = 30.0, max_ticks: int = 0,
         while True:
             tick_started = time.monotonic()
             at = datetime.now(timezone.utc).isoformat()
+            # Report at tick *start*, not only at completion.
+            #
+            # A tick that perceives every client takes as long as the interval
+            # itself, so the gap between completed-tick heartbeats is
+            # ``interval + duration`` -- measured here as 120 s on a 60 s loop.
+            # That is longer than the guardian's 90 s staleness window, so a
+            # perfectly healthy host looked hung: the guardian terminated it
+            # after every single tick and respawned it, which is why each child
+            # only ever completed one tick, dispatched nothing, and the desktop
+            # received a fresh burst of window reads on every restart.
+            #
+            # Bounding the gap by ``max(interval, duration)`` makes the watchdog
+            # stricter rather than looser: a tick that really hangs still trips
+            # staleness 90 s after it began, instead of being excused.
+            #
+            # The status is the pre-existing ``STARTED`` on purpose.  A new name
+            # would be clearer in this file and fatal in the field: a guardian
+            # running older code treats any status outside its whitelist as
+            # ``HEARTBEAT_FAILED`` and terminates the child, so a host upgraded
+            # mid-flight would be killed by its own watchdog.  ``tick`` already
+            # disambiguates the two records -- ``tick 0`` is the process start,
+            # ``tick N`` is the beginning of tick N.
+            emit({"status": "STARTED", "at": at, "tick": count + 1,
+                  "interval_seconds": interval_seconds,
+                  "local_queue_enabled": bool(local_queue and dispatch),
+                  "mode": "dispatch" if dispatch else "observe-only"})
             # The service is revived before the tick body so a failing or slow
             # dispatch cannot starve the watchdog.  A guard error is data, never
             # a reason to stop the loop.

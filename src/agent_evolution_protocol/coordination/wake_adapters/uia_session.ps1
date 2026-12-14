@@ -125,6 +125,13 @@ public static class AepUiWindow {
   }
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  // PW_RENDERFULLCONTENT (2) asks the target to render itself into the DC.  It
+  // is what makes a read possible without activating the window: CopyFromScreen
+  // samples the foreground desktop, so the only way to read a background client
+  // used to be to raise it first, which moved the user's focus and shuffled
+  // every window on a timer.
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
   [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
@@ -349,8 +356,37 @@ $DefaultComposerHints = @(
   'Ask anything', 'Ask', 'Send a message', 'Type a message', 'Message', 'Reply'
 )
 
+function Test-AepBitmapBlank {
+  param([System.Drawing.Bitmap]$Bitmap)
+  # ``PrintWindow`` can report success and still hand back a uniform frame --
+  # some Chromium surfaces do exactly that when the window is minimised.  A
+  # sampled grid separates "blank" from "a real screenshot" in a couple of
+  # milliseconds; a full lock-bits scan of 2000x1200 costs more than the OCR
+  # that follows it, and the answer is the same.
+  $first = $null
+  $stepX = [Math]::Max(1, [int]($Bitmap.Width / 12))
+  $stepY = [Math]::Max(1, [int]($Bitmap.Height / 10))
+  for ($x = 1; $x -lt $Bitmap.Width; $x += $stepX) {
+    for ($y = 1; $y -lt $Bitmap.Height; $y += $stepY) {
+      $pixel = $Bitmap.GetPixel($x, $y).ToArgb()
+      if ($null -eq $first) { $first = $pixel }
+      elseif ($pixel -ne $first) { return $false }
+    }
+  }
+  return $true
+}
+
 function Get-WindowOcrText {
-  param([IntPtr]$Hwnd, [string]$Language = '')
+  param([IntPtr]$Hwnd, [string]$Language = '', [string]$PixelSource = 'screen')
+  # ``$PixelSource`` decides where the pixels come from:
+  #   'screen' -- sample the foreground desktop (the historical behaviour; the
+  #               caller is responsible for having raised the target first)
+  #   'print'  -- render the target into a bitmap without activating it, and
+  #               fail rather than fall back to screen pixels
+  # The distinction is the whole point: 'screen' on a background window returns
+  # whichever application happens to be in front, which is a convincing
+  # transcript from the wrong app.  Modes that already raise their target keep
+  # 'screen'; read-only perception asks for 'print' so it never raises anything.
   # Every caller inherits the script-level language unless it overrides it.
   # Passing it at one call site only was the original defect: the nine other
   # call sites silently fell back to the user profile recognizer (en-US here),
@@ -372,11 +408,30 @@ function Get-WindowOcrText {
     $shot = Join-Path $env:TEMP ("aep-ocr-" + [Guid]::NewGuid().ToString('N') + ".png")
     $bitmap = New-Object System.Drawing.Bitmap($width, $height)
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-    $graphics.CopyFromScreen($left, $top, 0, 0, $bitmap.Size)
+    $pixelOrigin = 'screen'
+    if ($PixelSource -eq 'print') {
+      # Off-screen render.  Success here means the read never touched the
+      # foreground, so no window was raised and the user's focus never moved.
+      $hdc = $graphics.GetHdc()
+      try {
+        $printed = [AepUiWindow]::PrintWindow($Hwnd, $hdc, 2)
+      } finally {
+        $graphics.ReleaseHdc($hdc)
+      }
+      if ($printed -and -not (Test-AepBitmapBlank -Bitmap $bitmap)) {
+        $pixelOrigin = 'print'
+      } else {
+        # No fallback on purpose: CopyFromScreen here would hand back the
+        # foreground app's pixels under this target's name.
+        throw 'PRINT_WINDOW_UNAVAILABLE: the target did not render off-screen'
+      }
+    } else {
+      $graphics.CopyFromScreen($left, $top, 0, 0, $bitmap.Size)
+    }
     $bitmap.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
     $graphics.Dispose()
     $bitmap.Dispose()
-  } catch { return [pscustomobject]@{ Text = ''; Shot = ''; Error = $_.Exception.Message } }
+  } catch { return [pscustomobject]@{ Text = ''; Shot = ''; Error = $_.Exception.Message; PixelSource = '' } }
 
   try {
     $compat = Join-Path $PSScriptRoot 'windows_ocr_compat.ps1'
@@ -410,7 +465,7 @@ function Get-WindowOcrText {
     }
     if ($shot -and (Test-Path -LiteralPath $shot)) { Remove-Item -LiteralPath $shot -Force -ErrorAction SilentlyContinue }
   }
-  return [pscustomobject]@{ Text = [string]$text; Error = [string]$ocrError; Lines = @($lines | Where-Object { $_ }); Language = [string]$ocrLanguage }
+  return [pscustomobject]@{ Text = [string]$text; Error = [string]$ocrError; Lines = @($lines | Where-Object { $_ }); Language = [string]$ocrLanguage; PixelSource = [string]$pixelOrigin }
 }
 
 $ActivationEvidence = [ordered]@{ show_window = $false; foreground = $false; window_alive = $false }
@@ -1669,30 +1724,68 @@ if ($Mode -eq 'select-ocr') {
 
 if ($Mode -eq 'capture') {
   if (-not $OutFile) { throw 'OUTFILE_REQUIRED: capture mode needs -OutFile' }
-  # Capture must be tied to the selected HWND.  Without re-activation a
-  # background Electron window can yield a screenshot of whichever app is
-  # currently foreground, creating a false transcript.
+  # Perception must not move the user's focus.
   #
-  # SW_RESTORE (9) un-maximises a maximised window, and that is not cosmetic:
-  # measured on the domestic WorkBuddy, a restored window reports 1983 OCR
-  # characters and hides the model label inside a collapsed selector, so the
-  # caller's MODEL_NOT_VERIFIED fires on a label that is only absent because
-  # this line shrank the window.  Honour the profile's maximise request here
-  # too, so every mode reads the layout the profile was calibrated against.
-  $captureShowMode = if ($env:AEP_MAXIMIZE_WINDOW -eq '1') { 3 } else { 9 }
-  [void][AepUiWindow]::ShowWindowAsync($window.Hwnd, $captureShowMode)
-  if (-not (Set-AepForegroundWindow -Hwnd $window.Hwnd -ShowMode $captureShowMode)) { throw 'WINDOW_FOCUS_DENIED: capture target was not foreground' }
-  # A maximised Electron window needs a frame or two to relayout before the
-  # screenshot; 250 ms was enough for a restore and not for a maximise.
-  Start-Sleep -Milliseconds 600
+  # The old body raised the target before every screenshot, on the reasoning
+  # that CopyFromScreen samples the foreground desktop and a background Electron
+  # window would therefore yield whichever app was in front.  That reasoning is
+  # correct about CopyFromScreen and was the wrong fix: it made every perception
+  # pass restore a window and steal focus, so a 60-second loop over seven
+  # clients shuffled the desktop continuously while producing nothing the user
+  # had asked for.
+  #
+  # PrintWindow(PW_RENDERFULLCONTENT) asks the target to render itself into a
+  # device context, so the pixels are the target's own regardless of z-order and
+  # no window is raised.  When that fails (a minimised Chromium surface returns
+  # a uniform frame) this mode reports the gap instead of silently escalating to
+  # activation -- the same stance ``observe`` already takes.
+  #
+  # AEP_CAPTURE_ACTIVATE=1 restores the old raise-then-CopyFromScreen path for
+  # the operator who has measured that a client cannot render off-screen; the
+  # previous foreground window is put back afterwards either way.
+  $activateFirst = ($env:AEP_CAPTURE_ACTIVATE -eq '1')
+  $previousForeground = [IntPtr]::Zero
+  $foregroundChanged = $false
+  if ($activateFirst) {
+    # SW_RESTORE (9) un-maximises a maximised window, and that is not cosmetic:
+    # measured on the domestic WorkBuddy, a restored window reports 1983 OCR
+    # characters and hides the model label inside a collapsed selector, so the
+    # caller's MODEL_NOT_VERIFIED fires on a label that is only absent because
+    # this line shrank the window.  Honour the profile's maximise request here
+    # too, so every mode reads the layout the profile was calibrated against.
+    $captureShowMode = if ($env:AEP_MAXIMIZE_WINDOW -eq '1') { 3 } else { 9 }
+    $previousForeground = [AepUiWindow]::GetForegroundWindow()
+    [void][AepUiWindow]::ShowWindowAsync($window.Hwnd, $captureShowMode)
+    if (-not (Set-AepForegroundWindow -Hwnd $window.Hwnd -ShowMode $captureShowMode)) { throw 'WINDOW_FOCUS_DENIED: capture target was not foreground' }
+    # A maximised Electron window needs a frame or two to relayout before the
+    # screenshot; 250 ms was enough for a restore and not for a maximise.
+    Start-Sleep -Milliseconds 600
+    $foregroundChanged = $true
+  }
   if ($env:AEP_SCROLL_COMPOSER -eq '1') { [void](Invoke-AepScrollComposer -Hwnd $window.Hwnd) }
   $source = 'uia-tree'
   $body = $transcript.Text
+  $pixelSource = ''
+  $ocrSkippedReason = ''
   # Electron clients expose no accessibility tree; fall back to built-in OCR so
   # the visible conversation can still be shared with the rest of the legion.
   if ($OcrVerify -or -not $body -or $body.Trim().Length -lt 20) {
-    $ocr = Get-WindowOcrText -Hwnd $window.Hwnd
+    $ocr = Get-WindowOcrText -Hwnd $window.Hwnd -PixelSource $(if ($foregroundChanged) { 'screen' } else { 'print' })
+    $pixelSource = [string]$ocr.PixelSource
+    if ($ocr.Error) {
+      # A passive read that could not render is a transport gap, not idleness.
+      # Say which one it is rather than publishing an empty transcript as if the
+      # conversation were empty.
+      $ocrSkippedReason = $(if ($ocr.Error -like 'PRINT_WINDOW_UNAVAILABLE*') { 'BACKGROUND_CAPTURE_UNVERIFIED' } else { "OCR_FAILED: $($ocr.Error)" })
+    }
     if ($ocr.Text -and $ocr.Text.Trim().Length -gt $body.Trim().Length) { $body = $ocr.Text; $source = 'screen-ocr' }
+  }
+  # Put the user's window back.  Doing this before the file write keeps the
+  # restore off the critical path of anything the caller measures.
+  if ($foregroundChanged -and $previousForeground -ne [IntPtr]::Zero -and $previousForeground -ne $window.Hwnd) {
+    # SW_SHOW (5) displays and activates without resizing: restoring the
+    # previous window must not also reshape it.
+    [void](Set-AepForegroundWindow -Hwnd $previousForeground -ShowMode 5)
   }
   $capturedSessionMarkerSeen = [bool]($SessionMarker.Trim() -and $body.Contains($SessionMarker))
   $dir = Split-Path -Parent $OutFile
@@ -1713,8 +1806,11 @@ if ($Mode -eq 'capture') {
     input_rejected      = $inputDiagnostics.Rejected
     task_delivered      = $false
     method              = 'uia-capture'
-    foreground_changed  = $true
-    capture_scope       = 'foreground-whole-window'
+    foreground_changed  = $foregroundChanged
+    activation          = $(if ($foregroundChanged) { 'forced' } else { 'passive' })
+    pixel_source        = $pixelSource
+    ocr_skipped_reason  = $ocrSkippedReason
+    capture_scope       = $(if ($foregroundChanged) { 'foreground-whole-window' } else { 'offscreen-whole-window' })
     session_marker      = $SessionMarker
     session_marker_seen = $capturedSessionMarkerSeen
   }

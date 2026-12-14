@@ -15,6 +15,7 @@ changes nothing for the common case.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -23,6 +24,13 @@ from pathlib import Path
 #: JSON arrays so PowerShell binds them without a comma-splitting guess.
 LIST_FLAGS = frozenset({"AllowedExeRoots", "InterjectHints", "ComposerHints"})
 PARAM_FILE_FLAG = "-ParamFile"
+
+#: Every other PowerShell launch in this package already passes this; this
+#: module was the one exception, and it is the one on the hot path.  Without it
+#: a background perception pass opens a real console window for each client and
+#: the user watches seven consoles flash past on a timer.  The value is 0 on
+#: POSIX so the same call sites stay platform-neutral.
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
 def non_ascii(value) -> bool:
@@ -59,7 +67,8 @@ def run(argv, *, timeout, env=None, encoding="utf-8"):
     kept, overrides = split_args(argv)
     if not overrides:
         return subprocess.run(kept, text=True, encoding=encoding, errors="replace",
-                              capture_output=True, timeout=timeout, check=False, env=env)
+                              capture_output=True, timeout=timeout, check=False, env=env,
+                              creationflags=CREATE_NO_WINDOW)
     handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False,
                                          encoding="utf-8")
     try:
@@ -67,6 +76,7 @@ def run(argv, *, timeout, env=None, encoding="utf-8"):
             json.dump(overrides, handle, ensure_ascii=False)
         return subprocess.run([*kept, PARAM_FILE_FLAG, handle.name], text=True,
                               encoding=encoding, errors="replace", capture_output=True,
-                              timeout=timeout, check=False, env=env)
+                              timeout=timeout, check=False, env=env,
+                              creationflags=CREATE_NO_WINDOW)
     finally:
         Path(handle.name).unlink(missing_ok=True)
