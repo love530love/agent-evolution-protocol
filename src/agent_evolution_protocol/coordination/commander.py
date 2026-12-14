@@ -887,6 +887,16 @@ def tick(root: Path, *, perceive_first: bool = True) -> dict:
         try:
             expiry = datetime.fromisoformat(order["expires_at"])
             if datetime.now(timezone.utc) > expiry:
+                # A tick runs this branch again for every order past its
+                # deadline, and FAILED is deliberately not in the skip set above
+                # because an expired order can still be re-driven by hand.  A
+                # same note on the same transport is not a new fact: without
+                # this, an already-expired order got a fresh attempt row and two
+                # file rewrites per tick, forever.
+                tail = (order.get("attempts") or [{}])[-1]
+                if (order.get("state") == "FAILED" and tail.get("note") == "EXPIRED"
+                        and not tail.get("transport")):
+                    continue
                 _record_attempt(root, order, state="FAILED", note="EXPIRED")
                 continue
         except (KeyError, ValueError):

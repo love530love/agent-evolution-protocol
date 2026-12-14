@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.5 — A tick that rewrites a closed order is not waiting, it is lying to the cooldown
+
+Measured while deciding whether to turn dispatch on for the `D:\ShortDramas` guardian: 91 orders, 56 of them long past `expires_at`, and every 60-second pass appended a fresh identical `FAILED/EXPIRED` row to each one. `_record_attempt` writes two files per row, so that is 112 rewrites a minute, ~161,000 a day, ~26 MB a day, with no ceiling on `attempts` — the worst order already carried 1,026 rows / 167 KB.
+
+- **The expiry branch leaves a closed order closed.** `FAILED` is deliberately not in the skip set, because a person can re-drive an expired order; the branch therefore re-ran every tick on orders that had already expired. A tail row that is already `FAILED`/`EXPIRED` with no transport is the same fact, so the tick moves on without writing. The first pass through the branch still records the expiry exactly once, so nothing that was true about an order stops being true.
+- **`_record_attempt` caps consecutive identical terminal rows at three.** The tick guard covers the one caller that runs on a clock; every other caller needs the append itself to converge. Three mirrors `CEASE_AFTER_FAILURES`: the repeats that say "it was written again" stay, the rest are not re-written forever.
+- **Only terminal states are capped, and that is load-bearing.** `attempts` is not just a log — `_deferred_count` reads the `DEFERRED` rows to bound `AUTO_RESUME_LIMIT`. The first version of this guard capped those too and `test_unattended_resume.test_the_budget_is_bounded` went red: suppressing a deferral row silently enlarges the automatic-retry budget, which is the exact quantity 0.7.2–0.7.4 spent three releases making honest. `TERMINAL_ATTEMPT_STATES` is the boundary.
+- **The wasted writes were not harmless, which is why the guard is not a no-op.** On a copy of the live root, the fabricated rows drove `target_cooldown` for one target from 1 real failure to 15, and that held the target's genuinely resumable order at `COOLDOWN` for the whole simulation. With the guard it resumes on the first tick. Across all 91 orders the final verdict differs on exactly that one order, and it differs in the direction the evidence supports.
+- **5 new tests** (`tests/test_expiry_repeat_guard.py`): a tick does not rewrite an order already marked expired (byte- and mtime-level, both files), the first pass still records the expiry once, identical terminal notes stop appending at the cap, a real state change still records, and repeated `DEFERRED` rows keep counting past the cap. Full suite: 2,856 passed, 8 skipped.
+
 ## 0.7.4 — The counter fills itself, and only from reasons retrying cannot fix
 
 0.7.0 built the gate and stated its own limit plainly: adapter receipts carry no `why_not`, so the automatic path does not record fingerprints and the only writer was a human calling `record-route` once per round. A gate nobody feeds is a rule in a document. This release adds the writer.

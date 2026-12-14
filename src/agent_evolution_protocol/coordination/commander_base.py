@@ -68,6 +68,18 @@ ENVIRONMENTAL_DEFERRALS = frozenset({"EXECUTOR_TOO_LOW"})
 # the same reason, and bouncing between two surfaces forever is not retrying.
 SURFACE_SWITCH_LIMIT = 1
 
+#: How many consecutive identical terminal records are kept before the append
+#: stops.  A scheduled caller re-records the same closed outcome on every pass,
+#: and an uncapped ``attempts`` list grows the order file in both rows and
+#: rewritten bytes (the worst live order carried 1,026 rows / 167 KB).  Three
+#: mirrors CEASE_AFTER_FAILURES: the first two repeats stay visible as "it was
+#: written again", the third closes the book.  Only these states are capped
+#: because the rest of ``attempts`` is a counter, not a log -- ``_deferred_count``
+#: reads the DEFERRED rows to bound AUTO_RESUME_LIMIT, so suppressing one would
+#: silently extend the automatic-retry budget.
+TERMINAL_ATTEMPT_STATES = frozenset({"FAILED", "CEASED", "RETIRED"})
+REPEAT_ATTEMPT_CAP = 3
+
 # DEPOSITED -> WINDOW_FOUND -> INPUT_SUBMITTED -> MESSAGE_VISIBLE -> AGENT_ACK
 ORDER_STATES = ("DEPOSITED", "DEFERRED", "DISPATCHING", "WINDOW_FOUND", "INPUT_SUBMITTED", "MESSAGE_VISIBLE", "AGENT_ACK", "CEASED", "FAILED", "RETIRED")
 
@@ -228,6 +240,20 @@ def _state_path(root: Path, order_id: str) -> Path:
 
 def _record_attempt(root: Path, order: dict, *, state: str, transport: str = "",
                     receipt: dict | None = None, note: str = "") -> dict:
+    if state in TERMINAL_ATTEMPT_STATES and order.get("state") == state:
+        # The same closed outcome re-recorded through the same transport adds no
+        # information, and scheduled callers would append it forever.  A
+        # different state or transport still writes, so a real transition is
+        # never swallowed by the cap.
+        run = 0
+        for prior in reversed(order.get("attempts") or []):
+            if (prior.get("state") == state and prior.get("note") == note
+                    and prior.get("transport") == transport):
+                run += 1
+            else:
+                break
+        if run >= REPEAT_ATTEMPT_CAP:
+            return order
     if state in {"DEFERRED", "CEASED"} and (Path(root) / "desktop_providers").is_dir():
         try:
             alternatives = desktop_providers.plan(root, operation="locate", previous_state=(
