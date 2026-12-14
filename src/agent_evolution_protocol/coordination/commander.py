@@ -854,6 +854,7 @@ def tick(root: Path, *, perceive_first: bool = True) -> dict:
     held = []
     cooling: dict[str, dict] = {}
     spent: dict[str, dict] = {}
+    readiness: dict[str, dict] = {}
 
     def cooldown_for(target: str) -> dict:
         """One ledger read per target per tick, not one per order."""
@@ -872,6 +873,19 @@ def tick(root: Path, *, perceive_first: bool = True) -> dict:
         if target not in spent:
             spent[target] = route_ledger.strikes(root, target)
         return spent[target]
+
+    def readiness_for(target: str) -> dict:
+        """One readiness read per target per tick, not one per order.
+
+        ``_profiled_readiness`` enumerates a window's whole UIA tree, which the
+        capability matrix measures at ~1.4 s.  Two orders waiting on the same
+        busy agent would otherwise pay it twice in the same tick, and twenty
+        would pay it twenty times -- the same mistake ``fleet`` made at 61 s
+        before it was taught to read once and judge on what it read.
+        """
+        if target not in readiness:
+            readiness[target] = _profiled_readiness(root, target)
+        return readiness[target]
 
     for order in _orders(root):
         # ABANDONED is skipped for the same reason AGENT_ACK is: a person has
@@ -936,14 +950,34 @@ def tick(root: Path, *, perceive_first: bool = True) -> dict:
             if order.get("state") == "DEFERRED":
                 last = (order.get("attempts") or [])[-1] if order.get("attempts") else {}
                 receipt = last.get("receipt") or {}
+                resumed = busy = False
                 if receipt.get("wait_for_ready"):
-                    readiness = _profiled_readiness(root, order.get("target", ""))
-                    if readiness.get("activity_state") == "ready":
-                        _record_attempt(root, order, state="DEPOSITED", receipt=readiness,
+                    # Named `probe`, not `readiness`: the memo dict above is
+                    # called `readiness`, and rebinding it here silently
+                    # replaced every other target's answer with this one.
+                    probe = readiness_for(str(order.get("target", "")))
+                    activity = probe.get("activity_state")
+                    if activity == "ready":
+                        _record_attempt(root, order, state="DEPOSITED", receipt=probe,
                                         note="READY_AFTER_BUSY: pre-input resume")
                         fresh = _persisted_order(root, order["id"])
                         touched.append(dispatch(root, order=fresh))
-                elif _auto_resume_due(order):
+                        resumed = True
+                    elif activity == "busy":
+                        # Demonstrably working: a retry now would interject into
+                        # the run we are waiting for, so the probe replaces the
+                        # backoff rather than competing with it.
+                        busy = True
+                # Three answers, three responses, and the third one used to be
+                # missing.  "ready" resumes; "busy" waits; **"unknown" falls back
+                # to the ordinary backoff**.  Treating unknown as busy made a
+                # `wait_for_ready` order *less* likely to move than an ordinary
+                # deferral -- a failed probe, a profile without a visible ready
+                # control, or a client with no such affordance parked the order
+                # until `expires_at` with no retry at all.  The fallback is safe
+                # because `_auto_resume_due` independently requires proof that
+                # nothing was typed.
+                if not resumed and not busy and _auto_resume_due(order):
                     count = _deferred_count(order)
                     _record_attempt(root, order, state="DEPOSITED",
                                     note=f"AUTO_PREINPUT_RESUME: deferral {count} of "
@@ -998,7 +1032,13 @@ def tick(root: Path, *, perceive_first: bool = True) -> dict:
                          "route_exhausted": written["exhausted"]})
     return {"at": now(), "perceived": perceived, "acks": acks,
             "dispatched": dispatched, "reinforced": reinforced, "held": held,
-            "recorded": recorded}
+            "recorded": recorded,
+            # What the scheduler believed about each waiting target, so a
+            # resident log answers "why is this order still DEFERRED" without
+            # anyone re-running the probe by hand.
+            "readiness": {agent: {"status": probe.get("status"),
+                                  "activity_state": probe.get("activity_state", "unknown")}
+                          for agent, probe in readiness.items()}}
 
 
 def resume_deferred(root: Path, *, order_id: str) -> dict:
@@ -1054,6 +1094,7 @@ def watch(root: Path, *, interval: float = 30.0, max_ticks: int = 0,
             print(json.dumps({"tick": count, "at": result.get("at"),
                               "dispatched": result.get("dispatched") or [],
                               "recorded": result.get("recorded") or [],
+                              "readiness": result.get("readiness") or {},
                               "perceived": bool(result.get("perceived")
                                                 and not result["perceived"].get("skipped"))},
                              ensure_ascii=False), file=stream, flush=True)

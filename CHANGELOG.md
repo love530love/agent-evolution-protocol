@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.6 — "unknown" is not "busy", and a memo a local variable can eat
+
+`READY_AFTER_BUSY` existed as a branch and never did what its name promised in the one case that matters. A `wait_for_ready` order was resumed **only** when the readiness probe answered `ready`; every other answer left it at `DEFERRED` with no retry at all. So an order waiting on a busy client was *less* likely to move than an ordinary deferral, which has a bounded backoff — the fast path had become a veto.
+
+- **Three answers, three responses.** `ready` resumes immediately (the point of polling: move when the agent is free, not when a timer says so). `busy` waits — a retry now would interject into the run we are waiting for, and that judgement was already correct. **`unknown` falls back to the ordinary backoff**, because an unreadable signal is not evidence of busyness: the probe failed, the profile has no visible ready control, or the client exposes no such affordance. Those three cases had been silently parked until `expires_at`.
+- **The fallback is safe, and not because it is optimistic.** `_auto_resume_due` independently requires `_preinput_retryable` — durable proof that nothing was typed — plus a deferral budget and a backoff. Readiness decides *when*, never *whether* it is allowed to replay.
+- **The readiness probe is now read once per target per tick.** `_profiled_readiness` enumerates a window's whole UIA tree, which the capability matrix measures at ~1.4 s. Two orders waiting on the same agent paid it twice in one tick; twenty paid it twenty times. Same rule as `fleet` (61 s → 12 s) and the capability matrix: **read the expensive thing once, decide on what you read.**
+- **The tick now reports what it believed.** The result carries `readiness: {agent: {status, activity_state}}` and `watch` prints it per tick, so a resident scheduler's own log answers "why is this order still DEFERRED" without anyone re-running the probe by hand.
+- **Found while writing the test: a local variable ate the memo.** The branch assigned `readiness = readiness_for(...)`, rebinding the name of the memo dict and replacing every other target's answer with this one. The probe-per-target test caught it on the first run; the fix is the rename to `probe`, and the comment says why the name is not free.
+- **4 new tests**: a ready target resumes before the backoff would allow, an unreadable readiness falls back to the backoff, the probe runs once per target per tick (two orders, one call), and the tick result carries the readiness it acted on. The existing "busy is polled, not retried" test passes unchanged — the distinction is between evidence and the absence of it, not between two kinds of waiting.
+- **What is still missing, stated rather than implied**: this is the *poll* half of "tell me when you are free". The hub still asks. A push version needs a resident listener, and the orphan problem that comes with one was only just closed in v0.6.94. `docs/HUB_POSITIONING_AND_CHARTER_20261211.zh-CN.md` §5 gap ② now says which half exists.
+
 ## 0.7.5 — A tick that rewrites a closed order is not waiting, it is lying to the cooldown
 
 Measured while deciding whether to turn dispatch on for the `D:\ShortDramas` guardian: 91 orders, 56 of them long past `expires_at`, and every 60-second pass appended a fresh identical `FAILED/EXPIRED` row to each one. `_record_attempt` writes two files per row, so that is 112 rewrites a minute, ~161,000 a day, ~26 MB a day, with no ceiling on `attempts` — the worst order already carried 1,026 rows / 167 KB.

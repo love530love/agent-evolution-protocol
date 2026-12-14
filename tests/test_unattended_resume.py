@@ -170,6 +170,62 @@ class AutoResumeTests(unittest.TestCase):
         dispatch.assert_not_called()
         self.assertEqual(order["event_id"], commander_base._orders(self.root)[0]["event_id"])
 
+    def test_a_ready_target_resumes_before_the_backoff_would(self):
+        """The point of polling: resume when the agent is free, not when a timer says so."""
+        self._deferred_order(status="AGENT_BUSY")
+        with patch.object(commander, "_profiled_readiness",
+                          return_value={"status": "window-observed",
+                                        "activity_state": "ready"}), \
+                patch.object(commander, "dispatch",
+                             return_value={"state": "DEPOSITED"}) as dispatch:
+            # The backoff is deliberately left at its real value: a fresh
+            # deferral is not due by timer, so only the probe can have fired.
+            commander.tick(self.root, perceive_first=False)
+        dispatch.assert_called_once()
+        notes = [attempt.get("note", "") for attempt in commander_base._orders(self.root)[0]["attempts"]]
+        self.assertTrue(any("READY_AFTER_BUSY" in note for note in notes))
+
+    def test_an_unreadable_readiness_falls_back_to_the_backoff(self):
+        """"unknown" is not "busy": a failed probe must not park the order.
+
+        Before this, a `wait_for_ready` order whose probe could not answer was
+        never retried at all -- less likely to move than an ordinary deferral,
+        which is backwards.
+        """
+        self._deferred_order(status="AGENT_BUSY")
+        with patch.object(commander_base, "AUTO_RESUME_BACKOFF_SECONDS", 0), \
+                patch.object(commander, "_profiled_readiness",
+                             return_value={"status": "READINESS_PROBE_FAILED",
+                                           "activity_state": "unknown"}), \
+                patch.object(commander, "dispatch",
+                             return_value={"state": "DEPOSITED"}) as dispatch:
+            commander.tick(self.root, perceive_first=False)
+        dispatch.assert_called_once()
+        notes = [attempt.get("note", "") for attempt in commander_base._orders(self.root)[0]["attempts"]]
+        self.assertTrue(any("AUTO_PREINPUT_RESUME" in note for note in notes))
+
+    def test_the_readiness_probe_runs_once_per_target_per_tick(self):
+        """Two orders waiting on the same agent must not pay two UIA reads."""
+        commander.submit_order(self.root, target="workbuddy3", task="a",
+                               text="one", sender="codex")
+        commander.submit_order(self.root, target="workbuddy3", task="b",
+                               text="two", sender="codex")
+        for order in commander_base._orders(self.root):
+            commander._record_attempt(self.root, order, state="DEFERRED",
+                                      receipt={"status": "AGENT_BUSY",
+                                               "task_delivered": False,
+                                               "wait_for_ready": True})
+        with patch.object(commander, "_profiled_readiness",
+                          return_value={"status": "window-observed",
+                                        "activity_state": "busy"}) as readiness, \
+                patch.object(commander, "dispatch") as dispatch:
+            result = commander.tick(self.root, perceive_first=False)
+        readiness.assert_called_once()
+        dispatch.assert_not_called()
+        self.assertEqual(result["readiness"],
+                         {"workbuddy3": {"status": "window-observed",
+                                         "activity_state": "busy"}})
+
 
 class ReplyProofTests(unittest.TestCase):
     def test_an_ocr_challenge_is_digits_so_the_reply_can_be_read(self):
