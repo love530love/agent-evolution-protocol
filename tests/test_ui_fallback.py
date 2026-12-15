@@ -226,6 +226,51 @@ class UiFallbackTests(unittest.TestCase):
         self.assertEqual(result["state"], "MODEL_NOT_VERIFIED")
         self.assertEqual(driver.sent, 0)
 
+    #: A client that renders no model label at all.  Qoder 0.6.9's Qbot panel is
+    #: exactly this: the window shows a conversation and a composer, and nothing
+    #: anywhere names the model.
+    NO_MODEL_PROFILE = {**PROFILE, "model_marker": "", "model_evidence_markers": []}
+
+    def test_a_client_without_a_model_label_still_fails_closed_by_default(self):
+        # The waiver has to be declared.  Inferring it from an empty marker would
+        # turn "this profile forgot its model" into a silent pass.
+        driver = FakeDriver()
+        result = ui.run(self.NO_MODEL_PROFILE, "Analyze the error", event_id="EVT-NOMODEL",
+                        receipt_path=self.receipt, lock_path=self.lock,
+                        driver=driver, poll_seconds=0.1)
+        self.assertEqual(result["state"], "MODEL_NOT_VERIFIED")
+        self.assertEqual(driver.sent, 0)
+
+    def test_an_explicit_waiver_delivers_and_records_itself_on_the_receipt(self):
+        profile = {**self.NO_MODEL_PROFILE,
+                   "model_check": "not_applicable",
+                   "model_check_reason": "Qbot panel renders no model label (measured 2026-12-14)"}
+        driver = FakeDriver()
+        result = ui.run(profile, "Analyze the error", event_id="EVT-WAIVED",
+                        receipt_path=self.receipt, lock_path=self.lock,
+                        driver=driver, poll_seconds=0.1)
+        self.assertNotEqual(result["state"], "MODEL_NOT_VERIFIED")
+        self.assertEqual(driver.sent, 1)
+        # "not checked" must never be readable as "checked and passed".
+        self.assertEqual(result["model_check"], "not_applicable")
+        self.assertIn("no model label", result["model_check_reason"])
+        self.assertEqual(result["model_marker"], "")
+        on_disk = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["model_check"], "not_applicable")
+        self.assertNotIn("model_marker_present", on_disk)
+
+    def test_the_waiver_is_not_honoured_by_strict_attestation(self):
+        # A bounded proof is a stronger claim than a marker scan, so a profile
+        # that asks for one cannot waive its way past it.
+        profile = {**self.strict_profile(), "model_check": "not_applicable",
+                   "model_marker": "", "model_evidence_markers": []}
+        driver = FakeDriver(attestation={"valid": False, "reason": "ATTESTATION_INVALID"})
+        result = ui.run(profile, "Analyze the error", event_id="EVT-WAIVED-STRICT",
+                        receipt_path=self.receipt, lock_path=self.lock,
+                        driver=driver, poll_seconds=0.1)
+        self.assertEqual(result["state"], "SESSION_ATTESTATION_REQUIRED")
+        self.assertEqual(driver.sent, 0)
+
     def test_strict_attestation_refusal_happens_before_any_send(self):
         profile = self.strict_profile()
         driver = FakeDriver(attestation={"valid": False,

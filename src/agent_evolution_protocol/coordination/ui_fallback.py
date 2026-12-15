@@ -1370,8 +1370,26 @@ def _run_impl(profile: dict, message: str, *, event_id: str, receipt_path: Path,
             # checks; it avoids consulting a different conversation later in
             # the same delivery attempt.
             before = preflight_capture
-            if not _evidence_present(before, profile["model_marker"],
-                                     profile.get("model_evidence_markers", [])):
+            # A client that stops rendering a model label cannot be required to
+            # render one.  Forcing the profile to carry some other string that
+            # happens to be on screen would be a fabricated proof, not a
+            # verification, and an empty marker is not the answer either:
+            # ``_evidence_present`` returns False when there is nothing to look
+            # for, so "no label" and "wrong window" collapse into the same
+            # permanent failure.  Measured 2026-12-14 on Qoder 0.6.9: its Qbot
+            # panel shows no model name anywhere, and every delivery to it died
+            # at MODEL_NOT_VERIFIED forever with no way to pass honestly.
+            #
+            # The waiver is therefore explicit, per-profile, and recorded on
+            # every receipt: "not checked" must never be readable as "checked
+            # and passed".  Strict attestation deliberately does not honour it --
+            # a profile that needs a bounded proof still has to produce one.
+            if str(profile.get("model_check") or "").strip().lower() == "not_applicable":
+                state["model_check"] = "not_applicable"
+                state["model_check_reason"] = str(profile.get("model_check_reason") or "").strip()
+                state["model_marker"] = str(profile.get("model_marker") or "")
+            elif not _evidence_present(before, profile["model_marker"],
+                                       profile.get("model_evidence_markers", [])):
                 # Record what was looked for, for the same reason the session branch
                 # does: "the label is not on screen" and "the capture came back
                 # empty because it read another window" are different faults, and
