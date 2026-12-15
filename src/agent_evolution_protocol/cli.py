@@ -124,6 +124,7 @@ WRITING_UIA_ACTIONS = frozenset({"deliver", "compose"})
 SESSION_POLICIES = ("forbid-by-default", "allow-on-explicit-wake", "allow")
 HANDOFF_STYLES = ("digest-first", "full-context", "minimal")
 TASK_PHASES = ("todo", "claimed", "working", "waiting", "blocked", "needs-review", "ready", "done", "abandoned")
+WAITING_PHASES = ("blocked", "needs-review", "waiting")
 RISK_LEVELS = ("low", "medium", "high")
 WORKSPACE_CONFIG = ".aep/workspace.json"
 AEP_JOIN_FILE = "AEP_JOIN.md"
@@ -748,6 +749,7 @@ def coord_triage(args: argparse.Namespace) -> None:
             entry["oldest_at"] = min(entry["oldest_at"], at)
         ordered = sorted(topics.values(), key=lambda item: item["oldest_at"])
         stale: list[dict] = []
+        human_now: list[dict] = []
         task_defects: list[dict] = []
         task_dir = coord_file(root, "task_states")
         if task_dir.exists():
@@ -761,20 +763,26 @@ def coord_triage(args: argparse.Namespace) -> None:
                 if at is None or item.get("phase") in {"done", "abandoned"}:
                     continue
                 age_hours = round((now - at).total_seconds() / 3600, 2)
-                if age_hours <= float(item.get("stale_after_hours", 12) or 12):
-                    continue
-                stale.append({"task": item.get("task", path.stem), "owner": item.get("owner", ""),
-                              "phase": item.get("phase", ""), "age_hours": age_hours,
-                              "human_required": bool(item.get("human_required")),
-                              "next_action": item.get("next_action", "")})
+                entry = {"task": item.get("task", path.stem), "owner": item.get("owner", ""),
+                         "phase": item.get("phase", ""), "age_hours": age_hours,
+                         "human_required": bool(item.get("human_required")),
+                         "next_action": item.get("next_action", "")}
+                if age_hours > float(item.get("stale_after_hours", 12) or 12):
+                    stale.append(entry)
+                elif entry["human_required"] and entry["phase"] in WAITING_PHASES:
+                    human_now.append(entry)
         stale.sort(key=lambda item: item["age_hours"], reverse=True)
+        human_now.sort(key=lambda item: item["age_hours"], reverse=True)
         rows.append({"root": str(root), "unread_mail": len(unread),
                      "oldest_unread_at": ordered[0]["oldest_at"] if ordered else "",
                      "unread_topics": ordered[:args.limit],
                      "unreadable_mail": unreadable_messages(root, who), "unreadable_tasks": task_defects,
                      "stale_tasks": stale,
+                     "human_required_now": human_now,
                      "teammate_actionable": [item for item in stale if not item["human_required"]]})
-    human_required = sum(1 for row in rows for item in row["stale_tasks"] if item["human_required"])
+    waiting = {item["task"] for row in rows for item in row["stale_tasks"] if item["human_required"]}
+    waiting |= {item["task"] for row in rows for item in row["human_required_now"]}
+    human_required = len(waiting)
     actionable = sum(len(row["teammate_actionable"]) for row in rows)
     print(json.dumps({"agent": who, "roots": rows,
                       "summary": {"roots": len(rows),

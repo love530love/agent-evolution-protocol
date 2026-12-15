@@ -4,11 +4,13 @@ Each test here names the production change that would make it fail:
 - dropping a root from the scan (test 1)
 - keeping ``unread_messages``' silent ``except ProtocolError: continue`` (tests 2 and 4)
 - flattening stale tasks into one list without ``human_required`` (test 3)
+- letting the age gate hide a task that is blocked and waiting on a person (test 5)
 """
 import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -105,6 +107,23 @@ class CoordinationTriageTest(unittest.TestCase):
             self.assertEqual(0, report["unread_count"])
             self.assertEqual(1, len(report["unreadable"]))
             self.assertIn("cccccccc", report["unreadable"][0]["path"])
+
+
+    def test_triage_still_reports_a_task_that_is_blocked_but_not_yet_stale(self):
+        # EP05-DEMO-CUT-20261213 vanished from the live reading the moment its own
+        # timestamp was refreshed to record why it was blocked: age fell below
+        # stale_after_hours, so the age gate hid the one task waiting on a person.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = make_root(temporary)
+            fresh = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            write_task(root, "TASK-FRESH-BLOCKED", phase="blocked", at=fresh,
+                       human_required=True, next_action="wait for the user")
+            report = self.triage([root])
+            row = report["roots"][0]
+            self.assertEqual([], row["stale_tasks"], "just touched, so the age gate must not fire")
+            self.assertEqual(["TASK-FRESH-BLOCKED"],
+                             [item["task"] for item in row["human_required_now"]])
+            self.assertEqual(1, report["summary"]["human_required"])
 
 
 if __name__ == "__main__":
