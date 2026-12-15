@@ -4,10 +4,10 @@
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**122**
-- 风险分布：read-only 27、mutating 79、irreversible 16
-- 用途已记录：**60** / 122（未记录 62，只允许减少）
-- 清单摘要：`sha256:72b2f13386713665cc30ae13d7e97c5596b7fdd91f7b3bf4f55ed58b6870934b`
+- 命令总数：**123**
+- 风险分布：read-only 27、mutating 80、irreversible 16
+- 用途已记录：**61** / 123（未记录 62，只允许减少）
+- 清单摘要：`sha256:89c11909a482431c4f4913768a3337b144055f255616bed8385647f7412dfb95`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -127,6 +127,7 @@
 | `coord-task-state` | mutating | `--agent --task --phase --goal` | *未记录* |
 | `coord-trajectory` | mutating | `ACTION` | Record, check and replay a run without letting the replay re-fire it. |
 | `coord-transcript` | irreversible | `ACTION` | Shared conversation bus so every agent can perceive every other session. |
+| `coord-triage` | mutating | `--agent` | Read-only: everything waiting on one agent, merged across every root. |
 | `coord-uia` | irreversible | `ACTION --agent` | Desktop transport: calibrate is read-only; compose/deliver can write an original chat. |
 | `coord-unattended` | mutating | `ACTION` | Queue or run one bounded local task, routing to a live agent first. |
 | `coord-vision` | read-only | `ACTION` | Ask a grounder where a control is, and compare it with a known answer. |

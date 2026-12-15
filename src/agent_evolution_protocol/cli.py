@@ -397,6 +397,25 @@ def unread_messages(root: Path, who: str) -> list[dict]:
     return items
 
 
+def unreadable_messages(root: Path, who: str) -> list[dict]:
+    """Mail files under messages/<who> that cannot be parsed.
+
+    unread_messages() drops them without a trace, so a corrupt notice is
+    indistinguishable from an empty mailbox. Readers report the count.
+    """
+    valid_agent(who)
+    folder = coord_file(root, "messages", who)
+    if not folder.exists():
+        return []
+    rows: list[dict] = []
+    for path in sorted(folder.glob("*.json")):
+        try:
+            read_json(path)
+        except ProtocolError as exc:
+            rows.append({"path": str(path), "error": str(exc)})
+    return rows
+
+
 def wake_id() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + hashlib.sha256(os.urandom(16)).hexdigest()[:8]
 
@@ -699,7 +718,75 @@ def coord_digest(args: argparse.Namespace) -> None:
         entry["senders"] = sorted(s for s in entry["senders"] if s)
         topics.append(entry)
     topics.sort(key=lambda item: item["latest_at"], reverse=True)
-    print(json.dumps({"agent": who, "unread_count": len(unread_messages(root, who)), "topics": topics[:args.limit], "session": session_state(root, who)}, ensure_ascii=False, indent=2))
+    print(json.dumps({"agent": who, "unread_count": len(unread_messages(root, who)), "topics": topics[:args.limit],
+                      "unreadable": unreadable_messages(root, who),
+                      "session": session_state(root, who)}, ensure_ascii=False, indent=2))
+
+
+def coord_triage(args: argparse.Namespace) -> None:
+    """Read-only: everything waiting on one agent, merged across every root.
+
+    digest and status each answer for a single root, so an agent belonging to
+    two coordination roots sees only half its queue unless it remembers to run
+    the command twice.
+    """
+    who = valid_agent(args.agent)
+    roots = [Path(item).resolve() for item in (args.root or [])] or [coord_root(args)]
+    now = datetime.now(timezone.utc)
+    rows: list[dict] = []
+    for root in roots:
+        if not has_coordination_layout(root):
+            raise ProtocolError(f"{root} is not a coordination root: no messages/ or sessions/ directory")
+        unread = unread_messages(root, who)
+        topics: dict[str, dict] = {}
+        for msg in unread:
+            topic = msg.get("topic", "(none)")
+            at = msg.get("at", "")
+            entry = topics.setdefault(topic, {"topic": topic, "count": 0, "latest_at": at, "oldest_at": at})
+            entry["count"] += 1
+            entry["latest_at"] = max(entry["latest_at"], at)
+            entry["oldest_at"] = min(entry["oldest_at"], at)
+        ordered = sorted(topics.values(), key=lambda item: item["oldest_at"])
+        stale: list[dict] = []
+        task_defects: list[dict] = []
+        task_dir = coord_file(root, "task_states")
+        if task_dir.exists():
+            for path in sorted(task_dir.glob("*.json")):
+                try:
+                    item = read_json(path)
+                except ProtocolError as exc:
+                    task_defects.append({"path": str(path), "error": str(exc)})
+                    continue
+                at = parse_time(str(item.get("at", "")))
+                if at is None or item.get("phase") in {"done", "abandoned"}:
+                    continue
+                age_hours = round((now - at).total_seconds() / 3600, 2)
+                if age_hours <= float(item.get("stale_after_hours", 12) or 12):
+                    continue
+                stale.append({"task": item.get("task", path.stem), "owner": item.get("owner", ""),
+                              "phase": item.get("phase", ""), "age_hours": age_hours,
+                              "human_required": bool(item.get("human_required")),
+                              "next_action": item.get("next_action", "")})
+        stale.sort(key=lambda item: item["age_hours"], reverse=True)
+        rows.append({"root": str(root), "unread_mail": len(unread),
+                     "oldest_unread_at": ordered[0]["oldest_at"] if ordered else "",
+                     "unread_topics": ordered[:args.limit],
+                     "unreadable_mail": unreadable_messages(root, who), "unreadable_tasks": task_defects,
+                     "stale_tasks": stale,
+                     "teammate_actionable": [item for item in stale if not item["human_required"]]})
+    human_required = sum(1 for row in rows for item in row["stale_tasks"] if item["human_required"])
+    actionable = sum(len(row["teammate_actionable"]) for row in rows)
+    print(json.dumps({"agent": who, "roots": rows,
+                      "summary": {"roots": len(rows),
+                                  "unread_mail": sum(row["unread_mail"] for row in rows),
+                                  "unreadable_mail": sum(len(row["unreadable_mail"]) for row in rows),
+                                  "unreadable_tasks": sum(len(row["unreadable_tasks"]) for row in rows),
+                                  "stale_tasks": sum(len(row["stale_tasks"]) for row in rows),
+                                  "human_required": human_required,
+                                  "teammate_actionable": actionable},
+                      "next": f"oldest unread mail: {min((row['oldest_unread_at'] for row in rows), default='') or 'none'}; "
+                              f"{actionable} stale task(s) a teammate can unblock, {human_required} need the user"},
+                      ensure_ascii=False, indent=2))
 
 
 def coord_send(args: argparse.Namespace) -> None:
@@ -4613,6 +4700,9 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("coord-bootstrap").set_defaults(func=coord_bootstrap)
     commands.add_parser("coord-status").set_defaults(func=coord_status)
     digest = commands.add_parser("coord-digest"); digest.add_argument("--agent", required=True); digest.add_argument("--limit", type=int, default=20); digest.add_argument("--samples", type=int, default=2); digest.add_argument("--preview-chars", type=int, default=240); digest.set_defaults(func=coord_digest)
+    triage = commands.add_parser("coord-triage", help="read-only: one agent's unread mail, unreadable files and stale tasks merged across every coordination root")
+    triage.add_argument("--agent", required=True); triage.add_argument("--root", type=Path, action="append", help="a coordination root; repeat for each root (default: the configured --coord-root)"); triage.add_argument("--limit", type=int, default=5)
+    triage.set_defaults(func=coord_triage)
     send = commands.add_parser("coord-send")
     send.add_argument("--from", dest="sender", required=True); send.add_argument("--to", required=True); send.add_argument("--topic", required=True); send.add_argument("--kind", choices=MESSAGE_KINDS, required=True)
     body = send.add_mutually_exclusive_group(required=True); body.add_argument("--text"); body.add_argument("--text-file")
