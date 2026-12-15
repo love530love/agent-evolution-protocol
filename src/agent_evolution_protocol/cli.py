@@ -752,6 +752,15 @@ def coord_triage(args: argparse.Namespace) -> None:
         human_now: list[dict] = []
         task_defects: list[dict] = []
         task_dir = coord_file(root, "task_states")
+        root_defects: list[dict] = []
+        if not task_dir.exists():
+            root_defects.append({"kind": "no_task_states", "path": str(task_dir),
+                                 "detail": "no task_states directory here, so no task file was scanned"})
+        nested = root / "coordination"
+        if not task_dir.exists() and not (root / "messages" / who).is_dir() and has_coordination_layout(nested):
+            root_defects.append({"kind": "nested_coordination_root", "path": str(nested),
+                                 "unread_mail": len(unread_messages(nested, who)),
+                                 "task_files": len(list(coord_file(nested, "task_states").glob("*.json")))})
         if task_dir.exists():
             for path in sorted(task_dir.glob("*.json")):
                 try:
@@ -777,6 +786,7 @@ def coord_triage(args: argparse.Namespace) -> None:
                      "oldest_unread_at": ordered[0]["oldest_at"] if ordered else "",
                      "unread_topics": ordered[:args.limit],
                      "unreadable_mail": unreadable_messages(root, who), "unreadable_tasks": task_defects,
+                     "root_defects": root_defects,
                      "stale_tasks": stale,
                      "human_required_now": human_now,
                      "teammate_actionable": [item for item in stale if not item["human_required"]]})
@@ -784,6 +794,7 @@ def coord_triage(args: argparse.Namespace) -> None:
     waiting |= {item["task"] for row in rows for item in row["human_required_now"]}
     human_required = len(waiting)
     actionable = sum(len(row["teammate_actionable"]) for row in rows)
+    defective_roots = sum(1 for row in rows if row["root_defects"])
     print(json.dumps({"agent": who, "roots": rows,
                       "summary": {"roots": len(rows),
                                   "unread_mail": sum(row["unread_mail"] for row in rows),
@@ -791,9 +802,12 @@ def coord_triage(args: argparse.Namespace) -> None:
                                   "unreadable_tasks": sum(len(row["unreadable_tasks"]) for row in rows),
                                   "stale_tasks": sum(len(row["stale_tasks"]) for row in rows),
                                   "human_required": human_required,
-                                  "teammate_actionable": actionable},
+                                  "teammate_actionable": actionable,
+                                  "defective_roots": defective_roots},
                       "next": f"oldest unread mail: {min((row['oldest_unread_at'] for row in rows), default='') or 'none'}; "
-                              f"{actionable} stale task(s) a teammate can unblock, {human_required} need the user"},
+                              f"{actionable} stale task(s) a teammate can unblock, {human_required} need the user"
+                              + (f"; {defective_roots} root(s) could not be read for {who}, see root_defects"
+                                 if defective_roots else "")},
                       ensure_ascii=False, indent=2))
 
 
