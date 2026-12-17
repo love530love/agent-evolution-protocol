@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.11 — The activity verdict read the foreground app's pixels
+
+Found while re-running a passive `capture --ocr` of the backgrounded Qoder window on 2026-12-17: the run produced **two** screenshots. One was the target rendered off-screen by `PrintWindow`; the other was the WorkBuddy window that happened to be in front. The second came from `Get-ActivityEvidence`, whose OCR call `Get-WindowOcrText -Hwnd $Hwnd` never passed `-PixelSource` and therefore took the default `'screen'` — `CopyFromScreen`, i.e. the foreground desktop.
+
+- **The verdict built from those pixels is published.** `activity_state` / `activity_evidence` go out on the `observe` receipt and on the delivery receipt, so a background window's busy/ready state could be read off a different application's text. This is the class v0.7.7 named — "publishing another app's pixels under this target's name" — one level down: v0.7.7 fixed the transcript screenshot and left the activity probe on the old default.
+- **The fix passes the source through instead of assuming it.** `Get-ActivityEvidence` gains `-PixelSource` (default `'screen'`, so every caller that has already raised its target is unchanged); the single call site chooses `'screen'` only when the target *is* the foreground window and `'print'` otherwise, which is the same off-screen render `capture` uses. The evidence dict now also records `ocr_pixel_source` and `ocr_error`, so a reader can tell "read the wrong pixels" from "no pixels" from "nothing to read".
+- **🔴 Counter-proof, same command, before and after.** Before: `capture --ocr` on the backgrounded Qoder window wrote two PNGs — the 3862x2110 Qoder window and the foreground WorkBuddy window. After: one PNG (3862x2110, the target only), and `observe --ocr` reports `activity_evidence.ocr_pixel_source: "print"`, `ocr_error: ""`, `activity_source: "uia-controls"`, `activity_state: "busy"`. Cost: `capture --ocr` 6.4 s against the 20 s budget the perception loop allows (`commander_uia._capture_uia`).
+- **3 new tests** (`tests/test_passive_perception.py`, now 14): the function forwards the pixel source it was given and keeps `'screen'` as its default; the verdict records which pixels it came from and any OCR error; the call site picks `'print'` whenever the target is not the foreground window. Full suite: 2,887 passed, 1 failed (the known environmental `test_contained_test_cannot_request_breakaway`), 8 skipped.
+
 ## 0.7.10 — A root that looked valid reported an empty queue, and the summary agreed
 
 Found by re-running v0.7.9's own counter-proof with the root paths it had quoted. `coord-triage --agent qoder --root "D:/ShortDramas"` answered `unread_mail: 0`, `stale_tasks: []`, `human_required_now: []`, `unreadable_tasks: 0` — a confident "your queue is empty" that hid **22 letters and 15 task files**, including the one task waiting on the user.

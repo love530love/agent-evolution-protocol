@@ -129,5 +129,41 @@ class CaptureDoesNotStealFocusTests(unittest.TestCase):
         self.assertIn("-Hwnd $previousForeground -ShowMode 5", branch)
 
 
+def _activity_function() -> str:
+    start = SESSION.index("function Get-ActivityEvidence {")
+    end = SESSION.index("\nfunction ", start + 10)
+    return SESSION[start:end]
+
+
+class ActivityEvidenceUsesTheTargetsOwnPixelsTests(unittest.TestCase):
+    """The activity verdict is published; its pixels must be the target's.
+
+    Measured 2026-12-17: a passive ``capture --ocr`` of the backgrounded Qoder
+    window produced two screenshots -- the target rendered off-screen, and the
+    WorkBuddy window that was in front, taken by the activity probe's
+    ``CopyFromScreen``.  The verdict from the second one would have been
+    published as the target's ``activity_state``.
+    """
+
+    def test_the_activity_ocr_forwards_the_pixel_source_it_was_given(self):
+        body = _activity_function()
+        self.assertIn("[string]$PixelSource = 'screen'", body)
+        self.assertIn("Get-WindowOcrText -Hwnd $Hwnd -PixelSource $PixelSource", body)
+
+    def test_the_verdict_says_which_pixels_it_came_from(self):
+        body = _activity_function()
+        self.assertIn("ocr_pixel_source = $ocrPixelSource", body)
+        self.assertIn("ocr_error = $ocrError", body)
+
+    def test_a_background_target_is_read_off_screen_not_from_the_desktop(self):
+        start = SESSION.index("$activityPixelSource =")
+        call = SESSION[start:SESSION.index("-PixelSource $activityPixelSource", start)]
+        self.assertIn("[AepUiWindow]::GetForegroundWindow() -eq $window.Hwnd", call)
+        self.assertIn("'print'", call)
+        # The old call site passed no pixel source at all, which silently meant
+        # "screen" -- the whole defect.
+        self.assertIn("-PixelSource $activityPixelSource", SESSION)
+
+
 if __name__ == "__main__":
     unittest.main()

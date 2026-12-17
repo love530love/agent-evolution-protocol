@@ -1148,7 +1148,7 @@ function Test-AepControlLabel {
 }
 
 function Get-ActivityEvidence {
-  param($Root, [IntPtr]$Hwnd, [bool]$InputFound, [bool]$InputAmbiguous, [switch]$Ocr, [string[]]$InterjectHints = @(), [string]$ComposerName = '')
+  param($Root, [IntPtr]$Hwnd, [bool]$InputFound, [bool]$InputAmbiguous, [switch]$Ocr, [string[]]$InterjectHints = @(), [string]$ComposerName = '', [string]$PixelSource = 'screen')
   $interjectHintList = @($InterjectHints | ForEach-Object { [string]$_ -split ',' } |
     Where-Object { $_ -and $_.Trim() } | ForEach-Object { $_.Trim() } | Select-Object -Unique)
   $busyPatterns = @(
@@ -1187,12 +1187,25 @@ function Get-ActivityEvidence {
   }
   $ocrText = ''
   $ocrLanguage = ''
+  $ocrError = ''
+  $ocrPixelSource = ''
   if ($Ocr -and $Hwnd -ne [IntPtr]::Zero) {
     try {
-      $scan = Get-WindowOcrText -Hwnd $Hwnd
+      # The verdict built from this text is published as ``activity_state`` on
+      # the receipt, so the pixels have to be the target's own.  With the
+      # default 'screen' the read samples the foreground desktop, which on a
+      # background window is a different application entirely: measured
+      # 2026-12-17, a passive ``capture --ocr`` of the backgrounded Qoder
+      # window OCR'd the WorkBuddy window that was in front and would have
+      # reported its "生成中" as Qoder's state.  Callers that have not raised
+      # their target pass 'print' (the same off-screen render ``capture``
+      # uses) and never fall back to screen pixels.
+      $scan = Get-WindowOcrText -Hwnd $Hwnd -PixelSource $PixelSource
       $ocrText = [string]$scan.Text
       $ocrLanguage = [string]$scan.Language
-    } catch { $ocrText = '' }
+      $ocrError = [string]$scan.Error
+      $ocrPixelSource = [string]$scan.PixelSource
+    } catch { $ocrText = ''; $ocrError = $_.Exception.Message }
   }
   $busyHits = Test-AepControlLabel -Names $controlNames -Patterns $busyPatterns
   $readyHits = Test-AepControlLabel -Names $controlNames -Patterns $readyPatterns
@@ -1263,6 +1276,11 @@ function Get-ActivityEvidence {
     input_ambiguous = $InputAmbiguous
     ocr_used = [bool]$Ocr
     ocr_language = $ocrLanguage
+    # Which pixels the OCR saw, and whether it failed.  'screen' on a window
+    # that was not in front means the text came from another application;
+    # an empty text with an error is a transport gap, not an idle client.
+    ocr_pixel_source = $ocrPixelSource
+    ocr_error = $ocrError
     # Requested vs actual: a mismatch means the recognizer was unavailable or
     # the request never reached it, and the two failures look identical in the
     # transcript alone.
@@ -1577,10 +1595,16 @@ if ($SessionMarker.Trim()) {
 
 $selection = Select-InputElement -Root $root -Soft -Hints $inputHints
 $inputDiagnostics = if ($selection) { $selection } else { Get-InputRejectionDiagnostics -Root $root }
+# Same rule as ``capture``: a read that did not raise the target must render
+# the target, not sample the desktop.  The activity verdict goes out on the
+# receipt as activity_state, so a background window's OCR must not be taken
+# from whichever application happens to be in front.
+$activityPixelSource = $(if ([AepUiWindow]::GetForegroundWindow() -eq $window.Hwnd) { 'screen' } else { 'print' })
 $activity = Get-ActivityEvidence -Root $root -Hwnd $window.Hwnd `
   -InputFound ([bool]$selection) -InputAmbiguous $(if ($selection) { [bool]$selection.Ambiguous } else { $false }) `
   -Ocr:$OcrVerify -InterjectHints $InterjectHints `
-  -ComposerName $(if ($selection) { [string]$selection.Name } else { '' })
+  -ComposerName $(if ($selection) { [string]$selection.Name } else { '' }) `
+  -PixelSource $activityPixelSource
 
 # Window geometry and the input's own box, both in window-relative pixels.
 # Without these, a caller cannot tell a located control from a guess: a vision
