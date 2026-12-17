@@ -153,7 +153,11 @@ class CoordinationTriageTest(unittest.TestCase):
             kinds = {item["kind"] for item in row["root_defects"]}
             self.assertEqual({"no_task_states", "nested_coordination_root"}, kinds)
             nested_defect = next(item for item in row["root_defects"] if item["kind"] == "nested_coordination_root")
-            self.assertEqual(str(nested), nested_defect["path"])
+            # coord_triage resolves the roots it is given, so on a Windows runner
+            # whose TEMP is an 8.3 short name (RUNNER~1) the defect path is the
+            # long form while ``nested`` is not.  Compare the same normalisation
+            # the production code uses instead of raw strings.
+            self.assertEqual(str(nested.resolve()), nested_defect["path"])
             self.assertEqual(2, nested_defect["unread_mail"])
             self.assertEqual(1, nested_defect["task_files"])
 
