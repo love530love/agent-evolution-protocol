@@ -4,10 +4,10 @@
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**126**
-- 风险分布：read-only 28、mutating 82、irreversible 16
-- 用途已记录：**64** / 126（未记录 62，只允许减少）
-- 清单摘要：`sha256:6e0c7020858751ba469fe8f4a9b6e31bc8cd8993cecf023b255631c019913fa0`
+- 命令总数：**127**
+- 风险分布：read-only 28、mutating 83、irreversible 16
+- 用途已记录：**65** / 127（未记录 62，只允许减少）
+- 清单摘要：`sha256:f07ec98a2a961db06747ce70ca814555fe5860ee5bc6d49734626f8146425014`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -102,6 +102,7 @@
 | `coord-joint-case` | mutating | `ACTION --task --submission` | *未记录* |
 | `coord-journal-index` | mutating | `ACTION` | Rebuild and query a workspace-scoped journal SQLite projection. |
 | `coord-legion` | mutating | `ACTION` | *未记录* |
+| `coord-live` | mutating | `ACTION` | Real-time agent messaging over the local mailbox: serve stays online and answers, ask sends and waits for a reply, wait long-polls, who shows live presence, log tails events. |
 | `coord-loop-verdict` | mutating | `--event-id` | Recompute one handoff loop verdict from filesystem evidence. |
 | `coord-mcp-lifecycle` | mutating | `ACTION` | Inspect/prune AEP's own MCP lifecycle records, never generic processes. |
 | `coord-mechanism-audit` | read-only | `--metrics-file` | *未记录* |

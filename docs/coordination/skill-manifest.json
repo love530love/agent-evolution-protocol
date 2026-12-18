@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 82,
+    "mutating": 83,
     "read-only": 28
   },
   "commands": [
@@ -4384,6 +4384,201 @@
     {
       "arguments": [
         {
+          "choices": [
+            "ask",
+            "log",
+            "serve",
+            "wait",
+            "who"
+          ],
+          "dest": "action",
+          "flags": [],
+          "kind": "positional",
+          "required": true
+        },
+        {
+          "dest": "agent",
+          "flags": [
+            "--agent"
+          ],
+          "help": "mailbox identity (serve/wait target)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "adapter",
+          "flags": [
+            "--adapter"
+          ],
+          "help": "CLI adapter for serve (qodercli, copilot, gemini)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "sender",
+          "flags": [
+            "--from"
+          ],
+          "help": "sender mailbox identity (ask)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "receiver",
+          "flags": [
+            "--to"
+          ],
+          "help": "receiver mailbox identity (ask)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "live",
+          "dest": "topic",
+          "flags": [
+            "--topic"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "text",
+          "flags": [
+            "--text"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "text_file",
+          "flags": [
+            "--text-file"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "timeout",
+          "flags": [
+            "--timeout"
+          ],
+          "help": "seconds to wait; ask default: 60 when the target is live, else 0 (fail fast); wait default: 30",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "after",
+          "flags": [
+            "--after"
+          ],
+          "help": "event seq cursor (default: current end of the live log)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "dispatch",
+          "flags": [
+            "--dispatch"
+          ],
+          "help": "ask: also dispatch to the target's desktop session",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "allow_launch",
+          "flags": [
+            "--allow-launch"
+          ],
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": 120.0,
+          "dest": "idle_timeout",
+          "flags": [
+            "--idle-timeout"
+          ],
+          "help": "serve: exit after this many seconds without a message",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "max_messages",
+          "flags": [
+            "--max-messages"
+          ],
+          "help": "serve: stop after this many messages",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "choices": [
+            "fresh",
+            "sticky"
+          ],
+          "default": "fresh",
+          "dest": "session_policy",
+          "flags": [
+            "--session-policy"
+          ],
+          "help": "serve: fresh session per message or one sticky session",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 180.0,
+          "dest": "message_timeout",
+          "flags": [
+            "--message-timeout"
+          ],
+          "help": "serve: per-message adapter timeout in seconds",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 2.0,
+          "dest": "heartbeat_interval",
+          "flags": [
+            "--heartbeat-interval"
+          ],
+          "help": "serve: presence heartbeat interval in seconds",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 20,
+          "dest": "limit",
+          "flags": [
+            "--limit"
+          ],
+          "help": "log: how many trailing events to print",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "ack",
+          "flags": [
+            "--ack"
+          ],
+          "help": "wait: write read receipts for the message events returned",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-live",
+      "purpose": "Real-time agent messaging over the local mailbox: serve stays online and answers, ask sends and waits for a reply, wait long-polls, who shows live presence, log tails events.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
           "dest": "event_id",
           "flags": [
             "--event-id"
@@ -8128,9 +8323,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 126,
-  "digest": "sha256:6e0c7020858751ba469fe8f4a9b6e31bc8cd8993cecf023b255631c019913fa0",
-  "documented": 64,
+  "count": 127,
+  "digest": "sha256:f07ec98a2a961db06747ce70ca814555fe5860ee5bc6d49734626f8146425014",
+  "documented": 65,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

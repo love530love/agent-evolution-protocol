@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import shutil
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -872,6 +873,214 @@ def coord_inbox(args: argparse.Namespace) -> int:
     return 0
 
 
+def _dispatch_message(root: Path, *, receiver: str, text: str, topic: str, mid: str,
+                      sender: str, kind: str = "notice", allow_launch: bool = False) -> dict:
+    """Dispatch one mailbox letter to the target's desktop session.
+
+    Shared by ``coord-send --dispatch`` and ``coord-live ask --dispatch`` so the
+    inbox injection and the one-event-id contract with ``dispatch_gate`` stay
+    in one place.
+    """
+    from agent_evolution_protocol.coordination import inbox_gate
+
+    dispatch_text, inbox_items = inbox_gate.inject_into_text(
+        text, roots=[root], agent=receiver, mode="desktop", exclude_ids={mid})
+    order = commander.submit_order(
+        root, target=receiver, task=topic, text=dispatch_text, sender=sender,
+        priority="urgent" if kind == "warning" else "normal",
+        event_id=mid, allow_launch=allow_launch,
+    )
+    # Dispatch only this order. A generic tick could accidentally replay
+    # unrelated, older orders while trying to deliver one urgent notice.
+    receipt = commander.dispatch(root, order=order)
+    # Persist the link, not just print it.  The mailbox message and the order
+    # live in two different roots (``messages/<agent>/`` here, ``inbox/``
+    # under commander), so a reader holding one had no way to find the other
+    # -- which is how the FlagGems and AEP roots stayed unreconciled.
+    # ``event_id`` is the join key: ``coord-send`` reuses the mailbox id as
+    # the order's canonical event id, so this is also what the target is
+    # asked to echo in its ACK.
+    delivery = {
+        "order_id": order["id"], "event_id": order["event_id"],
+        "state": receipt["state"],
+        "note": "AGENT_ACK still requires a reply from the target in the anchored session",
+    }
+    if inbox_items:
+        delivery["inbox_injected"] = [item["id"] for item in inbox_items]
+    return delivery
+
+
+def coord_live(args: argparse.Namespace) -> int:
+    """Real-time agent messaging: serve, ask, wait, who, log.
+
+    ``serve`` keeps one agent online (presence heartbeat + answers messages via
+    an adapter); ``ask`` sends a question and waits for the reply with an
+    explicit deadline (fail fast when the target is not live); ``wait``
+    long-polls for events; ``who`` shows live presence; ``log`` tails events.
+    """
+    from agent_evolution_protocol.coordination import inbox_gate, live_channel, team_dispatch
+
+    root = coord_root(args)
+    action = args.action
+    if action == "serve":
+        if not args.agent or not args.adapter:
+            raise ProtocolError("coord-live serve requires --agent and --adapter (e.g. --agent qoder --adapter qodercli)")
+        from agent_evolution_protocol.runtime import agent_server
+
+        summary = agent_server.serve(
+            root, agent=args.agent, adapter_name=args.adapter, workspace=workspace_root(args),
+            session_policy=args.session_policy, idle_timeout=args.idle_timeout,
+            max_messages=args.max_messages, message_timeout=args.message_timeout,
+            heartbeat_interval=args.heartbeat_interval,
+        )
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+    if action == "ask":
+        if not args.sender or not args.receiver:
+            raise ProtocolError("coord-live ask requires --from and --to")
+        sender, receiver = valid_agent(args.sender), valid_agent(args.receiver)
+        if sender == receiver:
+            raise ProtocolError("sender and receiver must differ")
+        if args.text is not None:
+            text = args.text
+        elif args.text_file:
+            text = Path(args.text_file).read_text(encoding="utf-8")
+        else:
+            raise ProtocolError("coord-live ask requires --text or --text-file")
+        if not text.strip():
+            raise ProtocolError("message body is empty")
+        mid = live_channel.new_message_id()
+        msg = {"id": mid, "at": utc_now(), "sender": sender, "to": receiver,
+               "topic": args.topic, "kind": "question", "text": text}
+        atomic_write_json(coord_file(root, "messages", receiver, f"{mid}.json"), msg)
+        sent = live_channel.publish_message(root, msg)
+        delivery = None
+        if args.dispatch:
+            delivery = _dispatch_message(
+                root, receiver=receiver, text=text, topic=args.topic, mid=mid,
+                sender=sender, kind="question", allow_launch=bool(args.allow_launch))
+            msg["desktop_delivery"] = delivery
+            atomic_write_json(coord_file(root, "messages", receiver, f"{mid}.json"), msg)
+        presence = live_channel.presence_of(root, receiver)
+        target_live = bool(presence and presence["fresh"])
+        timeout = args.timeout if args.timeout is not None else (60.0 if target_live else 0.0)
+        started = time.monotonic()
+        result = live_channel.wait_for_reply(
+            root, sender, in_reply_to=mid, after_seq=sent["seq"],
+            timeout=max(0.0, float(timeout)))
+        waited = round(time.monotonic() - started, 3)
+        reply = result["reply"]
+        hint = ("" if target_live else
+                f"no fresh live presence for {receiver}; start `aep coord-live serve --agent {receiver} "
+                f"--adapter <cli>` or pass --dispatch")
+        print(json.dumps({
+            "schema": live_channel.SCHEMA,
+            "action": "ask",
+            "message_id": mid,
+            "sender": sender,
+            "to": receiver,
+            "topic": args.topic,
+            "sent_seq": sent["seq"],
+            "waited_s": waited,
+            "timed_out": bool(result["timed_out"]),
+            "replied": reply is not None,
+            "reply": reply,
+            "target": {
+                "live": target_live,
+                "presence_age_s": presence["age_s"] if presence else None,
+                "wake_route": team_dispatch.has_wake_route(root, receiver),
+                "hint": hint,
+            },
+            "delivery": delivery,
+        }, ensure_ascii=False, indent=2))
+        if reply is None:
+            return 4
+        return 0 if str(reply.get("receipt") or "VISIBLE") == "VISIBLE" else 5
+    if action == "wait":
+        if not args.agent:
+            raise ProtocolError("coord-live wait requires --agent")
+        who = valid_agent(args.agent)
+        after = args.after if args.after is not None else live_channel.last_seq(root)
+        timeout = 30.0 if args.timeout is None else max(0.0, float(args.timeout))
+        result = live_channel.wait(root, who, after_seq=after, timeout=timeout,
+                                   kinds=("message", "reply", "note"))
+        acked: list[dict] = []
+        if args.ack:
+            for event in result["events"]:
+                mid = event.get("message_id")
+                if event.get("kind") == "message" and mid and inbox_gate.is_stamp_id(str(mid)):
+                    res = inbox_gate.record_ack(root, who, str(mid), via="coord-live wait --ack",
+                                                topic=event.get("topic"))
+                    acked.append({"id": mid, "written": res["written"]})
+        print(json.dumps({
+            "schema": live_channel.SCHEMA,
+            "action": "wait",
+            "agent": who,
+            "after": after,
+            "next": result["next"],
+            "waited_s": result["waited_s"],
+            "timed_out": result["timed_out"],
+            "events": result["events"],
+            "acked": acked,
+            "corrupt_lines": result["corrupt"],
+        }, ensure_ascii=False, indent=2))
+        return 0
+    if action == "who":
+        rows = live_channel.presence_rows(root)
+        metrics = live_channel.last_metrics(root)
+        for row in rows:
+            agent = row["agent"]
+            row["unread_count"] = len(inbox_gate.scan(root, agent)["unread"])
+            row["wake_route"] = team_dispatch.has_wake_route(root, agent)
+            last = metrics.get(agent)
+            row["last_reply"] = ({"at": last.get("at"), "total_s": last.get("total_s"),
+                                  "receipt": last.get("receipt")} if last else None)
+        fresh = {row["agent"] for row in rows if row["fresh"]}
+        waiting: list[dict] = []
+        messages_dir = root / "messages"
+        if messages_dir.is_dir():
+            for folder in sorted(messages_dir.iterdir()):
+                if not folder.is_dir():
+                    continue
+                try:
+                    agent = inbox_gate.normalize_agent(folder.name)
+                except ValueError:
+                    continue
+                if agent in fresh:
+                    continue
+                unread = len(inbox_gate.scan(root, agent)["unread"])
+                if unread:
+                    known = next((row for row in rows if row["agent"] == agent), None)
+                    waiting.append({
+                        "agent": agent,
+                        "unread_count": unread,
+                        "presence": "stale" if known is not None else "unknown",
+                        "wake_route": team_dispatch.has_wake_route(root, agent),
+                    })
+        print(json.dumps({
+            "schema": live_channel.SCHEMA,
+            "action": "who",
+            "agents": rows,
+            "waiting": waiting,
+            "summary": {
+                "live": len(fresh),
+                "stale": sum(1 for row in rows if not row["fresh"]),
+                "waiting": len(waiting),
+            },
+        }, ensure_ascii=False, indent=2))
+        return 0
+    if action == "log":
+        events = live_channel.tail(root, limit=max(1, int(args.limit)))
+        print(json.dumps({
+            "schema": live_channel.SCHEMA,
+            "action": "log",
+            "count": len(events),
+            "events": events,
+        }, ensure_ascii=False, indent=2))
+        return 0
+    raise ProtocolError(f"unknown coord-live action: {action}")
+
+
 def coord_send(args: argparse.Namespace) -> None:
     root = coord_root(args)
     sender, receiver = valid_agent(args.sender), valid_agent(args.to)
@@ -883,6 +1092,12 @@ def coord_send(args: argparse.Namespace) -> None:
     mid = wake_id()
     msg = {"id": mid, "at": utc_now(), "sender": sender, "to": receiver, "topic": args.topic, "kind": args.kind, "text": text}
     atomic_write_json(coord_file(root, "messages", receiver, f"{mid}.json"), msg)
+    # Every mailbox letter also lands on the live bus, so a serving agent
+    # (coord-live serve) or a waiting asker sees it in seconds instead of at
+    # the next task boundary.
+    from agent_evolution_protocol.coordination import live_channel
+
+    live_channel.publish_message(root, msg)
     dispatch_now = (getattr(args, "dispatch", False) or args.kind == "warning") and not getattr(args, "mailbox_only", False)
     if dispatch_now:
         # Unread mail rides with the dispatched instruction: the receiver sees
@@ -890,32 +1105,9 @@ def coord_send(args: argparse.Namespace) -> None:
         # it would have to remember to open.  The just-sent message is excluded
         # (it is the instruction itself) and the block is rendered for desktop
         # dispatch so dispatch_gate still counts exactly one event id.
-        from agent_evolution_protocol.coordination import inbox_gate
-
-        dispatch_text, inbox_items = inbox_gate.inject_into_text(
-            text, roots=[root], agent=receiver, mode="desktop", exclude_ids={mid})
-        order = commander.submit_order(
-            root, target=receiver, task=args.topic, text=dispatch_text, sender=sender,
-            priority="urgent" if args.kind == "warning" else "normal",
-            event_id=mid, allow_launch=bool(getattr(args, "allow_launch", False)),
-        )
-        # Dispatch only this order. A generic tick could accidentally replay
-        # unrelated, older orders while trying to deliver one urgent notice.
-        receipt = commander.dispatch(root, order=order)
-        # Persist the link, not just print it.  The mailbox message and the order
-        # live in two different roots (``messages/<agent>/`` here, ``inbox/``
-        # under commander), so a reader holding one had no way to find the other
-        # -- which is how the FlagGems and AEP roots stayed unreconciled.
-        # ``event_id`` is the join key: ``coord-send`` reuses the mailbox id as
-        # the order's canonical event id, so this is also what the target is
-        # asked to echo in its ACK.
-        msg["desktop_delivery"] = {
-            "order_id": order["id"], "event_id": order["event_id"],
-            "state": receipt["state"],
-            "note": "AGENT_ACK still requires a reply from the target in the anchored session",
-        }
-        if inbox_items:
-            msg["desktop_delivery"]["inbox_injected"] = [item["id"] for item in inbox_items]
+        msg["desktop_delivery"] = _dispatch_message(
+            root, receiver=receiver, text=text, topic=args.topic, mid=mid,
+            sender=sender, kind=args.kind, allow_launch=bool(getattr(args, "allow_launch", False)))
         atomic_write_json(coord_file(root, "messages", receiver, f"{mid}.json"), msg)
     print(json.dumps(msg, ensure_ascii=False, indent=2))
 
@@ -2700,6 +2892,7 @@ Operating rules:
 
 - If the human phrase includes takeover/review/wake/upload/status, run `aep route --agent <your_agent_name> --intent "<human phrase>" --markdown` first.
 - Before starting any task, drain your mailbox: `aep --coord-root {powershell_literal(str(coord))} coord-inbox --agent <your_agent_name> --ack` (add `--check` to fail with exit 3 while mail is unread). Unread letters are also injected into dispatched prompts; a task reply that does not ACK them does not verify.
+- When you need an answer now, do not only drop a letter: `aep --coord-root {powershell_literal(str(coord))} coord-live ask --from <you> --to <peer> --topic <T> --text '<question>'` waits for the reply and fails fast (exit 4) when nobody is listening; `coord-live serve --agent <you> --adapter <cli>` keeps you answering; `coord-live who` shows who is live.
 - Ordinary messages do not wake models.
 - Read digest/status before acting on old wake requests.
 - Claim before writes.
@@ -4848,6 +5041,31 @@ def build_parser() -> argparse.ArgumentParser:
     inbox.add_argument("--disposition", default="", help="one-line disposition stored in the receipt written by --ack")
     inbox.add_argument("--check", action="store_true", help="exit 3 when unread or unreadable mail remains")
     inbox.set_defaults(func=coord_inbox)
+    live = commands.add_parser(
+        "coord-live",
+        help="real-time agent messaging: serve (stay online), ask (send and wait for a reply), wait, who, log",
+        description="Real-time agent messaging over the local mailbox: serve stays online and answers, ask sends and waits for a reply, wait long-polls, who shows live presence, log tails events.")
+    live.add_argument("action", choices=("serve", "ask", "wait", "who", "log"))
+    live.add_argument("--agent", help="mailbox identity (serve/wait target)")
+    live.add_argument("--adapter", help="CLI adapter for serve (qodercli, copilot, gemini)")
+    live.add_argument("--from", dest="sender", help="sender mailbox identity (ask)")
+    live.add_argument("--to", dest="receiver", help="receiver mailbox identity (ask)")
+    live.add_argument("--topic", default="live")
+    live.add_argument("--text")
+    live.add_argument("--text-file")
+    live.add_argument("--timeout", type=float, default=None,
+                      help="seconds to wait; ask default: 60 when the target is live, else 0 (fail fast); wait default: 30")
+    live.add_argument("--after", type=int, default=None, help="event seq cursor (default: current end of the live log)")
+    live.add_argument("--dispatch", action="store_true", help="ask: also dispatch to the target's desktop session")
+    live.add_argument("--allow-launch", action="store_true")
+    live.add_argument("--idle-timeout", type=float, default=120.0, help="serve: exit after this many seconds without a message")
+    live.add_argument("--max-messages", type=int, default=None, help="serve: stop after this many messages")
+    live.add_argument("--session-policy", choices=("fresh", "sticky"), default="fresh", help="serve: fresh session per message or one sticky session")
+    live.add_argument("--message-timeout", type=float, default=180.0, help="serve: per-message adapter timeout in seconds")
+    live.add_argument("--heartbeat-interval", type=float, default=2.0, help="serve: presence heartbeat interval in seconds")
+    live.add_argument("--limit", type=int, default=20, help="log: how many trailing events to print")
+    live.add_argument("--ack", action="store_true", help="wait: write read receipts for the message events returned")
+    live.set_defaults(func=coord_live)
     send = commands.add_parser("coord-send")
     send.add_argument("--from", dest="sender", required=True); send.add_argument("--to", required=True); send.add_argument("--topic", required=True); send.add_argument("--kind", choices=MESSAGE_KINDS, required=True)
     body = send.add_mutually_exclusive_group(required=True); body.add_argument("--text"); body.add_argument("--text-file")
