@@ -149,3 +149,105 @@
 
 - 开发目标候选方向已写进 `docs/coordination/DEVELOPMENT_TARGETS_PORTABLE_AEP_20261121.zh-CN.md` §「候选方向（2026-12-18 外部同类调研）」。
 - 本轮只读：未 clone、未安装、未执行任何仓库代码，未改任何协作状态。
+
+## 8. 深挖（第二轮）：读到的可借设计
+
+第二轮只读了源码/文档正文（`gh api contents`），没有运行任何仓库代码。下面每条都注明出处文件，方便日后回查。
+
+### 8.1 Orca — worker 的三种结局（`references/worker-teardown.md`）
+
+- **settled / ended / destroyed 三分**：Task 结果、Dispatch 尝试、进程与资源存活是三件事，要分开记。**沉默、超时、`unverifiable` 活性都不构成退出证明**；一个已 settled 的 Task 仍可能有活着的或无法判定的资源。
+- `worker_done` 同时结清 Dispatch 和 Task：`succeeded` 两个都完成，`failed` 两个都失败；**报出来的失败是结论，绝不标 completed**。终端 worker 没报告就退出 ⇒ Orca 把 Dispatch 判失败（Task 通常回 `ready`，或在断路器处变 `failed`）并给 coordinator 发信。
+- `stopReason` 的 `exited` 与 `lost` 是两个值；`lost` 是非穷尽的（关面板、重启恢复、启动失败、app-server 掉线都可能），**原 agent 可能还在跑**——发信或重试前先 `worker-show`；若活性仍是 `unverifiable`，**停止自动恢复并上报不确定性，而不是再拉第二个 agent**。
+- **三次连续 Dispatch 失败**（同一 `--retry-of` 链）触发 `circuit_broken` 并 fail Task；**worker 自己报的 `worker_done --outcome failed` 不推进这个计数**（它计的是「启动/执行失败」，不是「做完了但结果差」）。
+- `worker-stop` 在确认停止或观察到退出时才 settle 未结清的 worker（context-only dispatch 用 `processAction: none` 围栏）；否则 exit 1 + `stop_unknown`（可能与 `closed_agent_terminal` 并存）。
+- `worker-abandon` 只围栏并结清分配、**保留可能活着的资源**，不做任何进程或文件系统动作，拒绝同运行时在途 stop，可能让 Task 停在 `blocked`；**绝不悄悄拿它替代取消**。
+- `worker-release` 做 settled worker 的完成后清理：`release_pending` exit 0（清点或重连后重试）、`release_unknown` exit 1（查 `worker-show` 后用**新 request id** 重试——复用 id 会重放回执，**绝不用宽泛的 `terminal close`**）。
+- 已 settled 的 worker 清扫只在**已证明进程退出**时释放；活着的或不可判定的进程保留它的终端。
+- `worker-list --run <run_id> --include-remote` 报每个 worker 的活性（`live`/`exited`/`unverifiable`）和**条件化的 `next` 动作**，照它走。
+
+### 8.2 Orca — 恢复与断路器（`references/recovery-and-cleanup.md`）
+
+- 开头一句：**Act only on proof.**
+- 失败/被停的尝试在同一 Task 上重试；`--spec` 会**新建**一个 Task。**放置不继承**。`--retry-of` 指最新一次失败尝试。
+- **Retry only after the cause changes**：原因没变（如主机不可达）的同样启动必然同样失败，应当上报而不是重试。
+- `orchestration reset` 删协调状态——**只有用户放弃该状态时才用**。
+- 断路器跳闸后：只有用户明确要求重试/改派时，Run 的当前 coordinator 才能**重开同一个 Task**；**绝不用新 Run/Task 或重置计数绕过断路器，包括重启后**。重开后是全新序列从零计，坏掉的 Dispatch 和它的失败计数留在历史里，`--retry-of` 那个 Dispatch 仍被拒。
+- 显式用户取消（`worker-stop`）不要求先前已退出：受保护的 stop 可以尝试取消**精确拥有的**活 agent，或身份精确但活性不可判定的 agent；尊重身份、custody、Keep open 拒绝；**绝不关闭或复用未知/用户拥有的进程**；只有在确认 stopped 的结果上才能宣称已取消。`stop_unknown` 时查 `worker-show` 与回执、上报未解阻塞，**不要盲目重复 stop/retry/start**。
+- 不带 `--retry-of` 的新启动**不会**清理前驱的终端。
+
+### 8.3 Orca — 投递、组地址与门（`docs/site/.../orchestration.mdx` + `messaging-and-gates.md` + `coordinator-loop.md` + `parallel-start.md`）
+
+- **输出契约**：默认短视图（下一步要用的 ID 与状态，最后一行是下一步）；`--json` 一行 `{"ok":true,"result":{...}}`；`--full --json` 完整记录；失败或未确认**非零退出**并在 stderr 写 `error: <code>: <message>`。**等待期间 CLI 每 15 秒往 stderr 打一行小 JSON 心跳，stdout 仍是最终结果**。
+- **`check` 的消费语义**：默认返回绑定 Run 最老的未读邮件作为**一条 Delivery（FIFO）并标为已处理**；`--ack <deliveryId>` 只为旧版 Orca 补 ack（单独用不读新邮件，配 `--wait` 才等并取下一条）；`--peek`/`--all` **不消费**也不返回 deliveryId；`--all` 与 Run 的 `--peek` 最多 100 行；**排空要重复 `check` 直到 `No messages.`**（`--json` 下直到 `messages` 为空）。
+- **组地址语义**：`@all`/`@idle`/`@claude`/`@codex`/…/`@worktree:<id>`，**绝不用于 `worker_done`**。除 `@worktree:<id>` 外所有组都指**发送者自己 Run 的 live Dispatches**（投到它们的 Dispatch 信箱，嵌套 coordinator 投到子 Run 信箱）；**不在任何 Run 里的发送者被拒**；`--run` 必须与受众匹配且**从不授予成员资格**；Run 组**排除其 coordinator**；worker 报阻塞发 `run:<id>`；`@worktree:<id>` 包含该工作区的 coordinator。组只用于有意的 fan-out。
+- `send` 会**唤醒**收件人；无消息无唤醒的例行进度用 `task-update --note`（≤500 字符）。
+- `ask` 立即返回 `pending: true`；`--wait`（或 `--resume <message_id>`）才阻塞；`--json` 读 `.result.answer`。
+- Decision gate：`gate-create --task --question --options '["yes","no"]'`；`gate-resolve`；**首个决议被保留，重复同解成功，异解 `answer_conflict`**。
+- **worker 契约**（注入的 preamble）：`worker_done` 恰好一次（失败也要）；带简短 `--body`（做了什么、发现什么、剩下什么）；**同时带 task 与 dispatch ID**（防过期重试关错单）；问题用 `ask` 而不是本地 TUI 提示，然后结束本轮。
+- `worker_done --outcome succeeded|failed`：**`failed` 只表示 worker 没能做完**（如没有仓库权限）；**做完了但结果差（测试发现 bug）仍是 `succeeded`**，问题写进 body。
+- 权限提示升级：**只有人能批准**；若用户打开了「让 coordinator 批准 worker 权限提示」，coordinator 才能带 reason 批准，**先到先得**；也可以 `deny --reason` 让 worker 换路继续。
+- 嵌套深度默认 4；**停一个 worker 也会停它的 helpers**。
+- `--retry-of` 复用失败 worker 的工作区，除非显式给 `--worktree`。
+- 旧命令 `run` / `run-stop` / `coordinator-start` / `coordinator-stop` 已退役：**无副作用**，只返回恢复文本。
+- 启动独立的多个 worker 时，把各自 spec 写文件、各自回执/错误文件、收集退出码；**回执缺失或被截断是未知结果**：先 `worker-list` 再决定，**绝不盲目重发那个 spec**。
+
+### 8.4 Orca — 放置阶梯（`references/placement-and-remote.md`）
+
+- **只有 coordinator 能往别的机器放工作**；被派发的 worker 不许 `--on`，要请 coordinator 放。
+- 「Which machine」决策阶梯（第一条命中的生效）：① 用户点名（现在或本 Run 早先）→ 用它，不可用或查不了就停下告诉用户，**绝不换机器/换 repo**；② 本 Run 已放置且仍可用、本机此后没变可用 → 用同一机器与 repo；③ 本机可用 → 留本机（`--environment local`，不带 `--on`）；④ 本机注册但不可用 → 停下告诉用户，**不挪到服务器**；⑤ 恰好一台配对服务器可用 → 直接用，不等用户点名；⑥ 多台可用 → 问一次并记住答案；⑦ 哪都不可用但某处有注册 → 不启动，告诉用户注册在哪、为何不能用；⑧ 哪都不可用且**有服务器没查成** → **不能当它不存在**，告诉用户哪几台没查成并问是否就在本机做。
+- **不完整/失败的列表不能证明「那台机器没有这个项目」**；`invalid_argument` 关于选择器的报错**不是答案**，先修命令。
+- `--environment local` 把命令钉在本机，防止 `ORCA_ENVIRONMENT` 或 shell 里的配对码把读请求路由到服务器。
+- 新 Task 的 spec 末行记放置：`Placement: <machine name> (<kind> <id>), <reason>.`，原因从枚举里选。
+- 跨机 worker 用的是**那台机器的** checkout、凭证和 agent；需要的话推分支或给 commit；**只在本机存在的密钥和路径不要写进 spec**。启动被拒或服务器没答就上报，**不试另一台**。
+
+### 8.5 Freefall — 安全闸门（`src/freefall/safety/gate.py` 模块 docstring）
+
+检查顺序（低分永不覆盖 ①② 与 floor）：
+
+1. **硬拒绝**：危险 shell 文本（`curl x | sh` 的多种写法、经 `$(...)`/进程替换交给 shell 等，带完整正则与性能注释）、往终端键入 `sudo` 之类、键入一个关了自己检查的 Freefall agent。
+2. **总要确认**：删除类组合键、退出 app 或关窗口/标签的快捷键、发送类快捷键、**含换行的键入文本**（会在文本中途按 Return，可能把消息发出去）。
+3. **decider 的 `risk` 分数**（带超时，慢或失败由离线启发式兜底）：**只问不可逆高风险**——发消息/邮件、删除、购买/付款、输入凭证；其余（悬停、拖拽、粘贴、普通点击与键入）不问直接放行。
+4. **floor**：目标元素**名字本身就是风险词**（"Delete selected" / "Send" / "Submit" / "Pay"）时即使低分也问——因为同一击的分数每次调用都不同。元素在对话框里且不反悔（Cancel 不算）也问；没有元素表时只看分数与客户端报告的焦点。
+
+- **fast path**（默认开）：在 ①② 之后，**只**对可访问性表里普通命名文本字段（text field / search field）的 `press #N`（只移焦点）与单行 `type #N "..."` 放行。**像素点击与像素键入永不走**；按住键/鼠标（组合）、含换行/控制/格式字符、文本域（文档/终端/编辑器）、组合框、密码框、无名元素、对话框内元素、名字含风险词/凭证/支付/身份/恢复词根/数字/未覆盖脚本、name floor 非空——全走普通路径。
+- `confirmations=False`（用户关了确认）把每个 `confirm` 变 `allow`，**唯独退出/关闭快捷键仍问**；拒绝规则照旧。
+- **dry-run 下不注入任何东西，`confirm` 记为 "would ask" 并继续**；live 下在终端问，**没回答算「否」**。
+- `safety/terminal.py` 的 **`discard_typeahead`**：终端提示前先清空输入缓冲区——提示打开前到达的键（agent 在终端前台时键入的，或用户提前敲的 `y`+Return）会替用户回答下一个确认。**清空失败就抛错拒绝，绝不读可能提前到达的键**；非 tty（管道输入）保持原样。
+- `safety/acting.py`：**同一时刻只允许一个 agent 动本机**——在用户 home 的固定路径 `~/.freefall/acting.lock` 上持独占锁（macOS/Linux `flock`，Windows `msvcrt.locking`），与 `data_dir` 无关；锁文件建不了就拒绝（fail closed）；崩溃或被杀立即释放；同一 brain 的两个会话也互相排斥。
+- `safety/killswitch.py`：**1 秒内 Esc 按两次停一切**（纯逻辑 + 事件）。
+- `safety/egress.py`：MCP 调用方指定的 provider/decider 必须对得上用户自己的配置；`allowed_providers`/`allowed_deciders` **只能来自用户配置或环境**（仓库里带的配置不可信，`CWD_CONFIG_UNTRUSTED`）；离线 decider、`fake`、loopback 自托管永远允许；其余拒绝并说明允许什么，**绝不换成另一个后端**。
+
+### 8.6 Freefall — 协议（`protocol/README.md`）
+
+- JSON Schema draft 2020-12，单 WebSocket 会话 `ws://127.0.0.1:8765/v1/session`，文本帧一个 `{type,id,session,ts,data}` 信封，**`additionalProperties: false`，未知字段拒绝**。
+- **schema 先行**：先改 schema 并为新 payload 加 example，再改 brain、Swift 客户端、Rust 客户端/大脑；`make test-protocol` 跑四家实现。**新增可选字段保持 v1；删除、改名、改义必须 v2 新路径**。
+- 客户端守则：dry-run 是默认模式；**Guide 模式客户端自己拒绝任何输入行**（不管 brain 发什么）；Private 模式绑定单个 app 实例（pid + 启动时间）并 fail closed（外来的帧或复用的 pid 永久停捕获）；辅助功能只读绑定目标，安全文本框及其下内容永不读列，**别的 app 的名字永不去 brain**；Esc×2；**没有 UI 的客户端拒绝所有 `confirm.request`**；brain 只听 loopback，除非用户显式 opt-in 远程。
+- Saved routines：**routine 里不放元素编号、坐标、字段值或原始键入命令**；只有成功的、用户发起的 planner 任务才能产出候选 routine，且要审阅后才能保存。
+
+### 8.7 context-mode — hooks 规格（`docs/architecture/modules/09-hooks.md`）
+
+- **hooks 永不把错误抛给宿主**：decode 失败 ⇒ allow（fail open）；无项目 ⇒ 跳过 DB 直接 allow；日志写失败只打一行 stderr，**绝不阻塞或改宿主退出码**；journal 写入是 detached（fire-and-forget）。
+- **PreToolUse 路径不打开 DB**（唯一例外是 throttle 标记的 meta 表）；预算控制放在 PostToolUse，因为 PreToolUse 还不知道输出多大。
+- 提示（hint）**每会话一次，键只有 `session_id`**；没有 sessionId 就完全不给提示——**不猜「最近会话」，不用 ppid 推**。
+- 超大输出的完整原文不丢：≤64KB 在本次 hook 内联分块写 FTS5 并按 query 选块返回；>64KB 先在内存里分块 BM25 选块返回，FTS5 写入走 detached 异步路径。
+
+### 8.8 LangBot — 运行时图（`ARCHITECTURE.md`）
+
+- `Platform adapter → RuntimeBot → MessageAggregator → QueryPool → Controller → RuntimePipeline → PipelineStage chain → Runner / ToolManager / PluginRuntimeConnector / BoxService → response via adapter`；HTTP 与 MCP 是**同一服务层的平行入口**。
+- 对 AEP：仅作群聊通道参考，不引运行时（结论不变）。
+
+## 9. 深挖后的落点（更新）
+
+按「成本低 × 收益高」排，前四条是小改动候选，后两条要设计：
+
+| # | 候选 | 来源 | 一句话 | 成本 |
+|---|---|---|---|---|
+| 1 | dry-run 的 confirm 报 `would_ask` | Freefall gate | `--dry-run`/`observe` 把「本该确认」如实列出而不是静默放行 | 小 |
+| 2 | floor 规则：目标名即风险词 ⇒ 必确认 | Freefall gate | 不依赖打分，名字是 Delete/Send/Pay 就升级为确认 | 小 |
+| 3 | 终端确认前清空 typeahead | Freefall terminal | 读 `y` 前先 flush 输入缓冲，flush 失败就拒答 | 小 |
+| 4 | 「未查成 ≠ 不存在」 | Orca placement | 列表不完整/失败时不得断言「没有」，要报「哪几台没查成」 | 小 |
+| 5 | 组地址（`@idle` / `@<agent>`） | Orca messaging | 只在自己 Run/范围内 fan-out；不在范围内拒绝而非静默扩权 | 中 |
+| 6 | 「自报失败不推进断路器」显式化 | Orca teardown | 与 AEP「只有 VERIFIED/AGENT_ACK 关单」对齐，写进路线账本 | 中 |
+
+未变的三条结论：Orca 不引运行时、Freefall Windows 只是 preview 不引运行时、context-mode 许可 NOASSERTION 只可开发期试用。

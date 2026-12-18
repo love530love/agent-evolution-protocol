@@ -80,10 +80,15 @@ aep portable-demo --output "./AEP 演练"
 | 候选方向 | 来源 | 想借的 | 现状 / 下一步 |
 |---|---|---|---|
 | 完成回执双键（`taskId` + `dispatchId`） | Orca | 防过期重试误关单 | AEP 等价物是 order id + attempt `at`；待评估是否显式化 |
-| 按能力/状态的组地址（`@idle` / `@claude` / `@worktree:<id>`） | Orca | 广播派工，不用逐个点名 | AEP 无；待评估 |
-| 邮箱-only 投递、从不键入终端 | Orca | 默认走邮箱，键入是补充 | AEP 已有 mailbox 语义 + UIA 键入；待收敛 |
+| 按能力/状态的组地址（`@idle` / `@claude` / `@worktree:<id>`） | Orca | 广播派工，不用逐个点名；只在自己 Run 内 fan-out，范围外拒绝 | AEP 无；待评估 |
+| 邮箱-only 投递、从不键入终端 | Orca | 默认走邮箱，键入是补充；`check` 的 peek 不消费、排空到 `No messages.` | AEP 已有 mailbox 语义 + UIA 键入；待收敛 |
+| 「自报失败不推进断路器」显式化 | Orca | worker 自己报 `failed` 不算启动失败；三次连续启动失败才跳闸，跳闸后不得换新单绕过 | AEP 有冷却/路线耗尽；待对齐路线账本 |
+| 「未查成 ≠ 不存在」 | Orca | 列表不完整或失败时不得断言「那台机器没有」，要报哪几台没查成 | AEP 无；待写进多项目/在线判定 |
 | 安全闸门独立 + dry-run 一等公民 + 人碰键鼠即暂停 | Freefall | 桌面感知/执行的安全模型 | AEP 有 `observe` / `--no-send` 与 preflight；缺「在真屏幕规划、只画不点」的模式 |
-| hook 拦大输出 + 本地 SQLite FTS5 按需取回 | context-mode | 降 AEP 会话的 token 成本 | 开发期试用（许可 NOASSERTION，Gateway 付费） |
+| dry-run 的 confirm 报 `would_ask` | Freefall | 干跑不静默放行，把「本该确认」如实列出 | AEP `--dry-run`/`observe` 待补 |
+| floor 规则：目标名即风险词 ⇒ 必确认 | Freefall | 不依赖打分；名字是 Delete/Send/Pay 就升级为确认 | AEP preflight 待补 |
+| 终端确认前清空 typeahead | Freefall | 读 `y` 前先 flush 输入缓冲，flush 失败就拒答 | AEP 终端确认（如 `coord-improvement advance`）待补 |
+| hook 拦大输出 + 本地 SQLite FTS5 按需取回 | context-mode | 降 AEP 会话的 token 成本；hooks fail open、不阻塞宿主 | 开发期试用（许可 NOASSERTION，Gateway 付费） |
 | 多平台 IM 适配（WeChat / QQ / 飞书 / 钉钉 / Telegram） | LangBot | 群聊通道 | 观察，不引运行时 |
 
 补充两条已被本轮实测推翻/修正的旧记录：
