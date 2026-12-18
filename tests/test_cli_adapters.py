@@ -600,7 +600,7 @@ def test_copilot_resume_new_session_parses_jsonl(tmp_path):
     assert result["session_id"] == "44444444-4444-4444-4444-444444444444"
     assert result["exit_code"] == 0
     recorded = json.loads(record.read_text(encoding="utf-8"))
-    assert recorded["argv"] == ["-p", prompt, "--output-format", "json"]
+    assert recorded["argv"] == ["-p", prompt, "--allow-tool=read", "--output-format", "json"]
 
 
 def test_copilot_resume_with_session_id_argv_order(tmp_path):
@@ -611,7 +611,52 @@ def test_copilot_resume_with_session_id_argv_order(tmp_path):
     assert result["receipt"] == "VISIBLE"
     assert result["session_id"] == sid
     recorded = json.loads(record.read_text(encoding="utf-8"))
-    assert recorded["argv"] == ["-p", "暗号是什么？", "--resume", sid, "--output-format", "json"]
+    assert recorded["argv"] == [
+        "-p", "暗号是什么？", "--resume", sid, "--allow-tool=read", "--output-format", "json"
+    ]
+
+
+def test_copilot_allow_tool_default_and_env_override(tmp_path):
+    """Non-interactive -p denies tools without a grant; read is the default."""
+    record = tmp_path / "record.json"
+    adapter = _adapter("copilot", tmp_path, record=record)
+    adapter.resume(None, "hi", cwd=tmp_path, timeout=30)
+    argv = json.loads(record.read_text(encoding="utf-8"))["argv"]
+    assert argv.count("--allow-tool=read") == 1
+
+    # env can widen the grant (comma separated rules, order preserved)
+    env_adapter = CopilotAdapter(
+        executable=adapter.executable(),
+        home=tmp_path / "home",
+        env={
+            "FAKE_CLI_KIND": "copilot",
+            "FAKE_CLI_SCENARIO": "success",
+            "FAKE_CLI_RECORD": str(record),
+            "AEP_COPILOT_ALLOW_TOOLS": "read, write,shell(git status)",
+        },
+    )
+    env_adapter.resume(None, "hi", cwd=tmp_path, timeout=30)
+    argv = json.loads(record.read_text(encoding="utf-8"))["argv"]
+    assert [a for a in argv if a.startswith("--allow-tool")] == [
+        "--allow-tool=read",
+        "--allow-tool=write",
+        "--allow-tool=shell(git status)",
+    ]
+
+    # "none" passes no grant at all (reproduces the deny-all behaviour)
+    none_adapter = CopilotAdapter(
+        executable=adapter.executable(),
+        home=tmp_path / "home",
+        env={
+            "FAKE_CLI_KIND": "copilot",
+            "FAKE_CLI_SCENARIO": "success",
+            "FAKE_CLI_RECORD": str(record),
+            "AEP_COPILOT_ALLOW_TOOLS": "none",
+        },
+    )
+    none_adapter.resume(None, "hi", cwd=tmp_path, timeout=30)
+    argv = json.loads(record.read_text(encoding="utf-8"))["argv"]
+    assert not [a for a in argv if a.startswith("--allow-tool")]
 
 
 def test_copilot_resume_error_exit_is_failed(tmp_path):

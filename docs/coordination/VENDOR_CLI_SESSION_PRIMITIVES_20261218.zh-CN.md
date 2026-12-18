@@ -70,6 +70,7 @@
   - `result` 事件的 `sessionId` 是 CLI **自己脱敏过的**（1 个字符换成 `******`，36 位 UUID 变 41 字符，如 `fec389******8-58e0-...`）。拿它去 `--resume`：`resume-auto-cd` 把它当路径组件 → `os error 123`（`*` 非法文件名字符），随后报 `No session, task, or name matched '<id>'`；日志 `~/.copilot/logs/process-*.log` 第 2 行就是这个 WARNING。真实 id 只认 `session.start.data.sessionId`（与 `session-state/<uuid>/` 目录名一致）。
   - stdout 流里 token 样式的文本会被换成 `******`（`QINGJIAO-7319` → `QINGJIAO-73******9`），但落盘的 `events.jsonl` 是原文。回执文本要保真，应在含 `******` 时回读会话文件，逐段匹配后才采信。
   - 排查提示：会话建好立刻可 resume（实测间隔 0.7s 也成功），此前「要等一会儿」的假象来自用脱敏 id 轮询永远查不到。
+- **非交互模式拒绝一切未授权工具**（2026-12-18 真机 kill 演练时实测）：`-p` 不能弹审批，没有 allow 规则的 tool 请求一律拒绝。`copilot -p "读工作区 README..."` 根本不读文件、直接凭先验编答案（本轮答成了完全无关的项目内容，验收判据如实判 fail）；加 `--allow-tool=read` 后同一问题正确输出 `ticket_utils|format_ticket|is_overdue`。⇒ `CopilotAdapter.resume` 默认带 `--allow-tool=read`（最小权限），可用 `AEP_COPILOT_ALLOW_TOOLS=read,write,shell(git status)` 放宽，设 `none` 还原全拒绝。
 
 ## 2. qodercli `--remote-session` 桥：实测不通
 

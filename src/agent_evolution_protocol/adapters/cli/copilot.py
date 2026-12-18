@@ -20,6 +20,14 @@ holds) may be treated as the session identity.
 The CLI also redacts secret-looking spans in the *stdout* stream (``******``)
 while the on-disk ``events.jsonl`` keeps the raw characters, so a streamed
 answer is restored from the store when the two line up chunk by chunk.
+
+Non-interactive ``-p`` mode cannot ask for approval, so **every tool request
+without an allow rule is denied**: the model answers from priors and never
+reads the working directory (observed 2026-12-18: a README question was
+answered about an unrelated project).  ``resume`` therefore passes a
+least-privilege ``--allow-tool=read`` by default; extra rules can be granted
+with ``AEP_COPILOT_ALLOW_TOOLS`` (comma separated, e.g. ``read,write`` or
+``read,shell(git status)``; ``none`` passes no grant at all).
 """
 from __future__ import annotations
 
@@ -49,6 +57,10 @@ from ._common import (
 )
 
 _VERSION_RE = re.compile(r"Copilot CLI\s+([0-9][0-9A-Za-z.\-]*)")
+
+#: Least privilege that lets an unattended run see the workspace at all.
+_DEFAULT_ALLOW_TOOLS = ("read",)
+_ALLOW_TOOLS_ENV = "AEP_COPILOT_ALLOW_TOOLS"
 
 
 def _clean_session_id(value: object) -> str | None:
@@ -255,6 +267,17 @@ class CopilotAdapter:
             item.pop("_mtime", None)
         return found
 
+    def _allow_tool_args(self) -> list[str]:
+        """Tool grants for ``-p``; without one the CLI denies every tool."""
+        raw = self._env.get(_ALLOW_TOOLS_ENV)
+        if raw is None:
+            rules = list(_DEFAULT_ALLOW_TOOLS)
+        else:
+            rules = [part.strip() for part in str(raw).split(",") if part.strip()]
+            if [rule.lower() for rule in rules] == ["none"]:
+                rules = []
+        return [f"--allow-tool={rule}" for rule in rules]
+
     def resume(
         self,
         session_id: str | None,
@@ -287,6 +310,7 @@ class CopilotAdapter:
         argv = [exe, "-p", prompt]
         if session_id:
             argv += ["--resume", session_id]
+        argv += self._allow_tool_args()
         argv += ["--output-format", "json"]
         result = run_process(argv, cwd=cwd, timeout=timeout, env=self._env)
         base["exit_code"] = result.exit_code
