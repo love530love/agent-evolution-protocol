@@ -72,3 +72,21 @@ aep portable-demo --output "./AEP 演练"
 下一阶段给每个任务保存当前生效版本及变更历史。每次修订记录操作者、来源事件、适用范围、替代版本和验收条件差异。要求、偏好与临时例外分别记录，临时例外需要明确范围或到期条件。用户明确修订覆盖对应范围。含糊或矛盾的指令若影响不可逆提交，仅暂停受影响步骤，同时继续独立任务。
 
 派工与执行前检查当前版本。尚未发送的旧单停止执行，已发送的旧单追加纠正并单独获取采纳回执。交接摘要保留生效要求、最近变更、未决冲突、已经发生的外部动作和有效产物。验收覆盖旧消息晚到、并发修订、用户改变偏好以及新执行者接管后仍遵循最新要求。
+
+## 候选方向（2026-12-18 外部同类调研）
+
+本轮核对了 5 个外部项目（Freefall / HyperFrames / Orca / context-mode / LangBot），详细读数、与文章的出入、逐条建议见 `THIRD_PARTY_EVALUATION_20261218.zh-CN.md`。**只有 Orca 与 AEP 同层**（编排模型）；其余分别对应桌面感知、上下文成本、IM 通道、视频渲染。**不引运行时，只借设计。**
+
+| 候选方向 | 来源 | 想借的 | 现状 / 下一步 |
+|---|---|---|---|
+| 完成回执双键（`taskId` + `dispatchId`） | Orca | 防过期重试误关单 | AEP 等价物是 order id + attempt `at`；待评估是否显式化 |
+| 按能力/状态的组地址（`@idle` / `@claude` / `@worktree:<id>`） | Orca | 广播派工，不用逐个点名 | AEP 无；待评估 |
+| 邮箱-only 投递、从不键入终端 | Orca | 默认走邮箱，键入是补充 | AEP 已有 mailbox 语义 + UIA 键入；待收敛 |
+| 安全闸门独立 + dry-run 一等公民 + 人碰键鼠即暂停 | Freefall | 桌面感知/执行的安全模型 | AEP 有 `observe` / `--no-send` 与 preflight；缺「在真屏幕规划、只画不点」的模式 |
+| hook 拦大输出 + 本地 SQLite FTS5 按需取回 | context-mode | 降 AEP 会话的 token 成本 | 开发期试用（许可 NOASSERTION，Gateway 付费） |
+| 多平台 IM 适配（WeChat / QQ / 飞书 / 钉钉 / Telegram） | LangBot | 群聊通道 | 观察，不引运行时 |
+
+补充两条已被本轮实测推翻/修正的旧记录：
+
+- 「Windows 上 Copilot 只有 UIA 一条路」（2026-11）已过期——本机 PATH 上现在有 `copilot` CLI 1.0.124-3（`-p` / `-r` / `--continue` / `--connect`）。
+- 五个厂商 CLI 本机均可用：`codex` 0.172.0（`exec` / `resume` / `queue --thread`）、`claude` 2.1.334（`-p` / `--resume` / `--bg` / `agents`）、`qodercli` 1.1.80（`-p` / `--list-sessions` / `--resume` / `--remote-session`）、`codebuddy` 2.191.3（`-p` / `-r` / `--output-format json`）、`copilot` 1.0.124-3。CLI 的会话库与 GUI 的会话库是两套（实测：Qoder IDE 正开着的聊天不在 `~/.qoder/projects/D--ShortDramas/` 的 23 个 qodercli 会话里）。
