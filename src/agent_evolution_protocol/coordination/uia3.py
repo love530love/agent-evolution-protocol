@@ -680,28 +680,42 @@ class Uia3Driver:
                         "reason": str(recheck.get("reason") or
                                       "ATTESTATION_ACTIVE_SESSION_NOT_VISIBLE"),
                         "capture": recheck.get("capture", {})}
-        write_method, typed = self._write(composer, message, event_id,
-                                          focus=expected_surface is None)
+        write_method, typed, write_evidence = self._write(
+            composer, message, event_id, wrapper=wrapper, info=info,
+            focus=expected_surface is None)
         if not typed:
             return {"status": "input-not-confirmed", "task_delivered": False,
                     "write_method": write_method, "client": "uia3",
-                    "typed_preview": self._value(composer)[:200]}
-        send_evidence: dict | None = None
+                    "typed_preview": self._value(composer)[:200],
+                    "write_evidence": write_evidence}
+        send_evidence: dict = {}
         if send_recipe is not None:
             action = self._recipe_action(profile, send_recipe, wrapper, info, composer)
             if not action.get("ok"):
-                return {"status": str(action.get("status") or "send-recipe-hold"),
-                        "task_delivered": False, "write_method": write_method,
-                        "reason": str(action.get("reason") or ""),
-                        "recipe": action.get("recipe", {}), "client": "uia3"}
+                failure = {"status": str(action.get("status") or "send-recipe-hold"),
+                           "task_delivered": False, "write_method": write_method,
+                           "reason": str(action.get("reason") or ""),
+                           "recipe": action.get("recipe", {}), "client": "uia3",
+                           "write_evidence": write_evidence}
+                if action.get("foreground"):
+                    failure["send_action_evidence"] = {
+                        "mechanism": str(send_recipe.get("mechanism") or ""),
+                        "foreground": action["foreground"]}
+                    if action.get("status") == "send-action-uncertain":
+                        failure["send_action_evidence"]["state"] = "UNCERTAIN"
+                    else:
+                        failure["send_action_evidence"]["executed"] = False
+                return failure
             send_method = action["send_method"]
             send_evidence = action["evidence"]
         else:
-            send_method, send_reason = self._send(composer, profile, wrapper=wrapper)
+            send_method, send_reason, send_evidence = self._send(
+                composer, profile, wrapper=wrapper, info=info)
             if not send_method:
                 return {"status": "send-control-not-found", "task_delivered": False,
                         "write_method": write_method, "send_reason": send_reason,
-                        "client": "uia3"}
+                        "client": "uia3", "write_evidence": write_evidence,
+                        "send_action_evidence": send_evidence}
         # A read-back window, not a reply window: this only has to prove the
         # message left the composer and landed in the conversation.
         deadline = time.monotonic() + float(profile.get("readback_timeout_seconds", 10) or 10)
@@ -724,7 +738,9 @@ class Uia3Driver:
             "event_id_visible": event_id in text,
             "client": "uia3",
         }
-        if send_evidence is not None and send_evidence.get("post_surface_sha256"):
+        if write_evidence:
+            result["write_evidence"] = write_evidence
+        if send_evidence:
             result["send_action_evidence"] = send_evidence
         return result
 
@@ -841,7 +857,8 @@ class Uia3Driver:
             return "ready", ready
         return "unknown", []
 
-    def _write(self, composer, message: str, event_id: str, *, focus: bool = True) -> tuple[str, bool]:
+    def _write(self, composer, message: str, event_id: str, *, wrapper, info: dict,
+               focus: bool = True) -> tuple[str, bool, dict]:
         """Put the text in the composer and prove it by reading it back.
 
         The proof is the event id, not "the field is non-empty": a composer that
@@ -856,21 +873,25 @@ class Uia3Driver:
         try:
             composer.iface_value.SetValue(message)
             if event_id in self._value(composer):
-                return "uia3-valuepattern", True
+                return "uia3-valuepattern", True, {}
         except Exception:  # noqa: BLE001
             pass
-        # Chromium's contenteditable often exposes ValuePattern as read-only.
-        # Typing CJK key by key is not reliable, so the clipboard is the
-        # fallback -- the same mechanism the OCR adapter uses.
+        # UIA SetFocus can focus a control inside a background window.  Keyboard
+        # paste goes to the foreground receiver, so prove the actual Win32
+        # foreground HWND before setting the clipboard or emitting Ctrl+V.
+        foreground = self._keyboard_foreground(wrapper, info)
+        if not foreground.get("ok"):
+            return "uia3-foreground-not-proven", False, {"foreground": foreground}
         try:
             self._set_clipboard(message)
             composer.type_keys("^a^v")
             time.sleep(0.4)
-            return "uia3-clipboard-paste", event_id in self._value(composer)
+            return ("uia3-clipboard-paste", event_id in self._value(composer),
+                    {"foreground": foreground})
         except Exception:  # noqa: BLE001
-            return "uia3-write-failed", False
+            return "uia3-write-failed", False, {"foreground": foreground}
 
-    def _send(self, composer, profile: dict, *, wrapper=None) -> tuple[str, str]:
+    def _send(self, composer, profile: dict, *, wrapper=None, info=None) -> tuple[str, str, dict]:
         """Perform one explicit submission action or fail closed.
 
         A profile that says ``button`` authorizes a click on one visible,
@@ -884,24 +905,34 @@ class Uia3Driver:
         mode = str(profile.get("send_mode") or "").strip().casefold()
         if mode == "button":
             if wrapper is None:
-                return "", "BUTTON_SURFACE_UNAVAILABLE"
+                return "", "BUTTON_SURFACE_UNAVAILABLE", {}
             candidates = self._send_button_candidates(wrapper)
             if not candidates:
-                return "", "BUTTON_NOT_FOUND"
+                return "", "BUTTON_NOT_FOUND", {}
             if len(candidates) != 1:
-                return "", "BUTTON_AMBIGUOUS"
+                return "", "BUTTON_AMBIGUOUS", {}
             try:
                 candidates[0].click_input()
-                return "uia3-send-button", ""
+                return "uia3-send-button", "", {}
             except Exception:  # noqa: BLE001
-                return "", "BUTTON_CLICK_FAILED"
+                return "", "BUTTON_CLICK_FAILED", {}
         if mode != "enter":
-            return "", "SEND_MODE_NOT_EXPLICIT"
+            return "", "SEND_MODE_NOT_EXPLICIT", {}
+        if wrapper is None:
+            return "", "FOREGROUND_WINDOW_NOT_PROVEN", {
+                "mechanism": "enter", "executed": False,
+                "foreground": {"ok": False, "reason": "TARGET_HWND_UNAVAILABLE"}}
+        foreground = self._keyboard_foreground(wrapper, info or {})
+        if not foreground.get("ok"):
+            return "", "FOREGROUND_WINDOW_NOT_PROVEN", {
+                "mechanism": "enter", "executed": False, "foreground": foreground}
         try:
             composer.type_keys("{ENTER}")
-            return "uia3-enter", ""
+            return "uia3-enter", "", {
+                "mechanism": "enter", "executed": True, "foreground": foreground}
         except Exception:  # noqa: BLE001
-            return "", "ENTER_SEND_FAILED"
+            return "", "ENTER_SEND_FAILED", {
+                "mechanism": "enter", "foreground": foreground}
 
     @staticmethod
     def _send_button_candidates(wrapper) -> list[Any]:
@@ -1014,18 +1045,25 @@ class Uia3Driver:
         if not actionable:
             return {"ok": False, "status": "send-recipe-hold",
                     "reason": "CONTROL_NOT_ACTIONABLE", "recipe": probe}
+        foreground: dict = {}
         if mechanism == "explicit-enter":
             # Enter goes to whatever holds focus, so the calibrated composer
-            # must be the exact control that was typed into.
+            # must be the exact control that was typed into and its top-level
+            # HWND must be the actual foreground window.
             if self._element_identity(element) != self._element_identity(composer):
                 return {"ok": False, "status": "send-recipe-hold",
                         "reason": "COMPOSER_IDENTITY_CHANGED", "recipe": probe}
+            foreground = self._keyboard_foreground(wrapper, info)
+            if not foreground.get("ok"):
+                return {"ok": False, "status": "send-recipe-hold",
+                        "reason": "FOREGROUND_WINDOW_NOT_PROVEN", "recipe": probe,
+                        "foreground": foreground}
             try:
                 composer.type_keys("{ENTER}")
             except Exception as exc:  # noqa: BLE001 - the key may or may not have landed
                 return {"ok": False, "status": "send-action-uncertain",
                         "reason": "ENTER_SEND_FAILED", "error": str(exc)[:400],
-                        "recipe": probe}
+                        "recipe": probe, "foreground": foreground}
             send_method = "uia3-enter"
         else:
             try:
@@ -1048,6 +1086,7 @@ class Uia3Driver:
                 "post_surface_sha256": (session_attestation.surface_digest(post_surface)
                                         if post_surface is not None else ""),
                 "control": target,
+                "foreground": foreground,
                 "at": datetime.now(timezone.utc).isoformat(),
             },
         }
@@ -1101,6 +1140,38 @@ class Uia3Driver:
                     "reason": "RECIPE_BUILD_FAILED", "error": str(exc)[:800]}
         return {**base, "status": "RECIPE_CREATED", "recipe": recipe,
                 "surface": surface, "control": control}
+
+    def _keyboard_foreground(self, wrapper, info: dict) -> dict:
+        """Bind a keyboard action to the attested top-level Win32 HWND."""
+        try:
+            expected = int(info.get("handle") or wrapper.element_info.handle or 0)
+        except Exception:  # noqa: BLE001
+            expected = 0
+        if expected <= 0:
+            return {"ok": False, "reason": "TARGET_HWND_UNAVAILABLE"}
+        try:
+            wrapper.set_focus()
+            self._set_foreground_window(expected)
+            actual = self._foreground_handle()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "reason": "FOREGROUND_ACTION_FAILED",
+                    "expected_hwnd": expected, "error": str(exc)[:400]}
+        if actual != expected:
+            return {"ok": False, "reason": "FOREGROUND_WINDOW_MISMATCH",
+                    "expected_hwnd": expected, "actual_hwnd": actual}
+        return {"ok": True, "expected_hwnd": expected, "actual_hwnd": actual}
+
+    @staticmethod
+    def _set_foreground_window(handle: int) -> None:
+        import win32gui
+
+        win32gui.SetForegroundWindow(handle)
+
+    @staticmethod
+    def _foreground_handle() -> int:
+        import win32gui
+
+        return int(win32gui.GetForegroundWindow())
 
     @staticmethod
     def _set_clipboard(text: str) -> None:

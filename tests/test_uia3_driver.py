@@ -82,6 +82,7 @@ class FakeElement:
         self.focused += 1
 
     def type_keys(self, keys):
+        self.set_focus()
         self.keys.append(keys)
         if keys == "^a^v":
             self.value = self._clipboard_text
@@ -98,9 +99,13 @@ class FakeWindow:
         self._elements = elements
         self._title = title
         self.element_info = FakeInfo(control_type="Window", name=title)
+        self.focused = 0
 
     def descendants(self):
         return list(self._elements)
+
+    def set_focus(self):
+        self.focused += 1
 
     def window_text(self):
         return self._title
@@ -358,12 +363,16 @@ class DeliverTests(unittest.TestCase):
             return "conversation EVT-ABCDEFG" if composer.keys else ""
 
         with patch.object(driver, "find_window", return_value=(window, {})), \
+                patch.object(driver, "_set_foreground_window"), \
+                patch.object(driver, "_foreground_handle", return_value=77), \
                 patch.object(driver, "capture", side_effect=_capture), \
                 patch.object(uia3.time, "sleep"):
             result = driver.deliver(_profile(), "body EVT-ABCDEFG", "EVT-ABCDEFG")
         self.assertEqual(result["status"], "message-visible")
         self.assertTrue(result["task_delivered"])
         self.assertEqual(result["write_method"], "uia3-valuepattern")
+        self.assertEqual(result["send_action_evidence"]["foreground"]["actual_hwnd"], 77)
+        self.assertTrue(result["send_action_evidence"]["executed"])
         self.assertEqual(composer.keys, ["{ENTER}"])
 
     def test_a_read_only_editor_falls_back_to_the_clipboard(self):
@@ -372,6 +381,8 @@ class DeliverTests(unittest.TestCase):
         window = FakeWindow([composer])
         driver = uia3.Uia3Driver()
         with patch.object(driver, "find_window", return_value=(window, {})), \
+                patch.object(driver, "_set_foreground_window"), \
+                patch.object(driver, "_foreground_handle", return_value=77), \
                 patch.object(driver, "_set_clipboard") as clipboard, \
                 patch.object(driver, "capture", return_value="body EVT-ABCDEFG"), \
                 patch.object(uia3.time, "sleep"):
@@ -379,7 +390,44 @@ class DeliverTests(unittest.TestCase):
             result = driver.deliver(_profile(), "body EVT-ABCDEFG", "EVT-ABCDEFG")
         clipboard.assert_called_once()
         self.assertEqual(result["write_method"], "uia3-clipboard-paste")
+        self.assertEqual(result["write_evidence"]["foreground"]["actual_hwnd"], 77)
         self.assertEqual(result["status"], "message-visible")
+
+    def test_clipboard_paste_refuses_a_non_foreground_target_before_any_input(self):
+        composer = FakeElement(control_type="Edit", name="composer", writable=False,
+                               rect=FakeRect(0, 800, 1200, 880))
+        window = FakeWindow([composer])
+        driver = uia3.Uia3Driver()
+        with patch.object(driver, "find_window", return_value=(window, {})), \
+                patch.object(driver, "_set_foreground_window"), \
+                patch.object(driver, "_foreground_handle", return_value=999), \
+                patch.object(driver, "_set_clipboard") as clipboard:
+            result = driver.deliver(_profile(), "body EVT-ABCDEFG", "EVT-ABCDEFG")
+        self.assertEqual(result["status"], "input-not-confirmed")
+        self.assertEqual(result["write_method"], "uia3-foreground-not-proven")
+        self.assertEqual(result["write_evidence"]["foreground"]["reason"],
+                         "FOREGROUND_WINDOW_MISMATCH")
+        self.assertEqual(result["write_evidence"]["foreground"]["expected_hwnd"], 77)
+        self.assertEqual(result["write_evidence"]["foreground"]["actual_hwnd"], 999)
+        clipboard.assert_not_called()
+        self.assertEqual(composer.keys, [])
+
+    def test_plain_enter_refuses_a_non_foreground_target_and_returns_evidence(self):
+        composer = FakeElement(control_type="Edit", name="composer",
+                               rect=FakeRect(0, 800, 1200, 880))
+        window = FakeWindow([composer])
+        driver = uia3.Uia3Driver()
+        with patch.object(driver, "find_window", return_value=(window, {})), \
+                patch.object(driver, "_set_foreground_window"), \
+                patch.object(driver, "_foreground_handle", return_value=999):
+            result = driver.deliver(_profile(), "body EVT-ABCDEFG", "EVT-ABCDEFG")
+        self.assertEqual(result["status"], "send-control-not-found")
+        self.assertEqual(result["send_reason"], "FOREGROUND_WINDOW_NOT_PROVEN")
+        evidence = result["send_action_evidence"]
+        self.assertFalse(evidence["executed"])
+        self.assertEqual(evidence["foreground"]["expected_hwnd"], 77)
+        self.assertEqual(evidence["foreground"]["actual_hwnd"], 999)
+        self.assertEqual(composer.keys, [])
 
     def test_no_editable_control_is_reported_instead_of_clicked(self):
         driver = uia3.Uia3Driver()
@@ -596,6 +644,8 @@ class RecipeDeliverTests(unittest.TestCase):
         self.assertEqual(captured["recipe"]["mechanism"], "explicit-enter")
         with patch.object(driver, "find_window", return_value=(window, {"handle": 77})), \
                 patch.object(uia3.process_info, "image_path", return_value=profile["exe"]), \
+                patch.object(driver, "_set_foreground_window"), \
+                patch.object(driver, "_foreground_handle", return_value=77), \
                 patch.object(driver, "capture", return_value="conversation EVT-ABCDEFG"), \
                 patch.object(uia3.time, "sleep"):
             result = driver.deliver(profile, "body EVT-ABCDEFG", "EVT-ABCDEFG",
@@ -603,8 +653,87 @@ class RecipeDeliverTests(unittest.TestCase):
                                     send_recipe=captured["recipe"])
         self.assertEqual(result["status"], "message-visible")
         self.assertEqual(composer.keys, ["{ENTER}"])
+        self.assertEqual(result["send_action_evidence"]["foreground"]["actual_hwnd"], 77)
         self.assertEqual(button.clicks, 0)
         self.assertEqual(result["send_action_evidence"]["mechanism"], "explicit-enter")
+
+    def test_enter_action_evidence_survives_post_surface_read_failure(self):
+        profile = self.profile()
+        window, composer, _button = self.elements()
+        driver = uia3.Uia3Driver(min_elements=1)
+        captured = self.capture(driver, profile, window, "explicit-enter")
+        original_surface = driver._surface
+
+        def surface(*args, **kwargs):
+            if composer.keys:
+                return None, "POST_SURFACE_UNREADABLE"
+            return original_surface(*args, **kwargs)
+
+        with patch.object(driver, "find_window", return_value=(window, {"handle": 77})), \
+                patch.object(uia3.process_info, "image_path", return_value=profile["exe"]), \
+                patch.object(driver, "_surface", side_effect=surface), \
+                patch.object(driver, "_set_foreground_window"), \
+                patch.object(driver, "_foreground_handle", return_value=77), \
+                patch.object(driver, "capture", return_value="conversation EVT-ABCDEFG"), \
+                patch.object(uia3.time, "sleep"):
+            result = driver.deliver(profile, "body EVT-ABCDEFG", "EVT-ABCDEFG",
+                                    expected_surface=captured["surface"],
+                                    send_recipe=captured["recipe"])
+        self.assertEqual(result["status"], "message-visible")
+        self.assertEqual(result["send_action_evidence"]["post_surface_sha256"], "")
+        self.assertEqual(result["send_action_evidence"]["foreground"]["actual_hwnd"], 77)
+        self.assertTrue(result["send_action_evidence"]["executed"])
+
+    def test_recipe_enter_exception_retains_foreground_and_stays_uncertain(self):
+        profile = self.profile()
+        window, composer, button = self.elements()
+        driver = uia3.Uia3Driver(min_elements=1)
+        captured = self.capture(driver, profile, window, "explicit-enter")
+
+        def enter_failed(_keys):
+            raise RuntimeError("Enter outcome unavailable")
+
+        composer.type_keys = enter_failed
+        with patch.object(driver, "find_window", return_value=(window, {"handle": 77})), \
+                patch.object(uia3.process_info, "image_path", return_value=profile["exe"]), \
+                patch.object(driver, "_set_foreground_window"), \
+                patch.object(driver, "_foreground_handle", return_value=77):
+            result = driver.deliver(profile, "body EVT-ABCDEFG", "EVT-ABCDEFG",
+                                    expected_surface=captured["surface"],
+                                    send_recipe=captured["recipe"])
+        self.assertEqual(result["status"], "send-action-uncertain")
+        self.assertEqual(result["reason"], "ENTER_SEND_FAILED")
+        evidence = result["send_action_evidence"]
+        self.assertEqual(evidence["state"], "UNCERTAIN")
+        self.assertNotIn("executed", evidence)
+        self.assertEqual(evidence["foreground"]["actual_hwnd"], 77)
+        self.assertEqual(button.clicks, 0)
+
+    def test_explicit_enter_refuses_a_non_foreground_target_without_pressing_enter(self):
+        profile = self.profile()
+        window, composer, button = self.elements()
+        composer.writable = False
+        composer._clipboard_text = "body EVT-ABCDEFG"
+        driver = uia3.Uia3Driver(min_elements=1)
+        captured = self.capture(driver, profile, window, "explicit-enter")
+        with patch.object(driver, "find_window", return_value=(window, {"handle": 77})), \
+                patch.object(uia3.process_info, "image_path", return_value=profile["exe"]), \
+                patch.object(driver, "_set_foreground_window"), \
+                patch.object(driver, "_foreground_handle", side_effect=[77, 999]), \
+                patch.object(driver, "_set_clipboard") as clipboard, \
+                patch.object(uia3.time, "sleep"):
+            result = driver.deliver(profile, "body EVT-ABCDEFG", "EVT-ABCDEFG",
+                                    expected_surface=captured["surface"],
+                                    send_recipe=captured["recipe"])
+        self.assertEqual(result["status"], "send-recipe-hold")
+        self.assertEqual(result["reason"], "FOREGROUND_WINDOW_NOT_PROVEN")
+        self.assertEqual(result["write_evidence"]["foreground"]["actual_hwnd"], 77)
+        self.assertEqual(result["send_action_evidence"]["foreground"]["actual_hwnd"], 999)
+        self.assertFalse(result["send_action_evidence"]["executed"])
+        self.assertIn("EVT-ABCDEFG", composer.value)
+        self.assertEqual(composer.keys, ["^a^v"])
+        clipboard.assert_called_once()
+        self.assertEqual(button.clicks, 0)
 
     def test_a_button_recipe_without_its_button_holds_before_any_typing(self):
         profile = self.profile()
