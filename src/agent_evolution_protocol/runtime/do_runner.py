@@ -197,9 +197,22 @@ def _looks_like_quota(error: str) -> bool:
     return any(marker in lowered for marker in _QUOTA_MARKERS)
 
 
-def build_prompt(goal: str, acceptance: str, takeover_from: str | None = None) -> str:
-    """The single message an attempt sends; the takeover note changes the cause."""
+def build_prompt(
+    goal: str,
+    acceptance: str,
+    takeover_from: str | None = None,
+    inbox_block: str = "",
+) -> str:
+    """The single message an attempt sends; the takeover note changes the cause.
+
+    ``inbox_block`` is the agent's unread mailbox, rendered by
+    :mod:`coordination.inbox_gate`.  It goes first: mail is a precondition of
+    the task, not a footnote, and the reply is verified for an ``ACK`` line per
+    injected letter.
+    """
     parts: list[str] = []
+    if inbox_block:
+        parts.append(inbox_block)
     if takeover_from:
         parts.append(
             f"（接管说明：前一次尝试由 {takeover_from} 执行但未通过，请你从头独立完成，"
@@ -256,6 +269,8 @@ def run_task(
     attempt_timeout: float = 180.0,
     max_attempts: int | None = None,
     adapter_factory: Callable[..., object] | None = None,
+    mailbox_roots: Sequence[str | Path] | None = None,
+    mailbox_agent: str | None = None,
 ) -> dict:
     """Run one task end to end and return a JSON-serialisable summary."""
     goal_text = str(goal or "").strip()
@@ -292,6 +307,27 @@ def run_task(
     workspace_path = Path(workspace)
     if not workspace_path.is_dir():
         raise ValueError(f"workspace {str(workspace_path)!r} is not a directory")
+
+    # -- mailbox gate: unread mail rides with the task and must be ACKed ----
+    mailbox_who: str | None = None
+    mailbox_root_list: list[Path] = []
+    if mailbox_roots and not mailbox_agent:
+        raise ValueError("--mailbox-root requires --mailbox-agent (which identity's mailbox to read)")
+    if mailbox_agent is not None:
+        from ..coordination import inbox_gate
+
+        mailbox_who = inbox_gate.normalize_agent(mailbox_agent)
+        mailbox_root_list = [Path(item) for item in (mailbox_roots or ())]
+        if not mailbox_root_list:
+            for candidate in (workspace_path / "coordination", workspace_path):
+                if inbox_gate.has_layout(candidate):
+                    mailbox_root_list = [candidate]
+                    break
+        if not mailbox_root_list:
+            raise ValueError(
+                f"mailbox agent {mailbox_who!r} was requested but no coordination root "
+                f"(messages/ or sessions/) was found under {workspace_path}; pass --mailbox-root"
+            )
 
     ledger = Ledger(workspace_path)
     with ledger:
@@ -525,10 +561,25 @@ def run_task(
 
                 attempt_id = f"{task}-a{index}"
                 message_id = f"{task}-m{index}"
+                inbox_items: list[dict] = []
+                inbox_block = ""
+                if mailbox_who:
+                    inbox_items = inbox_gate.collect_unread(mailbox_root_list, mailbox_who)
+                    if inbox_items:
+                        inbox_block = inbox_gate.render_block(
+                            inbox_items,
+                            agent=mailbox_who,
+                            mode="inline",
+                            root=mailbox_root_list[0],
+                            unreadable=len(
+                                inbox_gate.collect_unreadable(mailbox_root_list, mailbox_who)
+                            ),
+                        )
                 prompt = build_prompt(
                     goal_text,
                     acceptance_text,
                     takeover_from=previous["agent"] if previous else None,
+                    inbox_block=inbox_block,
                 )
                 adapter = adapters[name]
                 transport = str(getattr(adapter, "transport", "cli") or "cli")
@@ -633,10 +684,66 @@ def run_task(
                         },
                     )
 
+                mail_acked: list[str] = []
+                mail_missing: list[str] = []
+                mail_dispositions: dict[str, str] = {}
+                if inbox_items and receipt == "VISIBLE":
+                    mail_acked, mail_missing, mail_dispositions = inbox_gate.verify_reply(text, inbox_items)
+
                 passed = False
                 failures: list[str] = []
                 if receipt == "VISIBLE":
                     passed, failures = evaluate_criteria(text, parsed_criteria)
+                    if inbox_items:
+                        # receipts come from the reply, not from file presence
+                        for item in inbox_items:
+                            if item["id"] in mail_acked:
+                                inbox_gate.record_ack(
+                                    item["root"],
+                                    mailbox_who,
+                                    item["id"],
+                                    via="aep do",
+                                    task_id=task,
+                                    attempt_id=attempt_id,
+                                    reply_sha256=reply_sha,
+                                    disposition=mail_dispositions.get(item["id"], ""),
+                                    topic=item.get("topic") or None,
+                                )
+                        mail_verdict = "AGENT_ACK" if not mail_missing else "UNVERIFIED"
+                        mail_detail = (
+                            f"acked {len(mail_acked)}/{len(inbox_items)}: " + ", ".join(mail_acked)
+                            if not mail_missing
+                            else f"acked {len(mail_acked)}/{len(inbox_items)}; missing: "
+                                 + ", ".join(mail_missing)
+                        )
+                        ledger.append(
+                            "evidence.recorded",
+                            actor=actor,
+                            idem_key=f"task:{task}:evidence:{index}:mail",
+                            data={
+                                "evidence_id": f"{attempt_id}-mail",
+                                "attempt_id": attempt_id,
+                                "kind": "mail.ack",
+                                "sha256": reply_sha,
+                                "producer": f"verifier:{actor}",
+                                "verdict": mail_verdict,
+                                "detail": mail_detail,
+                            },
+                        )
+                        decide(
+                            f"mailbox-{attempt_id}",
+                            "mailbox",
+                            mailbox_who,
+                            "acked" if not mail_missing else "unacked",
+                            f"injected {len(inbox_items)} unread letter(s); acked "
+                            f"{len(mail_acked)}; missing {len(mail_missing)}",
+                            attempt_id,
+                        )
+                        if mail_missing:
+                            passed = False
+                            failures.append(
+                                "mailbox: unread mail not acknowledged: " + ", ".join(mail_missing)
+                            )
                     verdict = "VERIFIED" if passed else "UNVERIFIED"
                     acc_detail = (
                         "all criteria met: " + "; ".join(criteria_list)
@@ -702,6 +809,16 @@ def run_task(
                         ),
                         "text_chars": len(text),
                         "text_sha256": reply_sha,
+                        "mailbox": (
+                            {
+                                "agent": mailbox_who,
+                                "injected": [item["id"] for item in inbox_items],
+                                "acked": mail_acked,
+                                "missing": mail_missing,
+                            }
+                            if mailbox_who
+                            else None
+                        ),
                     }
                 )
 
@@ -842,6 +959,14 @@ def run_task(
             "attempts": attempts_summary,
             "events": final["last_seq"],
             "ledger": str(ledger.events_path),
+            "mailbox": (
+                {
+                    "agent": mailbox_who,
+                    "roots": [str(item) for item in mailbox_root_list],
+                }
+                if mailbox_who
+                else None
+            ),
             "diagnostics": final["diagnostics"],
             "exit_code": exit_code,
         }

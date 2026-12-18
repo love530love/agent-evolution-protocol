@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 
 from . import commander
+from . import inbox_gate
 from .battle_orders import _task_writer_lock
 
 EVENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
@@ -196,8 +197,16 @@ def dispatch_wake(root: Path, event_id: str, *, apply: bool = False,
             processing.parent.mkdir(parents=True, exist_ok=True)
             os.replace(path, processing)
             path = processing
+        inbox_injected: list[str] = []
         if order is None:
             text = event.get("deliver_text") or event["reason"]
+            # Unread mail rides with the wake: the receiver sees its mailbox in
+            # the very message that asks it to work (desktop rendering keeps
+            # raw ids out so dispatch_gate still counts one event id).
+            text, inbox_items = inbox_gate.inject_into_text(
+                text, roots=[root], agent=event["to"], mode="desktop",
+                exclude_ids={str(event.get("id") or "")})
+            inbox_injected = [item["id"] for item in inbox_items]
             token = f"[{commander.ACK_TOKEN}:{result['event_id']}]"
             if token not in text:
                 text = f"{text.rstrip()}\n\n请在本会话回复 {token}，并给出结果与证据。"
@@ -206,6 +215,7 @@ def dispatch_wake(root: Path, event_id: str, *, apply: bool = False,
                 text=text, event_id=result["event_id"], allow_launch=False,
                 priority=event.get("priority", "normal"),
                 source_wake={"id": event_id, "sha256": _fingerprint(event), "coord_root": str(root)})
+        result["inbox_injected"] = inbox_injected
         result["order_id"] = order["id"]
         if order["state"] == "DEPOSITED":
             result["dispatch_attempted"] = True

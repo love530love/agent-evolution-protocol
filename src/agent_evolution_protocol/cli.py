@@ -811,6 +811,67 @@ def coord_triage(args: argparse.Namespace) -> None:
                       ensure_ascii=False, indent=2))
 
 
+def coord_inbox(args: argparse.Namespace) -> int:
+    """Read one agent's unread mail in full across roots; ``--ack`` writes receipts.
+
+    The command a dispatched agent is told to run before starting work: it
+    prints every unread letter in full and, with ``--ack``, writes
+    ``acks/<agent>/<id>.json`` for the letters it just showed.  ``--check``
+    turns a non-empty mailbox (or an unreadable letter) into exit code 3 so a
+    script can refuse to start while mail is waiting.
+    """
+    from agent_evolution_protocol.coordination import inbox_gate
+
+    who = valid_agent(args.agent)
+    roots = [Path(item).resolve() for item in (args.root or [])] or [coord_root(args)]
+    for root in roots:
+        if not has_coordination_layout(root):
+            raise ProtocolError(f"{root} is not a coordination root: no messages/ or sessions/ directory")
+    items = inbox_gate.collect_unread(roots, who)
+    unreadable = inbox_gate.collect_unreadable(roots, who)
+    wanted = [str(item) for item in (args.id or [])]
+    for message_id in wanted:
+        if not inbox_gate.is_stamp_id(message_id):
+            raise ProtocolError(f"invalid message ID: {message_id!r}")
+    if wanted:
+        selected = set(wanted)
+        known = {item["id"] for item in items}
+        for message_id in wanted:
+            if message_id in known:
+                continue
+            already = any((root / "acks" / who / f"{message_id}.json").is_file() for root in roots)
+            if not already:
+                raise ProtocolError(f"message {message_id} is not unread for {who}")
+        items = [item for item in items if item["id"] in selected]
+    acked: list[dict] = []
+    if args.ack:
+        for item in items:
+            result = inbox_gate.record_ack(
+                item["root"], who, item["id"], via="coord-inbox --ack",
+                disposition=args.disposition or "", topic=item["topic"],
+            )
+            acked.append({"id": item["id"], "root": item["root"],
+                          "written": result["written"], "path": result["path"]})
+        remaining = len(inbox_gate.collect_unread(roots, who))
+    else:
+        remaining = len(items)
+    clean = remaining == 0 and not unreadable
+    print(json.dumps({
+        "schema": inbox_gate.SCHEMA,
+        "agent": who,
+        "roots": [str(root) for root in roots],
+        "unread_count": len(items),
+        "unread": items,
+        "unreadable": unreadable,
+        "acked": acked,
+        "remaining": remaining,
+        "clean": clean,
+    }, ensure_ascii=False, indent=2))
+    if args.check and not clean:
+        return 3
+    return 0
+
+
 def coord_send(args: argparse.Namespace) -> None:
     root = coord_root(args)
     sender, receiver = valid_agent(args.sender), valid_agent(args.to)
@@ -824,8 +885,17 @@ def coord_send(args: argparse.Namespace) -> None:
     atomic_write_json(coord_file(root, "messages", receiver, f"{mid}.json"), msg)
     dispatch_now = (getattr(args, "dispatch", False) or args.kind == "warning") and not getattr(args, "mailbox_only", False)
     if dispatch_now:
+        # Unread mail rides with the dispatched instruction: the receiver sees
+        # its mailbox in the message that asks it to work, not only in a file
+        # it would have to remember to open.  The just-sent message is excluded
+        # (it is the instruction itself) and the block is rendered for desktop
+        # dispatch so dispatch_gate still counts exactly one event id.
+        from agent_evolution_protocol.coordination import inbox_gate
+
+        dispatch_text, inbox_items = inbox_gate.inject_into_text(
+            text, roots=[root], agent=receiver, mode="desktop", exclude_ids={mid})
         order = commander.submit_order(
-            root, target=receiver, task=args.topic, text=text, sender=sender,
+            root, target=receiver, task=args.topic, text=dispatch_text, sender=sender,
             priority="urgent" if args.kind == "warning" else "normal",
             event_id=mid, allow_launch=bool(getattr(args, "allow_launch", False)),
         )
@@ -844,6 +914,8 @@ def coord_send(args: argparse.Namespace) -> None:
             "state": receipt["state"],
             "note": "AGENT_ACK still requires a reply from the target in the anchored session",
         }
+        if inbox_items:
+            msg["desktop_delivery"]["inbox_injected"] = [item["id"] for item in inbox_items]
         atomic_write_json(coord_file(root, "messages", receiver, f"{mid}.json"), msg)
     print(json.dumps(msg, ensure_ascii=False, indent=2))
 
@@ -2627,6 +2699,7 @@ First reply template:
 Operating rules:
 
 - If the human phrase includes takeover/review/wake/upload/status, run `aep route --agent <your_agent_name> --intent "<human phrase>" --markdown` first.
+- Before starting any task, drain your mailbox: `aep --coord-root {powershell_literal(str(coord))} coord-inbox --agent <your_agent_name> --ack` (add `--check` to fail with exit 3 while mail is unread). Unread letters are also injected into dispatched prompts; a task reply that does not ACK them does not verify.
 - Ordinary messages do not wake models.
 - Read digest/status before acting on old wake requests.
 - Claim before writes.
@@ -4696,6 +4769,8 @@ def run_do(args: argparse.Namespace) -> int:
             actor=args.actor,
             attempt_timeout=args.attempt_timeout,
             max_attempts=args.max_attempts,
+            mailbox_roots=list(getattr(args, "mailbox_root", None) or []),
+            mailbox_agent=getattr(args, "mailbox_agent", None),
         )
     except ValueError as exc:
         print(f"aep do: {exc}", file=sys.stderr)
@@ -4762,6 +4837,17 @@ def build_parser() -> argparse.ArgumentParser:
     triage = commands.add_parser("coord-triage", help="read-only: one agent's unread mail, unreadable files and stale tasks merged across every coordination root")
     triage.add_argument("--agent", required=True); triage.add_argument("--root", type=Path, action="append", help="a coordination root; repeat for each root (default: the configured --coord-root)"); triage.add_argument("--limit", type=int, default=5)
     triage.set_defaults(func=coord_triage)
+    inbox = commands.add_parser(
+        "coord-inbox",
+        help="read one agent's unread mail in full across roots; --ack writes receipts, --check exits 3 when not clean",
+        description="Read one agent's unread mail in full across coordination roots; --ack writes the read receipts.")
+    inbox.add_argument("--agent", required=True)
+    inbox.add_argument("--root", type=Path, action="append", help="a coordination root; repeat for each root (default: the configured --coord-root)")
+    inbox.add_argument("--id", action="append", help="only this message id (repeatable)")
+    inbox.add_argument("--ack", action="store_true", help="write acks/<agent>/<id>.json for the letters shown")
+    inbox.add_argument("--disposition", default="", help="one-line disposition stored in the receipt written by --ack")
+    inbox.add_argument("--check", action="store_true", help="exit 3 when unread or unreadable mail remains")
+    inbox.set_defaults(func=coord_inbox)
     send = commands.add_parser("coord-send")
     send.add_argument("--from", dest="sender", required=True); send.add_argument("--to", required=True); send.add_argument("--topic", required=True); send.add_argument("--kind", choices=MESSAGE_KINDS, required=True)
     body = send.add_mutually_exclusive_group(required=True); body.add_argument("--text"); body.add_argument("--text-file")
@@ -5430,6 +5516,12 @@ def build_parser() -> argparse.ArgumentParser:
     do_cmd.add_argument("--attempt-timeout", type=float, default=180.0,
                         help="per-attempt timeout in seconds (also capped by the remaining budget)")
     do_cmd.add_argument("--max-attempts", type=int, help="cap on attempts (default: number of candidate agents)")
+    do_cmd.add_argument("--mailbox-root", action="append", default=[], type=Path,
+                        help="coordination root whose messages/<agent>/ holds unread letters (repeatable; "
+                             "default: <workspace>/coordination when it exists)")
+    do_cmd.add_argument("--mailbox-agent",
+                        help="mailbox identity of the executing agent, e.g. qoder; unread letters are "
+                             "injected into the prompt and must be ACKed in the reply or the task is not verified")
     do_cmd.set_defaults(func=run_do)
 
     rt_status = commands.add_parser(

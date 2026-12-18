@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 81,
+    "mutating": 82,
     "read-only": 28
   },
   "commands": [
@@ -3803,6 +3803,72 @@
     {
       "arguments": [
         {
+          "dest": "agent",
+          "flags": [
+            "--agent"
+          ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "root",
+          "flags": [
+            "--root"
+          ],
+          "help": "a coordination root; repeat for each root (default: the configured --coord-root)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "id",
+          "flags": [
+            "--id"
+          ],
+          "help": "only this message id (repeatable)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "ack",
+          "flags": [
+            "--ack"
+          ],
+          "help": "write acks/<agent>/<id>.json for the letters shown",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "disposition",
+          "flags": [
+            "--disposition"
+          ],
+          "help": "one-line disposition stored in the receipt written by --ack",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "check",
+          "flags": [
+            "--check"
+          ],
+          "help": "exit 3 when unread or unreadable mail remains",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-inbox",
+      "purpose": "Read one agent's unread mail in full across coordination roots; --ack writes the read receipts.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
           "dest": "root",
           "flags": [
             "--root"
@@ -6985,6 +7051,25 @@
           "help": "cap on attempts (default: number of candidate agents)",
           "kind": "option",
           "required": false
+        },
+        {
+          "default": [],
+          "dest": "mailbox_root",
+          "flags": [
+            "--mailbox-root"
+          ],
+          "help": "coordination root whose messages/<agent>/ holds unread letters (repeatable; default: <workspace>/coordination when it exists)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "mailbox_agent",
+          "flags": [
+            "--mailbox-agent"
+          ],
+          "help": "mailbox identity of the executing agent, e.g. qoder; unread letters are injected into the prompt and must be ACKed in the reply or the task is not verified",
+          "kind": "option",
+          "required": false
         }
       ],
       "documented": true,
@@ -8043,9 +8128,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 125,
-  "digest": "sha256:89382989048b6ba2c5c928690b9370a227abe0edfda9a781a6219aa0f1945082",
-  "documented": 63,
+  "count": 126,
+  "digest": "sha256:6e0c7020858751ba469fe8f4a9b6e31bc8cd8993cecf023b255631c019913fa0",
+  "documented": 64,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {
