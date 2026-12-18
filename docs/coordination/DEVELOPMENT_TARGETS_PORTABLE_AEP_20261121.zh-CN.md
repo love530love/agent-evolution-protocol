@@ -90,6 +90,7 @@ aep portable-demo --output "./AEP 演练"
 | 终端确认前清空 typeahead | Freefall | 读 `y` 前先 flush 输入缓冲，flush 失败就拒答 | AEP 终端确认（如 `coord-improvement advance`）待补 |
 | hook 拦大输出 + 本地 SQLite FTS5 按需取回 | context-mode | 降 AEP 会话的 token 成本；hooks fail open、不阻塞宿主 | 开发期试用（许可 NOASSERTION，Gateway 付费） |
 | 多平台 IM 适配（WeChat / QQ / 飞书 / 钉钉 / Telegram） | LangBot | 群聊通道 | 观察，不引运行时 |
+| 厂商 CLI 会话原语适配层（`list_sessions` / `resume` / `send`） | 本机实测（2026-12-18） | 用 CLI 的 `--list`+`--resume <id>` 做会话定位与派工，绕开 UIA/OCR | qodercli / copilot 端到端已通；codex / codebuddy / claude 有环境卡点；详见 `VENDOR_CLI_SESSION_PRIMITIVES_20261218.zh-CN.md` |
 
 补充两条已被本轮实测推翻/修正的旧记录：
 
