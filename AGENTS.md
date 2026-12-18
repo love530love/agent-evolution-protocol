@@ -6,6 +6,8 @@
 
 - 总体系为“红皇后—鲶鱼—创造性破坏”，先按 `docs/SYSTEM_OVERVIEW.zh-CN.md` 理解工作流与能力状态。复杂任务可用 `coord-reasoning create|status` 冻结任务契约；其中的授权与预算是声明，执行仍检查现有权限、租约与验收。
 
+- 北极星与无人值守需求见 `docs/coordination/NORTH_STAR_UNATTENDED_MULTI_VENDOR_20261218.zh-CN.md`（R1–R10）：跨厂商 CLI 优先、额度耗尽自动补位、只认证据不认自报、独立首答与判别实验反从众、默认允许多开 subagent、接管须 fencing 旧执行者。派工与复核按此执行；不确定状态（`UNKNOWN`/未查成/`unverifiable`）显式入账，不得当失败吞掉。
+
 - 自治角色、干预及积分从 `docs/coordination/EXPERT_EVOLUTION_REVIEW_20261015.md` 接入：先发现角色契约，贡献须独立裁定后计入 AP/RP；身份声明不是认证，评审完成不直接授权上传。
 
 - 派工默认允许客户端在本会话内多开 subagent 并行执行，无需逐次申请（派工单写明单线程时除外）；subagent 不持有 AEP 身份，不得 claim、签 ACK 或对外发消息，主会话复核全部产物并负全责。发单方按客户端实际能力倾向分配任务，同题竞争须在派工单写明裁决与汇总规则。
