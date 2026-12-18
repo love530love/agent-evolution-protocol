@@ -66,6 +66,10 @@
 - 模型：`mai-code-2-flash`。
 - 列表：`copilot sessions` 只有 `import` 子命令；`--resume` 不带值是交互 picker；磁盘 `~/.copilot/session-state/<uuid>/` 与 `~/.copilot/session-store.db`。
 - `--session-id <id>` 可指定新会话 id 或按 id 恢复。
+- **两个脱敏陷阱**（2026-12-18 接入 `CopilotAdapter` 时实测定位）：
+  - `result` 事件的 `sessionId` 是 CLI **自己脱敏过的**（1 个字符换成 `******`，36 位 UUID 变 41 字符，如 `fec389******8-58e0-...`）。拿它去 `--resume`：`resume-auto-cd` 把它当路径组件 → `os error 123`（`*` 非法文件名字符），随后报 `No session, task, or name matched '<id>'`；日志 `~/.copilot/logs/process-*.log` 第 2 行就是这个 WARNING。真实 id 只认 `session.start.data.sessionId`（与 `session-state/<uuid>/` 目录名一致）。
+  - stdout 流里 token 样式的文本会被换成 `******`（`QINGJIAO-7319` → `QINGJIAO-73******9`），但落盘的 `events.jsonl` 是原文。回执文本要保真，应在含 `******` 时回读会话文件，逐段匹配后才采信。
+  - 排查提示：会话建好立刻可 resume（实测间隔 0.7s 也成功），此前「要等一会儿」的假象来自用脱敏 id 轮询永远查不到。
 
 ## 2. qodercli `--remote-session` 桥：实测不通
 
@@ -127,6 +131,7 @@ send(agent, session_id, text) -> {accepted, transport}   # CLI queue / UI 键入
   - `codebuddy` 的 `-r` 按 cwd 分库，换目录就 `No conversation found`。
   - `claude` 每次 stderr 3 条证书警告；且受 `~/.claude/settings.json` 的本地端点支配。
   - `qodercli` 有 3 个 MCP server 因 `streamableHttp` 拼写被跳过。
+  - `copilot` 的 `result.sessionId` 是脱敏串（`******`），不能当会话身份回填；stdout 里的 token 样式文本同样被脱敏，原文只在落盘 `events.jsonl`。
 
 ### 3.5 本机其它 agent 的普查（看模式能否泛化）
 
