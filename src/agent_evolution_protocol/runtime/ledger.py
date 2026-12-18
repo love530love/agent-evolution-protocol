@@ -653,13 +653,6 @@ class _Reducer:
             if attempt is None:
                 self._diag(seq, "UNKNOWN_REFERENCE", f"attempt {attempt_id!r} not found")
                 return
-            if attempt["outcome"] is not None:
-                self._diag(
-                    seq,
-                    "ALREADY_ENDED",
-                    f"attempt {attempt_id!r} already ended with {attempt['outcome']}",
-                )
-                return
             if attempt["fenced"]:
                 self._diag(seq, "FENCED_WRITE", f"attempt {attempt_id!r} is fenced by a newer token")
                 return
@@ -668,6 +661,13 @@ class _Reducer:
                     seq,
                     "FENCING_TOKEN_MISMATCH",
                     f"attempt {attempt_id!r} token {data['fencing_token']} != {attempt['fencing_token']}",
+                )
+                return
+            if attempt["outcome"] is not None:
+                self._diag(
+                    seq,
+                    "ALREADY_ENDED",
+                    f"attempt {attempt_id!r} already ended with {attempt['outcome']}",
                 )
                 return
             attempt["outcome"] = data["outcome"]
@@ -1313,9 +1313,11 @@ class Ledger:
             attempt = projection.attempts.get(data["attempt_id"])
             if attempt is None:
                 raise InvariantError(f"unknown attempt {data['attempt_id']!r}")
+            # Fencing first: a stale executor's late write must be diagnosed as
+            # fenced even when the attempt already ended (a newer token took over).
+            self._ensure_not_fenced(attempt, data.get("fencing_token"))
             if attempt["outcome"] is not None:
                 raise TransitionError(f"attempt {attempt['id']!r} already ended with {attempt['outcome']}")
-            self._ensure_not_fenced(attempt, data.get("fencing_token"))
 
         elif event_type == "message.queued":
             if data["message_id"] in projection.messages:
