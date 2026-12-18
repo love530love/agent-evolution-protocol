@@ -58,6 +58,8 @@ READ_ONLY_COMMANDS = frozenset({
     # is built around having no kill verb, so a ``mutating`` label on it would
     # be wrong in the direction that costs nothing but misleads a reader.
     "coord-dispatch-depth", "coord-target-cooldown", "coord-proc-census",
+    # runtime slice 0: prints the ledger projection, never appends
+    "runtime-status",
 })
 
 #: Commands whose effect leaves this machine or destroys local state, so no

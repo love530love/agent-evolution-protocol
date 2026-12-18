@@ -1,8 +1,8 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 80,
-    "read-only": 27
+    "mutating": 81,
+    "read-only": 28
   },
   "commands": [
     {
@@ -3362,6 +3362,104 @@
       "name": "coord-dispatch-depth",
       "purpose": "Report how far an agent sits from a human, and whether it may dispatch.",
       "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
+          "default": "",
+          "dest": "action",
+          "flags": [],
+          "help": "the action name; omit with --list to see them all",
+          "kind": "positional",
+          "nargs": "?",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "list_actions",
+          "flags": [
+            "--list"
+          ],
+          "help": "print the catalogue instead of running anything",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "to",
+          "flags": [
+            "--to"
+          ],
+          "help": "target agent, for delivery actions",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "limit",
+          "flags": [
+            "--limit"
+          ],
+          "help": "stop after this many processes (census)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "cwd",
+          "flags": [
+            "--cwd"
+          ],
+          "help": "session working directory (acp-handshake)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 20.0,
+          "dest": "timeout",
+          "flags": [
+            "--timeout"
+          ],
+          "help": "seconds to wait for each response (acp-handshake)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "apply",
+          "flags": [
+            "--apply"
+          ],
+          "help": "confirm an action registered as needing it",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "brief",
+          "flags": [
+            "--brief"
+          ],
+          "help": "print the one-line summary instead of the envelope",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "dest": "cmd",
+          "flags": [
+            "--cmd"
+          ],
+          "help": "the command to probe, for acp-handshake: --cmd opencode acp",
+          "kind": "option",
+          "nargs": "+",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-do",
+      "purpose": "Run one catalogued action and print its envelope.",
+      "risk": "mutating"
     },
     {
       "arguments": [
@@ -6793,99 +6891,105 @@
     {
       "arguments": [
         {
-          "default": "",
-          "dest": "action",
-          "flags": [],
-          "help": "the action name; omit with --list to see them all",
-          "kind": "positional",
-          "nargs": "?",
-          "required": false
-        },
-        {
-          "default": false,
-          "dest": "list_actions",
+          "dest": "goal",
           "flags": [
-            "--list"
+            "--goal"
           ],
-          "help": "print the catalogue instead of running anything",
-          "kind": "flag",
-          "nargs": 0,
-          "required": false
-        },
-        {
-          "default": "",
-          "dest": "to",
-          "flags": [
-            "--to"
-          ],
-          "help": "target agent, for delivery actions",
+          "help": "what the agent must accomplish",
           "kind": "option",
-          "required": false
+          "required": true
         },
         {
-          "dest": "limit",
+          "dest": "acceptance",
           "flags": [
-            "--limit"
+            "--acceptance"
           ],
-          "help": "stop after this many processes (census)",
+          "help": "acceptance statement recorded in the ledger",
           "kind": "option",
-          "required": false
+          "required": true
         },
         {
-          "dest": "cwd",
+          "dest": "agents",
           "flags": [
-            "--cwd"
+            "--agents"
           ],
-          "help": "session working directory (acp-handshake)",
-          "kind": "option",
-          "required": false
-        },
-        {
-          "default": 20.0,
-          "dest": "timeout",
-          "flags": [
-            "--timeout"
-          ],
-          "help": "seconds to wait for each response (acp-handshake)",
-          "kind": "option",
-          "required": false
-        },
-        {
-          "default": false,
-          "dest": "apply",
-          "flags": [
-            "--apply"
-          ],
-          "help": "confirm an action registered as needing it",
-          "kind": "flag",
-          "nargs": 0,
-          "required": false
-        },
-        {
-          "default": false,
-          "dest": "brief",
-          "flags": [
-            "--brief"
-          ],
-          "help": "print the one-line summary instead of the envelope",
-          "kind": "flag",
-          "nargs": 0,
-          "required": false
-        },
-        {
-          "dest": "cmd",
-          "flags": [
-            "--cmd"
-          ],
-          "help": "the command to probe, for acp-handshake: --cmd opencode acp",
+          "help": "candidate agents in preference order, e.g. --agents qodercli,copilot",
           "kind": "option",
           "nargs": "+",
+          "required": true
+        },
+        {
+          "default": "20m",
+          "dest": "budget",
+          "flags": [
+            "--budget"
+          ],
+          "help": "wall clock budget, e.g. 90s, 20m, 1h",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": ".",
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "help": "working directory for the agent and root of runtime/events.jsonl",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": [],
+          "dest": "criteria",
+          "flags": [
+            "--criteria"
+          ],
+          "help": "repeatable machine check: contains:<text> | not_contains:<text> | regex:<pattern> | min_chars:<n> | min_lines:<n> | nonempty | not_refusal",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "task_id",
+          "flags": [
+            "--task-id"
+          ],
+          "help": "explicit task id (default: T-<8 chars of a ULID>); reuse to resume",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "workbuddyai",
+          "dest": "actor",
+          "flags": [
+            "--actor"
+          ],
+          "help": "actor recorded on every ledger event",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 180.0,
+          "dest": "attempt_timeout",
+          "flags": [
+            "--attempt-timeout"
+          ],
+          "help": "per-attempt timeout in seconds (also capped by the remaining budget)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "max_attempts",
+          "flags": [
+            "--max-attempts"
+          ],
+          "help": "cap on attempts (default: number of candidate agents)",
+          "kind": "option",
           "required": false
         }
       ],
       "documented": true,
       "name": "do",
-      "purpose": "Run one catalogued action and print its envelope.",
+      "purpose": "Dispatch one small task to CLI agents through the runtime ledger (<workspace>/runtime/events.",
       "risk": "mutating"
     },
     {
@@ -7829,6 +7933,23 @@
     {
       "arguments": [
         {
+          "default": ".",
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "runtime-status",
+      "purpose": "Print tasks, attempts, evidence, quota and diagnostics from <workspace>/runtime/events.",
+      "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
           "dest": "round_id",
           "flags": [
             "--round-id"
@@ -7922,9 +8043,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 123,
-  "digest": "sha256:89c11909a482431c4f4913768a3337b144055f255616bed8385647f7412dfb95",
-  "documented": 61,
+  "count": 125,
+  "digest": "sha256:89382989048b6ba2c5c928690b9370a227abe0edfda9a781a6219aa0f1945082",
+  "documented": 63,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

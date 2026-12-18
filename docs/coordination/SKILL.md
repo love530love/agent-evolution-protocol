@@ -4,10 +4,10 @@
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**123**
-- 风险分布：read-only 27、mutating 80、irreversible 16
-- 用途已记录：**61** / 123（未记录 62，只允许减少）
-- 清单摘要：`sha256:89c11909a482431c4f4913768a3337b144055f255616bed8385647f7412dfb95`
+- 命令总数：**125**
+- 风险分布：read-only 28、mutating 81、irreversible 16
+- 用途已记录：**63** / 125（未记录 62，只允许减少）
+- 清单摘要：`sha256:89382989048b6ba2c5c928690b9370a227abe0edfda9a781a6219aa0f1945082`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -25,7 +25,7 @@
 | `chat-dispatch` | mutating | `--event --workspace-id --task --target` | Queue a journal directive for explicit agents. |
 | `commit` | irreversible | `--round-id --card` | *未记录* |
 | `decide` | mutating | `--round-id --actor --file` | *未记录* |
-| `do` | mutating | `—` | Run one catalogued action and print its envelope. |
+| `do` | mutating | `--goal --acceptance --agents` | Dispatch one small task to CLI agents through the runtime ledger (<workspace>/runtime/events. |
 | `doctor` | read-only | `—` | *未记录* |
 | `hold` | mutating | `--round-id --actor --reason` | *未记录* |
 | `init` | mutating | `--round-id --task --leader --cells --budget` | *未记录* |
@@ -36,6 +36,7 @@
 | `resume` | mutating | `--round-id --actor --reason` | *未记录* |
 | `reveal` | read-only | `--round-id --card` | *未记录* |
 | `route` | mutating | `--agent --intent` | *未记录* |
+| `runtime-status` | read-only | `—` | Print tasks, attempts, evidence, quota and diagnostics from <workspace>/runtime/events. |
 | `status` | read-only | `--round-id` | *未记录* |
 | `threat` | mutating | `--round-id --actor --file` | *未记录* |
 | `workspace-init` | mutating | `—` | *未记录* |
@@ -89,6 +90,7 @@
 | `coord-digest` | read-only | `--agent` | *未记录* |
 | `coord-dispatch` | mutating | `—` | Preview and gate queued orders without touching the desktop. |
 | `coord-dispatch-depth` | read-only | `--agent` | Report how far an agent sits from a human, and whether it may dispatch. |
+| `coord-do` | mutating | `—` | Run one catalogued action and print its envelope. |
 | `coord-evolution` | mutating | `ACTION` | *未记录* |
 | `coord-governance` | mutating | `ACTION` | *未记录* |
 | `coord-guided-retry` | mutating | `--attempted-action --error` | *未记录* |
