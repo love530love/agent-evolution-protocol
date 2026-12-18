@@ -22,6 +22,13 @@ from .ledger import (
     new_ulid,
     validate_envelope,
 )
+from .do_runner import (
+    build_prompt,
+    evaluate_criteria,
+    parse_criteria,
+    parse_duration,
+    run_task,
+)
 
 __all__ = [
     "EVENT_VERSION",
@@ -41,4 +48,9 @@ __all__ = [
     "new_ulid",
     "validate_envelope",
     "auto_retry_allowed",
+    "run_task",
+    "build_prompt",
+    "parse_criteria",
+    "parse_duration",
+    "evaluate_criteria",
 ]

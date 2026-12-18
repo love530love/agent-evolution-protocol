@@ -22,12 +22,13 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Mapping, Protocol, Sequence
 
 from ..runtime.ledger import RECEIPTS  # re-exported for adapters
 
 __all__ = [
     "AdapterError",
+    "AgentAdapter",
     "ProcessResult",
     "RECEIPTS",
     "run_process",
@@ -46,6 +47,42 @@ _JS_ENTRY_RE = re.compile(r'"%(?:dp0%|~dp0)\\([^"]+\.(?:js|mjs|cjs))"', re.IGNOR
 
 class AdapterError(RuntimeError):
     """An adapter could not complete a transport-level operation."""
+
+
+class AgentAdapter(Protocol):
+    """The five-verb contract every transport adapter satisfies.
+
+    Typing only: adapters are duck-typed at runtime, but the orchestrator and
+    future ``mcp`` / ``acp`` / ``desktop`` rungs must keep the same shape so a
+    new transport never forces a change in ``runtime/``.
+    """
+
+    name: str
+    transport: str
+
+    def probe(self, *, timeout: float = 20.0) -> dict: ...
+
+    def list_sessions(self, cwd: str | os.PathLike | None = None) -> list[dict]: ...
+
+    def resume(
+        self,
+        session_id: str | None,
+        prompt: str,
+        cwd: str | os.PathLike | None = None,
+        timeout: float = 180.0,
+    ) -> dict: ...
+
+    def send(
+        self,
+        session_id: str,
+        text: str,
+        cwd: str | os.PathLike | None = None,
+        timeout: float = 180.0,
+    ) -> dict: ...
+
+    def read(self, session_id: str) -> dict: ...
+
+    def observe(self, session_id: str | None, cwd: str | os.PathLike | None = None) -> dict: ...
 
 
 @dataclass(frozen=True)

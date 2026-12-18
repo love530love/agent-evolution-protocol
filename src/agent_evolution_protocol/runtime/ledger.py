@@ -308,6 +308,9 @@ _SCHEMAS: dict[str, dict[str, tuple[bool, Callable]]] = {
         "acceptance": (True, _v_str),
         "budget": (True, _v_budget),
         "agents": (False, _v_str_list),
+        # optional (v1 stays v1): the machine-checkable acceptance criteria,
+        # so a recovering driver can rebuild the policy from the log alone.
+        "criteria": (False, _v_str_list),
     },
     "task.state": {
         "task_id": (True, _v_str),
@@ -564,6 +567,7 @@ class _Reducer:
                 "acceptance": data["acceptance"],
                 "budget": dict(data["budget"]),
                 "agents": list(data["agents"]) if "agents" in data else None,
+                "criteria": list(data["criteria"]) if "criteria" in data else None,
                 "state": "pending",
                 "reason": None,
                 "last_attempt_id": None,

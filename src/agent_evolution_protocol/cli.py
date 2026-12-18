@@ -4680,6 +4680,43 @@ def portable_demo(args: argparse.Namespace) -> None:
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def run_do(args: argparse.Namespace) -> int:
+    """``aep do``: dispatch one task through the runtime ledger."""
+    from agent_evolution_protocol.runtime.do_runner import run_task
+
+    try:
+        summary = run_task(
+            args.workspace,
+            goal=args.goal,
+            acceptance=args.acceptance,
+            agents=list(args.agents or []),
+            budget=args.budget,
+            criteria=list(args.criteria or []),
+            task_id=args.task_id,
+            actor=args.actor,
+            attempt_timeout=args.attempt_timeout,
+            max_attempts=args.max_attempts,
+        )
+    except ValueError as exc:
+        print(f"aep do: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return int(summary.get("exit_code", 1))
+
+
+def run_runtime_status(args: argparse.Namespace) -> int:
+    """``aep runtime-status``: read-only projection of a workspace ledger."""
+    from agent_evolution_protocol.runtime.do_runner import runtime_status
+
+    try:
+        report = runtime_status(args.workspace)
+    except (OSError, ValueError) as exc:
+        print(f"aep runtime-status: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -5173,8 +5210,10 @@ def build_parser() -> argparse.ArgumentParser:
     dprompt.add_argument("--strict", action="store_true",
                          help="exit 1 unless the agent produced its own text")
     dprompt.set_defaults(func=coord_acp_prompt)
+    # codebuddy's generic action envelope (coord_do) keeps its coord-* name so
+    # the frozen slice-0 `aep do --goal ...` vertical slice can own `do`.
     ddo = commands.add_parser(
-        "do",
+        "coord-do",
         help="one verb, one envelope: what happened, what proves it, what was not checked")
     ddo.add_argument("action", nargs="?", default="",
                      help="the action name; omit with --list to see them all")
@@ -5363,6 +5402,43 @@ def build_parser() -> argparse.ArgumentParser:
                      help="how long a hold may wait before a person is alerted (0 disables)")
     fed.add_argument("--federation-root", type=Path, default=Path(".agent-evolution"))
     fed.set_defaults(func=federate)
+
+    # slice 0 D8-D10: `aep do` (run_do / run_runtime_status are defined above;
+    # the earlier WIP-PARKED comment was removed now that run_do has landed).
+    do_cmd = commands.add_parser(
+        "do",
+        help="unattended vertical slice: goal -> ledger -> CLI agent -> verify",
+        description=(
+            "Dispatch one small task to CLI agents through the runtime ledger "
+            "(<workspace>/runtime/events.jsonl). Exit codes: 0 verified, 1 failed, "
+            "2 invalid arguments, 3 blocked (needs a person). Re-running with the "
+            "same --task-id resumes a non-terminal task (takeover after a lost driver)."
+        ),
+    )
+    do_cmd.add_argument("--goal", required=True, help="what the agent must accomplish")
+    do_cmd.add_argument("--acceptance", required=True, help="acceptance statement recorded in the ledger")
+    do_cmd.add_argument("--agents", nargs="+", required=True,
+                        help="candidate agents in preference order, e.g. --agents qodercli,copilot")
+    do_cmd.add_argument("--budget", default="20m", help="wall clock budget, e.g. 90s, 20m, 1h")
+    do_cmd.add_argument("--workspace", type=Path, default=Path("."),
+                        help="working directory for the agent and root of runtime/events.jsonl")
+    do_cmd.add_argument("--criteria", action="append", default=[],
+                        help="repeatable machine check: contains:<text> | not_contains:<text> | "
+                             "regex:<pattern> | min_chars:<n> | min_lines:<n> | nonempty | not_refusal")
+    do_cmd.add_argument("--task-id", help="explicit task id (default: T-<8 chars of a ULID>); reuse to resume")
+    do_cmd.add_argument("--actor", default="workbuddyai", help="actor recorded on every ledger event")
+    do_cmd.add_argument("--attempt-timeout", type=float, default=180.0,
+                        help="per-attempt timeout in seconds (also capped by the remaining budget)")
+    do_cmd.add_argument("--max-attempts", type=int, help="cap on attempts (default: number of candidate agents)")
+    do_cmd.set_defaults(func=run_do)
+
+    rt_status = commands.add_parser(
+        "runtime-status",
+        help="read-only: print the runtime ledger projection for a workspace",
+        description="Print tasks, attempts, evidence, quota and diagnostics from <workspace>/runtime/events.jsonl.",
+    )
+    rt_status.add_argument("--workspace", type=Path, default=Path("."))
+    rt_status.set_defaults(func=run_runtime_status)
 
     from agent_evolution_protocol.coalition import cli as coalition_cli
     coalition_cli.register_presence(commands)
