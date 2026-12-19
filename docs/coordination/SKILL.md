@@ -9,10 +9,10 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**137**
-- 风险分布：read-only 30、mutating 91、irreversible 16
-- 用途已记录：**82** / 137（未记录 55，只允许减少）
-- 清单摘要：`sha256:af489e52b484da1a49bdd366cdb97daef985158dbce9f554efdd6f49261e7792`
+- 命令总数：**139**
+- 风险分布：read-only 30、mutating 93、irreversible 16
+- 用途已记录：**95** / 139（未记录 44，只允许减少）
+- 清单摘要：`sha256:ad3090a3becc2ce945f3be3e0e9d926eb27e6fa0d50e4aa013d52dd1a77b057f`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -34,17 +34,17 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `doctor` | read-only | `—` | Check required coordination directories, sessions and runtime prerequisites. |
 | `hold` | mutating | `--round-id --actor --reason` | *未记录* |
 | `init` | mutating | `--round-id --task --leader --cells --budget` | *未记录* |
-| `inspect` | read-only | `—` | *未记录* |
-| `join` | mutating | `--agent` | *未记录* |
+| `inspect` | read-only | `—` | Read-only system inspection: sessions, unread mail, wake queue, stale wake requests and recent kernel checkpoints. |
+| `join` | mutating | `--agent` | Join the workspace collaboration as one agent: prints the continuation plan, unread mail digest, claim guidance and join verdict (JSON or --markdown). |
 | `portable-demo` | mutating | `--output` | Run an isolated two-agent simulation. |
 | `record-result` | mutating | `--round-id --result` | *未记录* |
 | `resume` | mutating | `--round-id --actor --reason` | *未记录* |
 | `reveal` | read-only | `--round-id --card` | *未记录* |
-| `route` | mutating | `--agent --intent` | *未记录* |
+| `route` | mutating | `--agent --intent` | Route one human intent for an agent to the next bounded action (JSON or --markdown); read-only, never widens a verdict via --propose. |
 | `runtime-status` | read-only | `—` | Print tasks, attempts, evidence, quota and diagnostics from <workspace>/runtime/events. |
-| `status` | read-only | `--round-id` | *未记录* |
+| `status` | read-only | `--round-id` | Read-only round status: committed and missing cells, revealed cells, hold state and ledger validity for one --round-id. |
 | `threat` | mutating | `--round-id --actor --file` | *未记录* |
-| `workspace-init` | mutating | `—` | *未记录* |
+| `workspace-init` | mutating | `—` | Initialise a workspace: write . |
 
 ## 协调面（coord-*）
 
@@ -52,7 +52,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | --- | --- | --- | --- |
 | `coord-a11y` | mutating | `ACTION` | Report or set the Windows screen-reader flag that gates Electron UIA trees. |
 | `coord-ack` | mutating | `--order-id` | Show the ACK judgement for one order, including why a token did not count. |
-| `coord-ack-message` | mutating | `--agent --id` | *未记录* |
+| `coord-ack-message` | mutating | `--agent --id` | Record a message ACK for one recipient and message id under acks/<agent>/; idempotent, proves acknowledgement only, not execution. |
 | `coord-ack-topic` | mutating | `--agent --topic` | *未记录* |
 | `coord-acp-probe` | mutating | `COMMAND` | Does this program speak ACP, and can we prove it? |
 | `coord-acp-prompt` | irreversible | `COMMAND` | Send one prompt turn over ACP. |
@@ -65,8 +65,8 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-autonomous` | mutating | `—` | One bounded duty-officer pass: sense, judge, decide, optional act, loop. |
 | `coord-autonomous-drill` | mutating | `—` | Fault-injection drill for the autonomous coordinator, isolated by default. |
 | `coord-battle-order` | irreversible | `—` | *未记录* |
-| `coord-bootstrap` | mutating | `—` | *未记录* |
-| `coord-capabilities` | mutating | `ACTION` | *未记录* |
+| `coord-bootstrap` | mutating | `—` | Create the coordination directory skeleton (messages, acks, sessions, wake queues, task_states, claims) and default session files. |
+| `coord-capabilities` | mutating | `ACTION` | Declare an agent's capability chips/compilers/strengths with evidence and TTL, or match agents against a required chip, compiler or strength. |
 | `coord-capability-plan` | read-only | `--intent --operation` | *未记录* |
 | `coord-cdp` | irreversible | `ACTION` | Chrome DevTools Protocol transport with lease-bound original-session writes. |
 | `coord-chat-ack` | mutating | `--agent --through` | *未记录* |
@@ -101,6 +101,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-evolution` | mutating | `ACTION` | *未记录* |
 | `coord-evolution-loop` | mutating | `—` | Autonomous evolution loop over agent_result events. |
 | `coord-failover` | mutating | `--agent` | Failover one agent: record its quota or blocked state, release every active claim it holds back to the unclaimed queue, append an immutable audit event with a write-once checkpoint handoff summary, and generate a handoff brief for the next ONLINE_IDLE candidate. |
+| `coord-federate` | mutating | `ACTION` | Lightweight pull-only federation for the local cockpit. |
 | `coord-feed` | mutating | `—` | Read the shared feed merging the conversation journal (user instructions, model replies, announcements, progress) and live rooms into one chronological stream with per-agent unread counts. |
 | `coord-governance` | mutating | `ACTION` | *未记录* |
 | `coord-guided-retry` | mutating | `--attempted-action --error` | *未记录* |
@@ -124,7 +125,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-policy` | mutating | `ACTION --plan --window` | Validate a proposed action plan without touching the desktop. |
 | `coord-presence` | mutating | `ACTION` | Signal, inspect or reconcile expiring team presence evidence. |
 | `coord-proc-census` | read-only | `—` | Which live processes can AEP prove are its own? |
-| `coord-process-probe` | read-only | `--pid` | *未记录* |
+| `coord-process-probe` | read-only | `--pid` | Read-only probe of one pid: command line, executable path and parent chain via toolhelp and NtQueryInformationProcess. |
 | `coord-project-evidence` | mutating | `ACTION` | Seal, verify or inspect time-bounded advisory evidence from another project. |
 | `coord-provider-catalog` | read-only | `—` | List optional execution providers without installing or probing them. |
 | `coord-providers` | mutating | `ACTION` | List, promote or retire optional execution providers. |
@@ -137,10 +138,11 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-safety-gate` | read-only | `—` | Decide allow, confirm or deny for one proposed desktop input before it happens: dangerous shell text and Windows destructive/encoded commands are denied, confirmation floors (terminal input, sensitive fields, secret text, high-risk verbs, close/delete shortcuts, multiline typing) always ask, and turbo never waives a floor. |
 | `coord-send` | irreversible | `--from --to --topic --kind` | Write a letter into messages/<to>/ and publish it on the live bus; --dispatch (default for warning letters) also attempts immediate desktop delivery, --mailbox-only opts out, --allow-launch permits launching the registered client. |
 | `coord-session-readiness` | mutating | `—` | Read-only original-session anchor readiness; not a delivery or ACK claim. |
-| `coord-session-set` | mutating | `--agent` | *未记录* |
+| `coord-session-set` | mutating | `--agent` | Write one agent's session policy file (mode, thread id, new-session policy, handoff style, notes). |
 | `coord-situation` | read-only | `—` | One read-only board of what is running, who is alive, what is stuck or dead, and the exact `aep do --task-id . |
 | `coord-skill-manifest` | mutating | `—` | Describe the command surface from the parser that defines it. |
 | `coord-status` | read-only | `—` | Print a JSON summary of the coordination zone: per-agent session state, unread mailbox counts, wake queue/done/failed/pending counts and every task_states/*. |
+| `coord-supervisor` | mutating | `—` | One-process watchdog for the unattended three-piece stack. |
 | `coord-target-cooldown` | read-only | `--agent` | Why is the scheduler not sending to this agent? |
 | `coord-task-state` | mutating | `--agent --task --phase --goal` | Write task_states/<TASK>. |
 | `coord-trajectory` | mutating | `ACTION` | Record, check and replay a run without letting the replay re-fire it. |
@@ -153,7 +155,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-wake` | irreversible | `--from --to --task --reason` | *未记录* |
 | `coord-wake-cancel` | irreversible | `--id --actor --reason` | Cancel only an unconsumed wake request; never retract adapter input. |
 | `coord-wake-dispatch` | irreversible | `--id` | *未记录* |
-| `coord-wake-status` | mutating | `—` | *未记录* |
+| `coord-wake-status` | mutating | `—` | Read-only wake pipeline status: queue/processing/done/failed counts, recent receipts and wake log tail. |
 | `coord-watch` | mutating | `—` | Event-driven unattended wake watcher: watches the shared feed (low-cost mtime/size polling, optional watchdog) and catfish challenges; wakes an ONLINE_IDLE target through the calibrated wake router for user_instruction, announcement or catfish challenges; enforces per-agent cooldown and exponential backoff and blocks an agent after 3 consecutive wake failures, triggering failover. |
 | `coord-wheel-compare` | read-only | `--lock --wheelhouse --environment --output` | *未记录* |
 | `coord-workspace-index` | mutating | `VIEW` | Read-only shared workspace index; visibility is never acceptance. |

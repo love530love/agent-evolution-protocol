@@ -1,9 +1,10 @@
-# Windows 11 多厂商 Agent 无人值守实战配置指南（v0.7.23）
+# Windows 11 多厂商 Agent 无人值守实战配置指南（v0.7.24）
 
 本指南给出一套从零到可运行的开箱流程：在 Windows 11 上把 **Claude Code / Codex /
-Qoder / 本地模型** 接入同一个协调区（`shared/roles.json`），用 `coord-watch`
-自动唤醒、用 `coord-cockpit` 本地控制塔盯盘与审批，并用 `coord-evolution-loop`
-驱动鲶鱼证伪与创造性破坏。
+Qoder / 本地模型** 接入同一个协调区（`shared/roles.json`），用一体化守护
+`coord-supervisor` 一键拉起 `coord-watch`（唤醒）、`coord-evolution-loop`
+（进化引擎）与 `coord-cockpit`（本地控制塔），并用 `coord-federate` 只读聚合
+远端算力节点的快照。
 
 > 约定：下文用 `<COORD>` 表示协调区根目录（存放 `shared/`、`task_states/`、
 > `approvals/`、`claims/` 等），`<W>` 表示业务工作区（含 `runtime/events.jsonl`）。
@@ -198,9 +199,54 @@ aep --coord-root <COORD> coord-liveness --workspace <W>
 
 ---
 
-## 4. 第四步：启动无人值守三件套
+## 4. 第四步：一键启动无人值守三件套（`coord-supervisor`）
 
-建议开三个终端（或用任务计划/守护进程托管）。
+v0.7.24 起推荐用**一体化守护托管器** `coord-supervisor` 拉起并看护三个子组件
+（`wake` = `coord-watch`、`evolution` = `coord-evolution-loop --watch`、
+`cockpit` = `coord-cockpit`），不再需要手工开三个终端。
+
+### 4.0 一体化启动与状态查看
+
+```powershell
+# 一键常驻（进化引擎默认只读评估；cockpit 使用随机 token）
+aep --coord-root <COORD> coord-supervisor --workspace <W> --port 8765
+
+# 需要进化引擎真正落地挑战/创造性破坏时
+aep --coord-root <COORD> coord-supervisor --workspace <W> --port 8765 --evolution-apply
+
+# 只跑其中两个组件
+aep --coord-root <COORD> coord-supervisor --workspace <W> --no-evolution
+aep --coord-root <COORD> coord-supervisor --workspace <W> --no-cockpit
+
+# 只读查看健康度（Windows 托盘 aep-tray 直接读这份 JSON）
+aep --coord-root <COORD> coord-supervisor status --json
+aep --coord-root <COORD> coord-supervisor status
+
+# 外部停止信号（等价于 Ctrl+C / SIGTERM）
+aep --coord-root <COORD> coord-supervisor stop --reason "maintenance"
+```
+
+- **单实例**：`supervisor/supervisor.lock`（`SingleInstanceLock`）；第二次启动打印
+  `{"status": "ALREADY_RUNNING"}` 并以退出码 3 结束，不会拉起第二套子进程。
+- **子进程隔离与日志**：每个子进程在独立进程组启动（Windows `CREATE_NEW_PROCESS_GROUP`），
+  stdout/stderr 追加到 `supervisor/logs/<component>.log`。
+- **崩溃自愈与退避**：子进程异常退出写 `supervisor/audit.jsonl`（`component_exited`，
+  含 `exit_code`、`uptime_seconds`、`failures`、`backoff_seconds`、`next_restart_at`），
+  按 `min(30s, 1s × 2^(failures-1))` 退避后原地拉起；运行时长 ≥ 60s 再退出的子进程
+  会把失败计数重置为 1。
+- **级联优雅退出**：`Ctrl+C`/`SIGTERM` 或 `stop.json` 停止信号触发：先 `terminate()`
+  并等待 5s 宽限，超时后整棵进程树强杀（Windows `taskkill /PID <pid> /T /F`，
+  POSIX `killpg`），绝不留孤儿进程；结束后 `supervisor/stop.json` 自动清除。
+- **状态聚合**：`supervisor/state.json` 原子写入，记录每个组件的 `status`
+  （`pending/running/backoff/stopped/disabled`）、`pid`、`restarts`、`failures`、
+  `last_exit_code`、`last_error`、`next_restart_at`，以及 `cockpit` 的 `url`、
+  `token` 与 `token_hint`。`status` 只读，合并 `state.json` 与实时 pid 存活检查，
+  输出 `running`、各组件 `alive`、`cockpit.url`、`cockpit.token`、`audit_tail`。
+- 托盘点读法：解析 `coord-supervisor status --json` 的 `running`、
+  `components.*.alive` 与 `cockpit.url`/`cockpit.token_hint` 即可，无需解析日志。
+
+下面 4.1–4.3 是三个子组件的单独调试方式与各自参数（`coord-supervisor` 内部即按这些
+参数构造子进程 argv）。
 
 ### 4.1 终端 A：事件驱动唤醒器 `coord-watch`
 
@@ -232,6 +278,8 @@ aep --coord-root <COORD> coord-cockpit --port 8765 --workspace <W>
   **Approve / Reject**；
 - **任务与租约**：`task_states` 与 `claims`；
 - **共享信息流**：可按 全部 / 用户指令 / 模型回复 / 公告挑战 / 结果 过滤；
+- **联邦节点（Remote Peers）**：折叠面板，展示 `coord-federate pull` 拉回的远端快照
+  （在线矩阵摘要、任务/租约/审批计数、验证回执数与 `FRESH`/`STALE` 标记）；
 - 顶部 **HOLD / Resume** 紧急全局熔断开关。
 
 只读快照（不启动服务）：
@@ -284,10 +332,51 @@ aep --coord-root <COORD> coord-evolution-loop --watch --apply --threshold 3 --wo
    会被拒绝（`APPROVAL_ALREADY_CONSUMED`），规则不会被永久豁免。
 6. 拒绝：任务保持 `blocked`（`blocked_reason=APPROVAL_REJECTED...`），公告不带
    `resume_hint`，token 永远无法消费。
+7. 若交接简报带 `subagent_fanout`（创造性破坏重构派单或鲶鱼挑战默认
+   `required: true`），接手模型应先在自身会话内按 `implementer` / `verifier` /
+   `self_critic` 裂变求证（每个 subagent 至少一份可复现证据），再把收敛后的
+   `agent_result` 提交到总线；subagent 不持有 AEP 身份、不得 claim/签 ACK/对外发消息。
 
 ---
 
-## 6. 第六步：紧急全局熔断
+## 6. 跨机只读联邦（`coord-federate` + Remote Peers 面板）
+
+远端算力机或另一个工作区只需导出一次只读快照：
+
+```powershell
+# 在远端机器执行（只读，不启动服务）
+aep --coord-root <REMOTE_COORD> coord-cockpit --state-only --workspace <REMOTE_W> > remote-cockpit.json
+```
+
+把该 JSON 放到共享目录/HTTP 可读位置后，在本地拉取：
+
+```powershell
+# 本地文件
+aep --coord-root <COORD> coord-federate pull --peer-name gpu-01 --source D:\share\remote-cockpit.json
+
+# 共享目录（自动找 cockpit-state.json / state.json / snapshot.json / <peer>.json）
+aep --coord-root <COORD> coord-federate pull --peer-name gpu-01 --source \\host\share\aep
+
+# 远端只读 HTTP 快照
+aep --coord-root <COORD> coord-federate pull --peer-name gpu-01 --source http://10.0.0.5:8765/api/state
+
+# 只读列出已拉取的节点（含 FRESH/STALE 与来源哈希）
+aep --coord-root <COORD> coord-federate list --json
+```
+
+- **严格只读**：只做 GET/读文件；只写 `federation/peers/<peer_name>.json`（原子写入）
+  与 `federation/pull_receipts.jsonl`（追加回执），绝不触碰本地核心账本
+  （`messages/`、`task_states/`、`claims/`、`approvals/`、事件日志）。
+- **Schema 门禁**：快照必须是 `schema: aep-cockpit-state-v1`，且含 `liveness` /
+  `feed` / `summary` / `at`；不合法直接拒绝且不落盘。
+- **来源哈希**：对抓取的原始字节计算 SHA-256，写入节点记录 `source_sha256` 与回执。
+- **Cockpit 展示**：本地 `coord-cockpit` 页面底部的「联邦节点（Remote Peers）」折叠
+  面板直接读取 `peers`，超过 6 小时的快照标 `STALE`。
+- **边界**：联邦是单向拉取与展示，不转发审批、不唤醒远端、不合并账本。
+
+---
+
+## 7. 紧急全局熔断
 
 - 网页顶部点 **HOLD**（或 `POST /api/hold`）→ 写 `<COORD>/cockpit/hold.json` 并
   追加 `<COORD>/cockpit/hold_audit.jsonl`；
@@ -299,7 +388,7 @@ aep --coord-root <COORD> coord-evolution-loop --watch --apply --threshold 3 --wo
 
 ---
 
-## 7. 验收清单（上线前逐条打勾）
+## 8. 验收清单（上线前逐条打勾）
 
 - [ ] `aep --coord-root <COORD> doctor --windows-probe`：`ok: true`、`ready: true`
 - [ ] `shared/roles.json`：三个池非空、已声明 commander、`roles_json` 为 `ok`
@@ -313,11 +402,17 @@ aep --coord-root <COORD> coord-evolution-loop --watch --apply --threshold 3 --wo
       → Resume 后恢复
 - [ ] 进化演练：提交一条带证据的 `agent_result` → `coord-evolution-loop --once --apply`
       生成 `CATFISH_CHALLENGE`；同一任务连续 3 次失败 → 生成归档与
-      `CREATIVE_DESTRUCTION` 且原租约释放
+      `CREATIVE_DESTRUCTION` 且原租约释放；破坏交接简报 `handoff.subagent_fanout.required == true`
+- [ ] 守护演练：`coord-supervisor --workspace <W>` 启动 → `coord-supervisor status --json`
+      三组件 `running` 且 `cockpit.url`/`token` 可见；杀掉任一子进程后
+      `supervisor/audit.jsonl` 出现 `component_exited` 且退避后自动重启；
+      `coord-supervisor stop` 后所有子进程退出、`state.json` 为 `stopped`、`stop.json` 已清除
+- [ ] 联邦演练：远端导出 `coord-cockpit --state-only` → 本地 `coord-federate pull` →
+      `coord-federate list` 含 `source_sha256`；Cockpit 页面「联邦节点」面板可见该节点
 
 ---
 
-## 8. 排障速查
+## 9. 排障速查
 
 | 现象 | 可能原因 | 处理 |
 | --- | --- | --- |
@@ -331,10 +426,15 @@ aep --coord-root <COORD> coord-evolution-loop --watch --apply --threshold 3 --wo
 | `coord-cockpit` 启动报 host 错误 | 只允许 `127.0.0.1` | 改回 `--host 127.0.0.1`（默认值） |
 | `coord-evolution-loop` 没产生挑战 | 默认只读；或 catfish 池为空/只剩来源 agent | 加 `--apply`；检查 `pools.catfish` 与 `roles_json` 健康度 |
 | 创造性破坏后没人接手 | 没有 `ONLINE_IDLE` 候选，回退到池首但未被唤醒 | 检查 `pools.executor`、在线状态与 `coord-watch` 是否被 HOLD |
+| `coord-supervisor` 退出码 3 / `ALREADY_RUNNING` | 已有实例持有 `supervisor/supervisor.lock` | `coord-supervisor status` 确认在跑；要重启先 `coord-supervisor stop` 等它退出，不要删锁文件 |
+| 某个组件反复 `backoff` | 子进程启动即崩（参数错/端口占用/依赖缺失） | 看 `coord-supervisor status --json` 的 `last_error` 与 `supervisor/logs/<component>.log`；`audit_tail` 里有 `exit_code` 与退避时间 |
+| `coord-supervisor status` 显示 `running: false` 但状态文件是 `running` | 记录的 supervisor pid 已不在（被强杀/机器重启） | 重新启动 `coord-supervisor`；旧 `state.json` 只用于展示，不影响新实例 |
+| `coord-federate pull` 报 schema 不支持 | 源不是 `coord-cockpit --state-only` 导出的 `aep-cockpit-state-v1` | 让远端重新导出只读快照；本命令不做格式猜测 |
+| Cockpit 联邦面板为空或 `STALE` | 还没拉取，或快照超过 6 小时未更新 | `coord-federate pull` 重新拉取；`coord-federate list` 看 `snapshot_at` |
 
 ---
 
-## 9. 安全与边界提醒
+## 10. 安全与边界提醒
 
 1. **本地回环**：`coord-cockpit` 只监听 `127.0.0.1`；不要把端口反向代理到公网。
    `--token` 固定值仅用于本地受控脚本/测试，日常让进程随机生成。

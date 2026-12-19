@@ -39,6 +39,10 @@ def build_parser() -> argparse.ArgumentParser:
     brief.add_argument("--from", dest="from_agent", required=True, help="交出方 agent 名（中性文本）")
     brief.add_argument("--to", dest="to_agent", required=True, help="接手方 agent 名（中性文本）")
     brief.add_argument("--reason", required=True, help="交接原因（中性文本，不得含路径或命令）")
+    brief.add_argument("--fanout", action="store_true",
+                       help="附加 Sub-Agent 裂变契约（subagent_fanout.required=false）")
+    brief.add_argument("--require-fanout", action="store_true",
+                       help="高难度任务：附加 subagent_fanout 且 required=true")
     return parser
 
 
@@ -53,11 +57,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "status":
             result = command_handoff.status(args.root)
         else:
+            fanout = None
+            if getattr(args, "require_fanout", False):
+                fanout = {"required": True}
+            elif getattr(args, "fanout", False):
+                fanout = {"required": False}
             result = role_contract.handoff_brief(
                 args.role,
                 from_agent=args.from_agent,
                 to_agent=args.to_agent,
                 reason=args.reason,
+                subagent_fanout=fanout,
             )
     except ValueError as exc:
         # Fail closed: a bad root/state or a brief carrying paths and shell

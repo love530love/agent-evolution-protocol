@@ -32,7 +32,7 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from ..federation.locking import workspace_lock
-from . import approvals, liveness_sentinel, roles_scaffold, shared_feed
+from . import approvals, federation_sync, liveness_sentinel, roles_scaffold, shared_feed
 
 SCHEMA = "aep-cockpit-v1"
 HOLD_SCHEMA = "aep-global-hold-v1"
@@ -196,6 +196,10 @@ def collect_state(root: str | os.PathLike, *, workspace: str | os.PathLike | Non
     tasks = _read_tasks(base)
     claims = _read_claims(base)
     hold = read_hold(base)
+    try:
+        peers = federation_sync.peer_summaries(base, now=now)
+    except Exception:  # noqa: BLE001 - a broken peer file must not kill the board
+        peers = []
     return {
         "schema": STATE_SCHEMA,
         "at": now if isinstance(now, str) and now else datetime.now(timezone.utc).isoformat(),
@@ -219,6 +223,7 @@ def collect_state(root: str | os.PathLike, *, workspace: str | os.PathLike | Non
         "approvals": pending.get("approvals", []),
         "approval_count": pending.get("count", len(pending.get("approvals", []))),
         "hold": hold,
+        "peers": peers,
         "summary": {
             "agents": len(liveness.get("agents", [])),
             "online_idle": sum(1 for row in liveness.get("agents", [])
@@ -278,6 +283,8 @@ th,td{text-align:left;padding:5px 6px;border-bottom:1px solid #222733;vertical-a
 .approval{border:1px solid #5a4a1f;background:#1b1810;border-radius:8px;padding:10px;margin-bottom:8px}
 input,textarea{background:#11141a;color:#e6e8ee;border:1px solid #3a4150;border-radius:6px;padding:5px 8px;font-size:12px}
 .actions{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center}
+details summary{cursor:pointer;font-size:14px;color:#aab2c5;font-weight:600}
+details[open] summary{margin-bottom:10px}
 .ok{color:#5fd38d}.err{color:#ff7a7a}.muted{color:#8b93a5}
 </style></head><body>
 <header>
@@ -301,6 +308,9 @@ input,textarea{background:#11141a;color:#e6e8ee;border:1px solid #3a4150;border-
     </div>
     <div id="feed" class="feed"></div>
   </section>
+  <details id="peersPanel"><summary>联邦节点（Remote Peers）<span id="peerCount" class="meta"></span></summary>
+    <div id="peers" class="grid" style="margin-top:10px"></div>
+  </details>
 </main>
 <script>
 const TOKEN = __COCKPIT_TOKEN__;
@@ -356,6 +366,31 @@ function renderFeed(s) {
   if (!rows.length) { box.innerHTML = '<div class="muted">没有匹配的事件</div>'; return; }
   box.innerHTML = rows.map(e => `<div class="row"><div class="meta">${esc(e.at)} · ${esc(e.category)} · ${esc(e.actor)}</div><div>${esc(e.text)}</div></div>`).join("");
 }
+function renderPeers(s) {
+  const box = document.getElementById("peers");
+  if (!box) return;
+  const rows = s.peers || [];
+  const badge = document.getElementById("peerCount");
+  if (badge) badge.textContent = rows.length ? ` (${rows.length})` : "";
+  if (!rows.length) { box.innerHTML = '<div class="muted">暂无联邦节点：aep coord-federate pull --peer-name &lt;名&gt; --source &lt;快照源&gt;</div>'; return; }
+  box.innerHTML = rows.map(p => {
+    const live = (p.liveness && p.liveness.summary) || {};
+    const agents = (p.liveness && p.liveness.agents) || [];
+    const receipts = p.verify_receipts || [];
+    const verified = receipts.filter(r => r.verified).length;
+    const sha = String(p.source_sha256 || "").slice(0, 12);
+    const stateBadge = p.stale ? "QUOTA_EXHAUSTED" : "ONLINE_IDLE";
+    const holdBadge = (p.hold && p.hold.held) ? ' <span class="badge QUOTA_EXHAUSTED">HOLD</span>' : '';
+    return `<div class="card">
+      <div><b>${esc(p.peer_name)}</b> <span class="badge ${stateBadge}">${p.stale ? "STALE" : "FRESH"}</span>${holdBadge}</div>
+      <div class="meta">snapshot_at=${esc(p.snapshot_at)} · source=${esc(p.source_kind)} · sha256=${esc(sha)}</div>
+      <div class="meta">agents=${esc(live.agents ?? agents.length)} online_idle=${esc(live.online_idle ?? 0)} quota_exhausted=${esc(live.quota_exhausted ?? 0)}</div>
+      <div class="meta">tasks=${esc(p.tasks)} claims=${esc(p.claims)} approvals=${esc(p.approvals)}</div>
+      <div class="meta">verify_receipts=${receipts.length} verified=${verified}</div>
+      ${agents.length ? `<div class="meta">${agents.map(a => esc(a.agent) + ":" + esc(a.state)).join(" · ")}</div>` : ''}
+    </div>`;
+  }).join("");
+}
 function render(s) {
   state = s;
   document.getElementById("clock").textContent = s.at || "";
@@ -366,7 +401,7 @@ function render(s) {
   const hb = document.getElementById("holdBtn");
   hb.textContent = held ? "Resume" : "HOLD";
   hb.className = held ? "resume" : "hold";
-  renderLiveness(s); renderApprovals(s); renderTasks(s); renderFeed(s);
+  renderLiveness(s); renderApprovals(s); renderTasks(s); renderFeed(s); renderPeers(s);
 }
 async function refresh() {
   try { render(await (await fetch("/api/state")).json()); }

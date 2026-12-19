@@ -11,6 +11,7 @@
 - 自治角色、干预及积分从 `docs/coordination/EXPERT_EVOLUTION_REVIEW_20261015.md` 接入：先发现角色契约，贡献须独立裁定后计入 AP/RP；身份声明不是认证，评审完成不直接授权上传。
 
 - 派工默认允许客户端在本会话内多开 subagent 并行执行，无需逐次申请（派工单写明单线程时除外）；subagent 不持有 AEP 身份，不得 claim、签 ACK 或对外发消息，主会话复核全部产物并负全责。发单方按客户端实际能力倾向分配任务，同题竞争须在派工单写明裁决与汇总规则。
+- Sub-Agent 裂变契约（默认，`subagent_fanout`）：非平凡任务或交接简报带 `subagent_fanout.required = true`（鲶鱼证伪挑战、创造性破坏后的重构派单）时，先在自身会话沙盒内按 `implementer`（主实现）/ `verifier`（边界与回归测试）/ `self_critic`（独立自我证伪）拆分并行；每个 subagent 至少交一份可复现的最小证据（命令输出 / 测试结果 / diff）后才允许主会话对外提交收敛后的 `agent_result`。subagent 不持有 AEP 身份、不得 claim/签 ACK/对外发消息；细节见 `docs/coordination/SUPERVISOR_FANOUT_FEDERATION_20261224.zh-CN.md`。
 
 - Windows 默认用 PowerShell 7 (`pwsh.exe`)；只有已证实的不兼容调用才隔离使用 Windows PowerShell 5.1。
 - 首次在本机执行命令或遇到报错，先读 `docs/coordination/COMMAND_MEMORY.md` 并查询同类经验；有新坑请记录失败命令、退出码、真实错误和成功修复证据。
@@ -33,5 +34,5 @@
 <!-- AEP JOIN START -->
 # Agent Evolution Protocol
 
-If you are an AI agent opened in this workspace, first read `AEP_JOIN.md` and join the collaboration. Do not create a new session by default; use digest-first handoff, claim before writes, and guided retry after failures.
+If you are an AI agent opened in this workspace, first read `AEP_JOIN.md` and join the collaboration. Do not create a new session by default; use digest-first handoff, claim before writes, and guided retry after failures. Sub-Agent fan-out (`subagent_fanout`) is the default for non-trivial tasks: split work into `implementer` / `verifier` / `self_critic` inside your own session, require one reproducible proof per subagent, and submit only the converged `agent_result` to the shared bus (subagents hold no AEP identity and never claim, sign ACKs or send messages).
 <!-- AEP JOIN END -->

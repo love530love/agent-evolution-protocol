@@ -262,15 +262,126 @@ def plan_battle_order(tasks: Iterable[Any], *, roster: Iterable[Any],
     return json.loads(json.dumps(result, ensure_ascii=False, allow_nan=False))
 
 
+SCHEMA_FANOUT = "aep-subagent-fanout-v1"
+
+#: Recommended in-session role split for the Sub-Agent Fan-Out contract.  A
+#: subagent is a temporary work unit inside one vendor session: it never holds
+#: an AEP identity, never claims, signs ACKs or sends messages on the bus.
+FANOUT_ROLES: tuple[tuple[str, str], ...] = (
+    ("implementer", "main implementation inside the current session"),
+    ("verifier", "boundary cases and regression checks"),
+    ("self_critic", "independent falsification of the claimed result"),
+)
+
+#: Smallest evidence package each subagent returns before the parent submits
+#: ``agent_result``; keeps the shared feed free of half-verified chatter.
+FANOUT_MIN_PROOF: dict[str, Any] = {
+    "per_role": 1,
+    "kinds": ["command_output", "test_result", "file_diff"],
+    "note": "each subagent returns at least one reproducible check before the parent submits agent_result",
+}
+
+
+def subagent_fanout_spec(required: bool = False, *, roles: Any = None,
+                         min_proof: Any = None) -> dict[str, Any]:
+    """Normalise the Sub-Agent Fan-Out contract carried by a handoff brief.
+
+    ``roles`` is a list of role ids (``implementer`` / ``verifier`` /
+    ``self_critic`` by default) or objects ``{"id": ..., "duty": ...}``;
+    ``min_proof`` is the smallest evidence package each subagent must return.
+    Every string is checked with :func:`_neutral` so a brief can never carry a
+    path or shell command through the fan-out field.
+    """
+    defaults = dict(FANOUT_ROLES)
+    if roles is None:
+        source: list[Any] = [{"id": ident, "duty": duty} for ident, duty in FANOUT_ROLES]
+    elif isinstance(roles, (list, tuple)):
+        source = list(roles)
+    else:
+        raise ValueError("subagent_fanout.roles must be a list")
+    if not source:
+        raise ValueError("subagent_fanout.roles must not be empty")
+    entries: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in source:
+        if isinstance(item, str):
+            ident = item.strip()
+            if not TOKEN.fullmatch(ident):
+                raise ValueError(f"invalid subagent_fanout role: {item!r}")
+            if ident not in defaults:
+                raise ValueError(f"subagent_fanout role needs a duty: {ident}")
+            duty = _neutral(defaults[ident], "subagent_fanout.roles.duty")
+        elif isinstance(item, dict):
+            ident = str(item.get("id") or "").strip()
+            if not TOKEN.fullmatch(ident):
+                raise ValueError(f"invalid subagent_fanout role: {item.get('id')!r}")
+            raw_duty = item.get("duty") or defaults.get(ident, "")
+            duty = _neutral(raw_duty, "subagent_fanout.roles.duty")
+        else:
+            raise ValueError("subagent_fanout.roles entries must be strings or objects")
+        if ident in seen:
+            continue
+        seen.add(ident)
+        entries.append({"id": ident, "duty": duty})
+    if min_proof is None:
+        proof = {
+            "per_role": FANOUT_MIN_PROOF["per_role"],
+            "kinds": list(FANOUT_MIN_PROOF["kinds"]),
+            "note": FANOUT_MIN_PROOF["note"],
+        }
+    elif isinstance(min_proof, bool):
+        raise ValueError("subagent_fanout.min_proof must be an object or string")
+    elif isinstance(min_proof, dict):
+        per_role = min_proof.get("per_role", FANOUT_MIN_PROOF["per_role"])
+        if isinstance(per_role, bool) or not isinstance(per_role, int) or per_role < 1:
+            raise ValueError("subagent_fanout.min_proof.per_role must be a positive integer")
+        raw_kinds = min_proof.get("kinds", list(FANOUT_MIN_PROOF["kinds"]))
+        if not isinstance(raw_kinds, (list, tuple)) or not raw_kinds:
+            raise ValueError("subagent_fanout.min_proof.kinds must be a non-empty list")
+        kinds: list[str] = []
+        for kind in raw_kinds:
+            token = str(kind).strip()
+            if not TOKEN.fullmatch(token):
+                raise ValueError(f"invalid subagent_fanout.min_proof kind: {kind!r}")
+            if token not in kinds:
+                kinds.append(token)
+        proof = {
+            "per_role": per_role,
+            "kinds": kinds,
+            "note": _neutral(min_proof.get("note") or FANOUT_MIN_PROOF["note"],
+                             "subagent_fanout.min_proof.note"),
+        }
+    elif isinstance(min_proof, str):
+        proof = {
+            "per_role": FANOUT_MIN_PROOF["per_role"],
+            "kinds": list(FANOUT_MIN_PROOF["kinds"]),
+            "note": _neutral(min_proof, "subagent_fanout.min_proof.note"),
+        }
+    else:
+        raise ValueError("subagent_fanout.min_proof must be an object or string")
+    return {
+        "schema": SCHEMA_FANOUT,
+        "required": bool(required),
+        "roles": entries,
+        "min_proof": proof,
+        "note": "fan out inside your own session sandbox and submit only the converged result to the shared bus",
+    }
+
+
 def handoff_brief(role: Any, *, from_agent: str, to_agent: str, reason: str,
                   roles: Iterable[Any] | None = None, approval_id: str = "",
-                  negative_constraints: Iterable[Any] | None = None) -> dict[str, Any]:
+                  negative_constraints: Iterable[Any] | None = None,
+                  subagent_fanout: Any = None) -> dict[str, Any]:
     """Build a structured, vendor-neutral brief for taking over a role.
 
     ``approval_id`` attaches an approved one-time desktop-step token so the
     receiver can resume a suspended task without a second confirmation; it is
     still consumed once by the executor.  ``negative_constraints`` carries the
     distilled failure lessons for a creative-destruction reconstruction.
+    ``subagent_fanout`` (optional; bool or object) carries the Sub-Agent
+    Fan-Out contract: the receiver should split ``implementer`` / ``verifier`` /
+    ``self_critic`` work inside its own session sandbox and submit only the
+    converged result to the shared bus.  Omitted entirely when not requested.
     """
     index = _role_index(list(ROLES) if roles is None else roles)
     if isinstance(role, str):
@@ -322,10 +433,23 @@ def handoff_brief(role: Any, *, from_agent: str, to_agent: str, reason: str,
     constraints = [str(item).strip() for item in (negative_constraints or []) if str(item).strip()]
     if constraints:
         brief["negative_constraints"] = [_neutral(item, "negative_constraints") for item in constraints[:50]]
+    if subagent_fanout is not None:
+        if isinstance(subagent_fanout, bool):
+            fanout = subagent_fanout_spec(subagent_fanout)
+        elif isinstance(subagent_fanout, dict):
+            fanout = subagent_fanout_spec(
+                bool(subagent_fanout.get("required", False)),
+                roles=subagent_fanout.get("roles"),
+                min_proof=subagent_fanout.get("min_proof"),
+            )
+        else:
+            raise ValueError("subagent_fanout must be a bool or object")
+        brief["subagent_fanout"] = fanout
     return json.loads(json.dumps(brief, ensure_ascii=False, allow_nan=False))
 
 
 __all__ = [
     "QUOTA_SIGNALS", "ROLES", "SCHEMA_ROLE", "SCHEMA_ORDER", "SCHEMA_BRIEF",
-    "validate_role", "plan_battle_order", "handoff_brief",
+    "SCHEMA_FANOUT", "FANOUT_ROLES", "FANOUT_MIN_PROOF",
+    "validate_role", "plan_battle_order", "subagent_fanout_spec", "handoff_brief",
 ]

@@ -3096,6 +3096,7 @@ Operating rules:
 - For shared discussion / multi-agent coordination use a room: `aep --coord-root {powershell_literal(str(coord))} coord-live room --room <name> --from <you> --text '<message @agent>'` posts, `coord-live room --room <name> --agent <you> --ack` reads and advances your cursor, `coord-live room` lists rooms and your unread. A room is a communication surface: it is not a mailbox letter, does not wake `coord-live wait`, and a post is not an ACK or acceptance -- write conclusions back to the ledger/task.
 - Shared visibility: `aep --coord-root {powershell_literal(str(coord))} coord-feed --agent <you>` reads one stream of user instructions, model replies, announcements, progress and room messages with your unread counts; `--ack` advances the journal cursor and every room cursor. `coord-situation` includes the recent feed and the roster of every known coordination agent (`aep --coord-root {powershell_literal(str(coord))} coord-migrate` reports them and, with `--apply`, enrolls them on the shared board).
 - Ordinary messages do not wake models.
+- Sub-Agent fan-out contract (default): for a non-trivial task, or whenever a handoff brief carries `subagent_fanout` with `required: true` (catfish challenge, creative-destruction reconstruction), split the work inside your own session first: `implementer` (main change), `verifier` (boundary and regression checks) and `self_critic` (independent falsification of the claimed result). Every subagent returns at least one reproducible proof (command output, test result or diff) before you submit a single converged `agent_result`; subagents hold no AEP identity and never claim, sign ACKs or send messages -- the main session reviews all output and owns the result.
 - Read digest/status before acting on old wake requests.
 - Claim before writes.
 - Lease before shared resources or external writes.
@@ -3139,7 +3140,10 @@ def workspace_init(args: argparse.Namespace) -> None:
             "\n<!-- AEP JOIN START -->\n"
             "# Agent Evolution Protocol\n\n"
             "If you are an AI agent opened in this workspace, first read `AEP_JOIN.md` and join the collaboration. "
-            "Do not create a new session by default; use digest-first handoff, claim before writes, and guided retry after failures.\n"
+            "Do not create a new session by default; use digest-first handoff, claim before writes, and guided retry after failures. "
+            "Sub-Agent fan-out (`subagent_fanout`) is the default for non-trivial tasks: split work into `implementer` / `verifier` / `self_critic` inside your own session, "
+            "require one reproducible proof per subagent, and submit only the converged `agent_result` to the shared bus "
+            "(subagents hold no AEP identity and never claim, sign ACKs or send messages).\n"
             "<!-- AEP JOIN END -->\n"
         )
         existing = agents_path.read_text(encoding="utf-8") if agents_path.exists() else ""
@@ -4075,6 +4079,71 @@ def coord_cockpit(args: argparse.Namespace) -> int:
             workspace=workspace)
     except (OSError, ValueError) as exc:
         raise ProtocolError(str(exc)) from exc
+
+
+def coord_supervisor_cmd(args: argparse.Namespace) -> int:
+    """Run the one-process watchdog for wake/evolution/cockpit, or print its read-only status."""
+    from agent_evolution_protocol.coordination import coord_supervisor
+
+    root = coord_root(args)
+    action = str(getattr(args, "action", "") or "run")
+    if action == "status":
+        report = coord_supervisor.status_report(root)
+        if getattr(args, "json", False):
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(coord_supervisor.render_status(report))
+        return 0
+    if action == "stop":
+        marker = coord_supervisor.request_stop(
+            root, actor="cli", reason=getattr(args, "reason", "") or "")
+        print(json.dumps({
+            "schema": coord_supervisor.STOP_SCHEMA,
+            "status": "STOP_REQUESTED",
+            "stop": marker,
+        }, ensure_ascii=False, indent=2))
+        return 0
+    workspace = Path(args.workspace).resolve() if args.workspace else workspace_root(args)
+    try:
+        return coord_supervisor.run_supervisor(
+            root,
+            workspace=str(workspace),
+            interval=float(args.interval),
+            port=int(args.port),
+            token=args.token,
+            enable_cockpit=not bool(getattr(args, "no_cockpit", False)),
+            enable_evolution=not bool(getattr(args, "no_evolution", False)),
+            evolution_apply=bool(getattr(args, "evolution_apply", False)),
+            threshold=int(args.threshold),
+        )
+    except (OSError, ValueError) as exc:
+        raise ProtocolError(str(exc)) from exc
+
+
+def coord_federate_cmd(args: argparse.Namespace) -> int:
+    """Pull one read-only remote cockpit snapshot into federation/peers, or list stored peers."""
+    from agent_evolution_protocol.coordination import federation_sync
+
+    root = coord_root(args)
+    action = str(getattr(args, "action", "") or "list")
+    try:
+        if action == "pull":
+            if not args.peer_name:
+                raise ProtocolError("--peer-name is required")
+            if not args.source:
+                raise ProtocolError("--source is required")
+            payload = federation_sync.pull(
+                root, peer_name=args.peer_name, source=args.source,
+                timeout=float(getattr(args, "timeout", federation_sync.DEFAULT_TIMEOUT)),
+            )
+        elif action == "list":
+            payload = federation_sync.list_peers(root)
+        else:
+            raise ProtocolError(f"unknown action: {action}")
+    except federation_sync.FederationError as exc:
+        raise ProtocolError(str(exc)) from exc
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
 
 
 def coord_route(args: argparse.Namespace) -> None:
@@ -5378,7 +5447,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--round-id", required=True); init.add_argument("--task", required=True); init.add_argument("--leader", required=True); init.add_argument("--cells", nargs="+", required=True); init.add_argument("--budget", type=float, required=True); init.add_argument("--reserve", type=float, default=0.20); init.set_defaults(func=init_round)
     for name, func, option in (("commit", commit, "card"), ("reveal", reveal, "card"), ("record-result", record_result, "result")):
         command = commands.add_parser(name); command.add_argument("--round-id", required=True); command.add_argument(f"--{option}", type=Path, required=True); command.set_defaults(func=func)
-    state = commands.add_parser("status"); state.add_argument("--round-id", required=True); state.set_defaults(func=status)
+    state = commands.add_parser("status", description="Read-only round status: committed and missing cells, revealed cells, hold state and ledger validity for one --round-id."); state.add_argument("--round-id", required=True); state.set_defaults(func=status)
     for name in ("challenge", "threat", "decide"):
         command = commands.add_parser(name); command.add_argument("--round-id", required=True); command.add_argument("--actor", required=True); command.add_argument("--file", type=Path, required=True); command.set_defaults(func=governance_event)
     pause = commands.add_parser("hold"); pause.add_argument("--round-id", required=True); pause.add_argument("--actor", required=True); pause.add_argument("--reason", required=True); pause.add_argument("--kind", choices=["HUMAN_HOLD", "INCIDENT_HOLD"], default="HUMAN_HOLD"); pause.set_defaults(func=hold)
@@ -5392,11 +5461,11 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_cmd.add_argument("--windows-probe", action="store_true",
                             help="read-only Windows environment probe: UIA, RapidOCR/screenshot, clipboard, PowerShell policy, roles.json health")
     doctor_cmd.set_defaults(func=coord_doctor)
-    workspace = commands.add_parser("workspace-init"); workspace.add_argument("--workspace"); workspace.add_argument("--coord-dir"); workspace.add_argument("--kernel-dir"); workspace.add_argument("--default-task"); workspace.add_argument("--agents-md", action="store_true"); workspace.add_argument("--roles-scaffold", action="store_true", help="also write a default coordination shared/roles.json (commander/executor/catfish pools) when absent"); workspace.add_argument("--commander", default=None, help="with --roles-scaffold: agent to declare as commander candidate"); workspace.set_defaults(func=workspace_init)
-    inspect = commands.add_parser("inspect"); inspect.add_argument("--stale-wake-hours", type=float, default=24); inspect.add_argument("--checkpoint-limit", type=int, default=5); inspect.add_argument("--markdown", action="store_true"); inspect.set_defaults(func=inspect_system)
-    join = commands.add_parser("join"); join.add_argument("--agent", required=True); join.add_argument("--task"); join.add_argument("--workspace"); join.add_argument("--requested-session-id"); join.add_argument("--allow-new-session", action="store_true"); join.add_argument("--markdown", action="store_true"); join.set_defaults(func=join_agent)
-    route = commands.add_parser("route"); route.add_argument("--agent", required=True); route.add_argument("--intent", required=True); route.add_argument("--task"); route.add_argument("--target-agent"); route.add_argument("--workspace"); route.add_argument("--markdown", action="store_true"); route.add_argument("--propose", action="store_true", help="consult a local model only when no rule matched (never widens a read-only verdict)"); route.add_argument("--propose-model", default=""); route.set_defaults(func=route_intent)
-    commands.add_parser("coord-bootstrap").set_defaults(func=coord_bootstrap)
+    workspace = commands.add_parser("workspace-init", description="Initialise a workspace: write .aep/workspace.json, AEP_JOIN.md and (with --agents-md) an AGENTS.md join block; optionally scaffold coordination shared/roles.json with --roles-scaffold."); workspace.add_argument("--workspace"); workspace.add_argument("--coord-dir"); workspace.add_argument("--kernel-dir"); workspace.add_argument("--default-task"); workspace.add_argument("--agents-md", action="store_true"); workspace.add_argument("--roles-scaffold", action="store_true", help="also write a default coordination shared/roles.json (commander/executor/catfish pools) when absent"); workspace.add_argument("--commander", default=None, help="with --roles-scaffold: agent to declare as commander candidate"); workspace.set_defaults(func=workspace_init)
+    inspect = commands.add_parser("inspect", description="Read-only system inspection: sessions, unread mail, wake queue, stale wake requests and recent kernel checkpoints."); inspect.add_argument("--stale-wake-hours", type=float, default=24); inspect.add_argument("--checkpoint-limit", type=int, default=5); inspect.add_argument("--markdown", action="store_true"); inspect.set_defaults(func=inspect_system)
+    join = commands.add_parser("join", description="Join the workspace collaboration as one agent: prints the continuation plan, unread mail digest, claim guidance and join verdict (JSON or --markdown)."); join.add_argument("--agent", required=True); join.add_argument("--task"); join.add_argument("--workspace"); join.add_argument("--requested-session-id"); join.add_argument("--allow-new-session", action="store_true"); join.add_argument("--markdown", action="store_true"); join.set_defaults(func=join_agent)
+    route = commands.add_parser("route", description="Route one human intent for an agent to the next bounded action (JSON or --markdown); read-only, never widens a verdict via --propose."); route.add_argument("--agent", required=True); route.add_argument("--intent", required=True); route.add_argument("--task"); route.add_argument("--target-agent"); route.add_argument("--workspace"); route.add_argument("--markdown", action="store_true"); route.add_argument("--propose", action="store_true", help="consult a local model only when no rule matched (never widens a read-only verdict)"); route.add_argument("--propose-model", default=""); route.set_defaults(func=route_intent)
+    commands.add_parser("coord-bootstrap", description="Create the coordination directory skeleton (messages, acks, sessions, wake queues, task_states, claims) and default session files.").set_defaults(func=coord_bootstrap)
     commands.add_parser(
         "coord-status",
         help="show the coordination board summary: sessions, unread mail, wake queue counts and task states",
@@ -5506,7 +5575,7 @@ def build_parser() -> argparse.ArgumentParser:
     ack_topic = commands.add_parser("coord-ack-topic"); ack_topic.add_argument("--agent", required=True); ack_topic.add_argument("--topic", required=True); ack_topic.set_defaults(func=coord_ack_topic)
     delivery = commands.add_parser("coord-delivery-status"); delivery.add_argument("--to", required=True); delivery.add_argument("--id", required=True); delivery.set_defaults(func=coord_delivery_status)
     delivery_audit_cmd = commands.add_parser("coord-delivery-audit"); delivery_audit_cmd.add_argument("--agent", default=""); delivery_audit_cmd.add_argument("--topic", default=""); delivery_audit_cmd.add_argument("--summary-only", action="store_true"); delivery_audit_cmd.set_defaults(func=coord_delivery_audit)
-    ack_message = commands.add_parser("coord-ack-message"); ack_message.add_argument("--agent", required=True); ack_message.add_argument("--id", required=True); ack_message.set_defaults(func=coord_ack_message)
+    ack_message = commands.add_parser("coord-ack-message", description="Record a message ACK for one recipient and message id under acks/<agent>/; idempotent, proves acknowledgement only, not execution."); ack_message.add_argument("--agent", required=True); ack_message.add_argument("--id", required=True); ack_message.set_defaults(func=coord_ack_message)
     joint = commands.add_parser("coord-joint-case"); joint.add_argument("action", choices=("open", "review", "status")); joint.add_argument("--task", required=True); joint.add_argument("--submission", required=True); joint.add_argument("--lead"); joint.add_argument("--deputy"); joint.add_argument("--artifact-sha256"); joint.add_argument("--result-file", type=Path); joint.add_argument("--agent"); joint.add_argument("--role", choices=("lead", "deputy", "cross_platform", "catfish", "package_reviewer")); joint.add_argument("--review-file", type=Path); joint.set_defaults(func=coord_joint_case)
     adversarial = commands.add_parser("coord-adversarial"); adversarial.add_argument("action", choices=("review", "status")); adversarial.add_argument("--task", required=True); adversarial.add_argument("--submission", required=True); adversarial.add_argument("--agent"); adversarial.add_argument("--role", choices=("ideator", "falsifier", "replicator", "bias_auditor", "referee")); adversarial.add_argument("--review-file", type=Path); adversarial.set_defaults(func=coord_adversarial)
     governed = commands.add_parser("coord-governance"); governed.add_argument("action", choices=("roles", "intervene", "history")); governed.add_argument("--request-file", type=Path); governed.set_defaults(func=coord_governance)
@@ -5637,8 +5706,8 @@ def build_parser() -> argparse.ArgumentParser:
     desktop_runner_cmd = commands.add_parser("coord-desktop-runner"); desktop_runner_cmd.add_argument("action", choices=("launch", "wait", "ensure")); desktop_runner_cmd.add_argument("--agent", required=True); desktop_runner_cmd.add_argument("--apply", action="store_true"); desktop_runner_cmd.add_argument("--allow-launch", action="store_true"); desktop_runner_cmd.add_argument("--debug-port", type=int, default=0); desktop_runner_cmd.add_argument("--extra-args", nargs="*", default=[]); desktop_runner_cmd.add_argument("--timeout", type=float, default=30.0); desktop_runner_cmd.add_argument("--poll-interval", type=float, default=0.25); desktop_runner_cmd.set_defaults(func=coord_desktop_runner)
     desktop_ipc_cmd = commands.add_parser("coord-desktop-ipc"); desktop_ipc_cmd.add_argument("action", choices=("publish", "state", "read", "ack", "recover")); desktop_ipc_cmd.add_argument("--workspace-id", required=True); desktop_ipc_cmd.add_argument("--agent", required=True); desktop_ipc_cmd.add_argument("--session-id"); desktop_ipc_cmd.add_argument("--event-id"); desktop_ipc_cmd.add_argument("--kind", choices=sorted(desktop_ipc.EVENT_KIND), default="runner_command"); desktop_ipc_cmd.add_argument("--status", choices=sorted(desktop_ipc.STATUS)); desktop_ipc_cmd.add_argument("--reason"); desktop_ipc_cmd.add_argument("--payload-json"); desktop_ipc_cmd.add_argument("--evidence-json"); desktop_ipc_cmd.add_argument("--limit", type=int, default=100); desktop_ipc_cmd.set_defaults(func=coord_desktop_ipc)
     capability_plan = commands.add_parser("coord-capability-plan"); capability_plan.add_argument("--intent", required=True); capability_plan.add_argument("--operation", choices=sorted(capability_bridge.OPERATIONS), required=True); capability_plan.add_argument("--manifest", type=Path); capability_plan.add_argument("--allow-high-risk", action="store_true"); capability_plan.set_defaults(func=coord_capability_plan)
-    process = commands.add_parser("coord-process-probe"); process.add_argument("--pid", type=int, required=True); process.set_defaults(func=coord_process_probe)
-    capability = commands.add_parser("coord-capabilities"); capability.add_argument("action", choices=("declare", "match")); capability.add_argument("--agent"); capability.add_argument("--chips", nargs="*", default=[]); capability.add_argument("--compilers", nargs="*", default=[]); capability.add_argument("--strengths", nargs="*", default=[]); capability.add_argument("--evidence", nargs="*", default=[]); capability.add_argument("--ttl-minutes", type=int, default=30); capability.add_argument("--chip"); capability.add_argument("--compiler"); capability.add_argument("--strength"); capability.set_defaults(func=coord_capabilities)
+    process = commands.add_parser("coord-process-probe", description="Read-only probe of one pid: command line, executable path and parent chain via toolhelp and NtQueryInformationProcess."); process.add_argument("--pid", type=int, required=True); process.set_defaults(func=coord_process_probe)
+    capability = commands.add_parser("coord-capabilities", description="Declare an agent's capability chips/compilers/strengths with evidence and TTL, or match agents against a required chip, compiler or strength."); capability.add_argument("action", choices=("declare", "match")); capability.add_argument("--agent"); capability.add_argument("--chips", nargs="*", default=[]); capability.add_argument("--compilers", nargs="*", default=[]); capability.add_argument("--strengths", nargs="*", default=[]); capability.add_argument("--evidence", nargs="*", default=[]); capability.add_argument("--ttl-minutes", type=int, default=30); capability.add_argument("--chip"); capability.add_argument("--compiler"); capability.add_argument("--strength"); capability.set_defaults(func=coord_capabilities)
     mechanism = commands.add_parser("coord-mechanism-audit"); mechanism.add_argument("--metrics-file", type=Path, required=True); mechanism.set_defaults(func=coord_mechanism_audit)
     evolution = commands.add_parser("coord-evolution"); evolution.add_argument("action", choices=("propose", "evaluate")); evolution.add_argument("--metrics-file", type=Path); evolution.add_argument("--candidate-file", type=Path); evolution.add_argument("--proposal-id"); evolution.add_argument("--change"); evolution.add_argument("--rollback"); evolution.add_argument("--author"); evolution.set_defaults(func=coord_evolution)
     volley = commands.add_parser("coord-volley-plan"); volley.add_argument("--manifest-file", type=Path, required=True); volley.add_argument("--results-file", type=Path, required=True); volley.add_argument("--quota-remaining", type=int, required=True); volley.add_argument("--reserve", type=int, default=0); volley.add_argument("--wave-size", type=int, default=3); volley.set_defaults(func=coord_volley_plan)
@@ -5647,7 +5716,7 @@ def build_parser() -> argparse.ArgumentParser:
     chat_publish.add_argument("--workspace-id", help="bind the journal event to an AEP workspace")
     chat_read = commands.add_parser("coord-chat-read"); chat_read.add_argument("--agent", required=True); chat_read.add_argument("--after"); chat_read.add_argument("--latest", action="store_true", help="read the newest N events instead of paging forward from the cursor"); chat_read.add_argument("--limit", type=int, default=50); chat_read.add_argument("--include-raw", action="store_true"); chat_read.set_defaults(func=coord_chat_read)
     chat_ack = commands.add_parser("coord-chat-ack"); chat_ack.add_argument("--agent", required=True); chat_ack.add_argument("--through", required=True); chat_ack.set_defaults(func=coord_chat_ack)
-    session = commands.add_parser("coord-session-set"); session.add_argument("--agent", required=True); session.add_argument("--mode", choices=("sticky", "manual", "spawn-allowed"), default="sticky"); session.add_argument("--thread-id"); session.add_argument("--new-session-policy", choices=SESSION_POLICIES, default="forbid-by-default"); session.add_argument("--handoff-style", choices=HANDOFF_STYLES, default="digest-first"); session.add_argument("--notes"); session.set_defaults(func=coord_session_set)
+    session = commands.add_parser("coord-session-set", description="Write one agent's session policy file (mode, thread id, new-session policy, handoff style, notes)."); session.add_argument("--agent", required=True); session.add_argument("--mode", choices=("sticky", "manual", "spawn-allowed"), default="sticky"); session.add_argument("--thread-id"); session.add_argument("--new-session-policy", choices=SESSION_POLICIES, default="forbid-by-default"); session.add_argument("--handoff-style", choices=HANDOFF_STYLES, default="digest-first"); session.add_argument("--notes"); session.set_defaults(func=coord_session_set)
     wake = commands.add_parser("coord-wake"); wake.add_argument("--from", dest="sender", required=True); wake.add_argument("--to", required=True); wake.add_argument("--task", required=True); wake.add_argument("--reason", required=True); wake.add_argument("--budget", choices=WAKE_BUDGETS, default="one-shot"); wake.add_argument("--entrypoint"); wake.add_argument("--requires-user-auth", action="store_true"); wake.add_argument("--dry-run", action="store_true"); wake.add_argument("--allow-new-session", action="store_true"); wake.add_argument("--claim-timeout-seconds", type=int, default=600); wake.add_argument("--deliver-text"); wake.add_argument("--expires-in-hours", type=float, default=24.0); wake.add_argument("--defer-until"); wake.add_argument("--defer-on-exhaustion", action=argparse.BooleanOptionalAction, default=True); wake.set_defaults(func=coord_wake)
     wake.add_argument("--dispatch", action="store_true", help="hand only this wake to commander now")
     wake_dispatch = commands.add_parser("coord-wake-dispatch", help="preview/dispatch one queued wake; never tick unrelated orders")
@@ -5655,7 +5724,7 @@ def build_parser() -> argparse.ArgumentParser:
     wake_dispatch.add_argument("--apply", action="store_true")
     wake_dispatch.add_argument("--retry-deferred", action="store_true", help="explicit retry of a proven pre-input deferral")
     wake_dispatch.set_defaults(func=coord_wake_dispatch)
-    wake_status = commands.add_parser("coord-wake-status"); wake_status.add_argument("--tail", type=int, default=10); wake_status.set_defaults(func=coord_wake_status)
+    wake_status = commands.add_parser("coord-wake-status", description="Read-only wake pipeline status: queue/processing/done/failed counts, recent receipts and wake log tail."); wake_status.add_argument("--tail", type=int, default=10); wake_status.set_defaults(func=coord_wake_status)
     wake_cancel = commands.add_parser("coord-wake-cancel"); wake_cancel.add_argument("--id", required=True); wake_cancel.add_argument("--actor", required=True); wake_cancel.add_argument("--reason", required=True); wake_cancel.set_defaults(func=coord_wake_cancel)
     archive = commands.add_parser("coord-archive-stale"); archive.add_argument("--older-than-hours", type=float, default=24); archive.add_argument("--archive-name", default="archived-stale"); archive.add_argument("--all", action="store_true"); archive.set_defaults(func=coord_archive_stale)
     onboarding = commands.add_parser("coord-onboarding"); onboarding.add_argument("--agent", required=True); onboarding.set_defaults(func=coord_onboarding)
@@ -5891,6 +5960,45 @@ def build_parser() -> argparse.ArgumentParser:
     cockpit_cmd.add_argument("--workspace", type=Path, default=None, help="workspace holding runtime/events.jsonl for liveness")
     cockpit_cmd.add_argument("--state-only", action="store_true", help="print one read-only state snapshot as JSON and exit")
     cockpit_cmd.set_defaults(func=coord_cockpit)
+
+    supervisor_cmd = commands.add_parser(
+        "coord-supervisor",
+        help="one-process watchdog for coord-watch + coord-evolution-loop + coord-cockpit: single-instance lock, crash self-healing with exponential backoff, cascade shutdown; status reports health and the cockpit URL/token for the tray",
+        description="One-process watchdog for the unattended three-piece stack. Starts and monitors wake (coord-watch), evolution (coord-evolution-loop --watch, read-only unless --evolution-apply) and cockpit (coord-cockpit) as isolated child process groups, records every child exit in supervisor/audit.jsonl and restarts it after exponential backoff, and cascades a graceful terminate (then tree kill) to all children on SIGINT/SIGTERM or a stop marker. Single instance via supervisor/supervisor.lock (second run exits 3 ALREADY_RUNNING). 'status' is read-only: it merges supervisor/state.json with live pid checks and prints each component's health plus the cockpit URL and X-Cockpit-Token hint for the tray; 'stop' writes the external stop marker consumed by a running supervisor.",
+    )
+    supervisor_cmd.add_argument("action", nargs="?", choices=("run", "status", "stop"), default="run",
+                                help="run (default): start the watchdog; status: read-only health report; stop: write the external stop marker")
+    supervisor_cmd.add_argument("--json", action="store_true", help="with status: emit the full JSON report")
+    supervisor_cmd.add_argument("--workspace", type=Path, default=None,
+                                help="workspace passed to the children (default: discovered workspace root)")
+    supervisor_cmd.add_argument("--interval", type=float, default=2.0,
+                                help="watch/evolution poll interval in seconds passed to the children")
+    supervisor_cmd.add_argument("--port", type=int, default=8765, help="cockpit loopback port (default 8765)")
+    supervisor_cmd.add_argument("--token", default=None,
+                                help="fixed cockpit X-Cockpit-Token (default: random per supervisor run)")
+    supervisor_cmd.add_argument("--threshold", type=int, default=3,
+                                help="consecutive failures before creative destruction (passed to coord-evolution-loop)")
+    supervisor_cmd.add_argument("--evolution-apply", action="store_true",
+                                help="let the evolution child write challenges/destructions (default: read-only)")
+    supervisor_cmd.add_argument("--no-cockpit", action="store_true", help="do not start the cockpit child")
+    supervisor_cmd.add_argument("--no-evolution", action="store_true", help="do not start the evolution-loop child")
+    supervisor_cmd.add_argument("--reason", default="", help="with stop: optional reason stored in the stop marker")
+    supervisor_cmd.set_defaults(func=coord_supervisor_cmd)
+
+    federate_cmd = commands.add_parser(
+        "coord-federate",
+        help="read-only cross-machine federation: pull a remote 'coord-cockpit --state-only' snapshot (file, shared folder or http URL) after schema and sha256 checks into federation/peers/<name>.json, or list stored peers",
+        description="Lightweight pull-only federation for the local cockpit. 'pull' fetches one remote cockpit snapshot from a local file, a shared directory (cockpit-state.json / state.json / snapshot.json / <peer>.json) or an http(s) URL, validates schema aep-cockpit-state-v1 plus liveness/feed/summary/at, hashes the exact bytes (sha256), and atomically writes federation/peers/<peer_name>.json with liveness, feed summary, verification receipts and a pull receipt (also appended to federation/pull_receipts.jsonl). It never pushes, never contacts a remote writer and never touches local ledgers. 'list' is read-only and flags stale snapshots.",
+    )
+    federate_sub = federate_cmd.add_subparsers(dest="action", required=True)
+    federate_pull = federate_sub.add_parser("pull", help="fetch and store one remote cockpit snapshot (read-only)")
+    federate_pull.add_argument("--peer-name", required=True, help="local peer name ([a-z0-9][a-z0-9_.-]{0,63})")
+    federate_pull.add_argument("--source", required=True,
+                               help="remote snapshot source: local JSON file, shared directory, or http(s) URL of 'coord-cockpit --state-only'")
+    federate_pull.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds (default 10)")
+    federate_list = federate_sub.add_parser("list", help="read-only: list stored peers with staleness and hash")
+    federate_list.add_argument("--json", action="store_true", help="emit JSON (output is always JSON)")
+    federate_cmd.set_defaults(func=coord_federate_cmd)
 
     route = commands.add_parser("coord-route", help="decide which leg locates the input, from recorded receipts")
     route.add_argument("--observation", required=True, help="a coord-uia observe receipt, as JSON")

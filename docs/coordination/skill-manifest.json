@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 91,
+    "mutating": 93,
     "read-only": 30
   },
   "commands": [
@@ -228,8 +228,9 @@
           "required": true
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-ack-message",
+      "purpose": "Record a message ACK for one recipient and message id under acks/<agent>/; idempotent, proves acknowledgement only, not execution.",
       "risk": "mutating"
     },
     {
@@ -971,8 +972,9 @@
     },
     {
       "arguments": [],
-      "documented": false,
+      "documented": true,
       "name": "coord-bootstrap",
+      "purpose": "Create the coordination directory skeleton (messages, acks, sessions, wake queues, task_states, claims) and default session files.",
       "risk": "mutating"
     },
     {
@@ -1069,8 +1071,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-capabilities",
+      "purpose": "Declare an agent's capability chips/compilers/strengths with evidence and TTL, or match agents against a required chip, compiler or strength.",
       "risk": "mutating"
     },
     {
@@ -3756,6 +3759,29 @@
     {
       "arguments": [
         {
+          "choices": [
+            "list",
+            "pull"
+          ],
+          "dest": "action",
+          "flags": [],
+          "kind": "positional",
+          "nargs": "A...",
+          "required": true
+        }
+      ],
+      "documented": true,
+      "name": "coord-federate",
+      "purpose": "Lightweight pull-only federation for the local cockpit.",
+      "risk": "mutating",
+      "subcommands": [
+        "list",
+        "pull"
+      ]
+    },
+    {
+      "arguments": [
+        {
           "dest": "agent",
           "flags": [
             "--agent"
@@ -5500,8 +5526,9 @@
           "required": true
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-process-probe",
+      "purpose": "Read-only probe of one pid: command line, executable path and parent chain via toolhelp and NtQueryInformationProcess.",
       "risk": "read-only"
     },
     {
@@ -6235,8 +6262,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-session-set",
+      "purpose": "Write one agent's session policy file (mode, thread id, new-session policy, handoff style, notes).",
       "risk": "mutating"
     },
     {
@@ -6322,6 +6350,130 @@
       "name": "coord-status",
       "purpose": "Print a JSON summary of the coordination zone: per-agent session state, unread mailbox counts, wake queue/done/failed/pending counts and every task_states/*.",
       "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
+          "choices": [
+            "run",
+            "status",
+            "stop"
+          ],
+          "default": "run",
+          "dest": "action",
+          "flags": [],
+          "help": "run (default): start the watchdog; status: read-only health report; stop: write the external stop marker",
+          "kind": "positional",
+          "nargs": "?",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "json",
+          "flags": [
+            "--json"
+          ],
+          "help": "with status: emit the full JSON report",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "help": "workspace passed to the children (default: discovered workspace root)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 2.0,
+          "dest": "interval",
+          "flags": [
+            "--interval"
+          ],
+          "help": "watch/evolution poll interval in seconds passed to the children",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 8765,
+          "dest": "port",
+          "flags": [
+            "--port"
+          ],
+          "help": "cockpit loopback port (default 8765)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "token",
+          "flags": [
+            "--token"
+          ],
+          "help": "fixed cockpit X-Cockpit-Token (default: random per supervisor run)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 3,
+          "dest": "threshold",
+          "flags": [
+            "--threshold"
+          ],
+          "help": "consecutive failures before creative destruction (passed to coord-evolution-loop)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "evolution_apply",
+          "flags": [
+            "--evolution-apply"
+          ],
+          "help": "let the evolution child write challenges/destructions (default: read-only)",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "no_cockpit",
+          "flags": [
+            "--no-cockpit"
+          ],
+          "help": "do not start the cockpit child",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "no_evolution",
+          "flags": [
+            "--no-evolution"
+          ],
+          "help": "do not start the evolution-loop child",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "reason",
+          "flags": [
+            "--reason"
+          ],
+          "help": "with stop: optional reason stored in the stop marker",
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-supervisor",
+      "purpose": "One-process watchdog for the unattended three-piece stack.",
+      "risk": "mutating"
     },
     {
       "arguments": [
@@ -7481,8 +7633,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-wake-status",
+      "purpose": "Read-only wake pipeline status: queue/processing/done/failed counts, recent receipts and wake log tail.",
       "risk": "mutating"
     },
     {
@@ -8358,8 +8511,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "inspect",
+      "purpose": "Read-only system inspection: sessions, unread mail, wake queue, stale wake requests and recent kernel checkpoints.",
       "risk": "read-only"
     },
     {
@@ -8417,8 +8571,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "join",
+      "purpose": "Join the workspace collaboration as one agent: prints the continuation plan, unread mail digest, claim guidance and join verdict (JSON or --markdown).",
       "risk": "mutating"
     },
     {
@@ -8914,8 +9069,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "route",
+      "purpose": "Route one human intent for an agent to the next bounded action (JSON or --markdown); read-only, never widens a verdict via --propose.",
       "risk": "mutating"
     },
     {
@@ -8946,8 +9102,9 @@
           "required": true
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "status",
+      "purpose": "Read-only round status: committed and missing cells, revealed cells, hold state and ledger validity for one --round-id.",
       "risk": "read-only"
     },
     {
@@ -9046,14 +9203,15 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "workspace-init",
+      "purpose": "Initialise a workspace: write .",
       "risk": "mutating"
     }
   ],
-  "count": 137,
-  "digest": "sha256:af489e52b484da1a49bdd366cdb97daef985158dbce9f554efdd6f49261e7792",
-  "documented": 82,
+  "count": 139,
+  "digest": "sha256:ad3090a3becc2ce945f3be3e0e9d926eb27e6fa0d50e4aa013d52dd1a77b057f",
+  "documented": 95,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {
@@ -9095,5 +9253,5 @@
     }
   ],
   "schema": "aep-skill-manifest-v1",
-  "undocumented": 55
+  "undocumented": 44
 }

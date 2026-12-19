@@ -495,6 +495,7 @@ def _trigger_destruction(root: Path, task: str, task_state: dict, failures: list
             to_agent=candidate,
             reason="creative destruction reconstruction",
             negative_constraints=brief_constraints or None,
+            subagent_fanout={"required": True},
         )
         next_commands = [f"aep --coord-root {root} coord-claim --agent {candidate} --task {task}"]
     record = {
@@ -574,7 +575,12 @@ def _issue_challenge(root: Path, task: str, event: dict, *, apply: bool, moment:
         raw_hook={"origin": "evolution-loop", "type": CHALLENGE_ACTION,
                   "challenge_id": payload["id"], "task": task,
                   "source_agent": source_agent, "target": target,
-                  "source_event": event.get("id")},
+                  "source_event": event.get("id"),
+                  # A falsification challenge is a high-difficulty dispatch:
+                  # the receiver should fan out subagents inside its own
+                  # session (implementer / verifier / self_critic) and submit
+                  # only the converged counter-evidence to the shared bus.
+                  "subagent_fanout": role_contract.subagent_fanout_spec(True)},
     )
     action.update({
         "challenge_id": payload["id"],

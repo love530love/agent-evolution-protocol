@@ -1,0 +1,773 @@
+"""One-process watchdog for the unattended three-piece stack.
+
+``aep coord-supervisor`` owns the lifecycle of the three long-running
+coordination processes instead of leaving an operator to start and babysit
+three terminals:
+
+* ``wake``      -> ``aep coord-watch`` (event-driven wake watcher)
+* ``evolution`` -> ``aep coord-evolution-loop --watch`` (read-only unless
+  ``--evolution-apply``)
+* ``cockpit``   -> ``aep coord-cockpit`` (loopback control tower)
+
+Design invariants:
+
+* **Single instance** - the supervisor holds
+  :class:`wake_daemon.SingleInstanceLock` on ``supervisor/supervisor.lock``; a
+  second invocation prints ``ALREADY_RUNNING`` and exits with code 3.
+* **Crash self-healing** - every unexpected child exit appends an audit line
+  (``supervisor/audit.jsonl``) and schedules a restart with exponential
+  backoff; a component that ran at least ``healthy_seconds`` before dying
+  resets the failure streak.
+* **No orphan processes on Windows** - children are started in their own
+  process group (``CREATE_NEW_PROCESS_GROUP`` on Windows, ``start_new_session``
+  on POSIX), shutdown first calls ``terminate()``, waits the grace period and
+  then kills the whole process tree (``taskkill /PID <pid> /T /F`` on Windows,
+  ``killpg`` on POSIX).
+* **Observable status** - ``supervisor/state.json`` is atomically rewritten
+  after every change and ``status_report()`` is a read-only projection used by
+  ``aep coord-supervisor status [--json]`` and the Windows tray script.
+
+Note: ``coordination/supervisor.py`` is the older commander-tick supervisor
+(``aep-supervisor.heartbeat.json``).  This module is the process watchdog
+behind ``aep coord-supervisor`` and deliberately does not touch that contract.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable
+from uuid import uuid4
+
+from . import wake_daemon
+
+SCHEMA = "aep-coord-supervisor-v1"
+STATE_SCHEMA = "aep-coord-supervisor-state-v1"
+AUDIT_SCHEMA = "aep-coord-supervisor-audit-v1"
+STOP_SCHEMA = "aep-coord-supervisor-stop-v1"
+SUPERVISOR_DIR = "supervisor"
+STATE_NAME = "state.json"
+AUDIT_NAME = "audit.jsonl"
+STOP_NAME = "stop.json"
+LOCK_NAME = "supervisor.lock"
+LOG_DIR = "logs"
+COMPONENTS = ("wake", "evolution", "cockpit")
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+DEFAULT_INTERVAL = 2.0
+DEFAULT_THRESHOLD = 3
+DEFAULT_BACKOFF_BASE = 1.0
+DEFAULT_BACKOFF_MAX = 30.0
+DEFAULT_HEALTHY_SECONDS = 60.0
+DEFAULT_GRACE_SECONDS = 5.0
+DEFAULT_POLL_SECONDS = 0.5
+EXIT_ALREADY_RUNNING = 3
+
+
+# --------------------------------------------------------------------------- #
+# paths / time helpers
+# --------------------------------------------------------------------------- #
+def _root(root: str | os.PathLike) -> Path:
+    return Path(root)
+
+
+def _iso(now: object = None) -> str:
+    if now is None:
+        return datetime.now(timezone.utc).isoformat()
+    if isinstance(now, datetime):
+        moment = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+        return moment.isoformat()
+    if isinstance(now, (int, float)) and not isinstance(now, bool):
+        return datetime.fromtimestamp(float(now), timezone.utc).isoformat()
+    return str(now)
+
+
+def supervisor_dir(root: str | os.PathLike) -> Path:
+    return _root(root) / SUPERVISOR_DIR
+
+
+def state_path(root: str | os.PathLike) -> Path:
+    return supervisor_dir(root) / STATE_NAME
+
+
+def audit_path(root: str | os.PathLike) -> Path:
+    return supervisor_dir(root) / AUDIT_NAME
+
+
+def stop_path(root: str | os.PathLike) -> Path:
+    return supervisor_dir(root) / STOP_NAME
+
+
+def lock_path(root: str | os.PathLike) -> Path:
+    return supervisor_dir(root) / LOCK_NAME
+
+
+def log_path(root: str | os.PathLike, component: str) -> Path:
+    return supervisor_dir(root) / LOG_DIR / f"{component}.log"
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _atomic_write(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + "." + uuid4().hex + ".tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def append_audit(root: str | os.PathLike, event: dict, *, now: object = None) -> dict:
+    """Append one immutable supervisor audit line (fsync'd)."""
+    record = {
+        "schema": AUDIT_SCHEMA,
+        "at": _iso(now),
+        **event,
+    }
+    path = audit_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    return record
+
+
+def read_audit(root: str | os.PathLike, *, limit: int = 50) -> list[dict]:
+    path = audit_path(root)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    rows: list[dict] = []
+    for line in lines[-max(1, int(limit)):]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def _empty_state(root: Path, *, workspace: str | None = None) -> dict:
+    return {
+        "schema": STATE_SCHEMA,
+        "coord_root": str(root),
+        "workspace": str(workspace) if workspace else None,
+        "supervisor": {
+            "pid": None,
+            "status": "stopped",
+            "started_at": "",
+            "updated_at": "",
+            "stopped_at": "",
+            "cycle": 0,
+            "stop_reason": "",
+        },
+        "components": {
+            name: {
+                "name": name,
+                "enabled": True,
+                "status": "stopped",
+                "pid": None,
+                "restarts": 0,
+                "failures": 0,
+                "started_at": "",
+                "exited_at": "",
+                "last_exit_code": None,
+                "last_error": "",
+                "next_restart_at": "",
+                "log_file": str(log_path(root, name)),
+            }
+            for name in COMPONENTS
+        },
+        "cockpit": {
+            "enabled": True,
+            "host": DEFAULT_HOST,
+            "port": DEFAULT_PORT,
+            "url": f"http://{DEFAULT_HOST}:{DEFAULT_PORT}/",
+            "token": "",
+            "token_hint": "POST requests need X-Cockpit-Token; the cockpit page embeds it.",
+        },
+        "updated_at": "",
+    }
+
+
+def read_state(root: str | os.PathLike) -> dict:
+    """Read-only view of the last persisted supervisor state."""
+    base = _root(root)
+    data = _read_json(state_path(base))
+    state = _empty_state(base)
+    if isinstance(data, dict) and data.get("schema") == STATE_SCHEMA:
+        supervisor = data.get("supervisor")
+        if isinstance(supervisor, dict):
+            state["supervisor"].update(supervisor)
+        components = data.get("components")
+        if isinstance(components, dict):
+            for name in COMPONENTS:
+                row = components.get(name)
+                if isinstance(row, dict):
+                    state["components"][name].update(row)
+        cockpit = data.get("cockpit")
+        if isinstance(cockpit, dict):
+            state["cockpit"].update(cockpit)
+        cockpit_row = state["cockpit"]
+        if not str(cockpit_row.get("url") or "").strip():
+            cockpit_row["url"] = (
+                f"http://{cockpit_row.get('host') or DEFAULT_HOST}:"
+                f"{cockpit_row.get('port') or DEFAULT_PORT}/")
+        for key in ("workspace", "updated_at"):
+            if key in data:
+                state[key] = data[key]
+    return state
+
+
+# --------------------------------------------------------------------------- #
+# external stop signal
+# --------------------------------------------------------------------------- #
+def stop_requested(root: str | os.PathLike) -> dict | None:
+    data = _read_json(stop_path(root))
+    if isinstance(data, dict) and data.get("schema") == STOP_SCHEMA:
+        return data
+    return None
+
+
+def request_stop(root: str | os.PathLike, *, actor: str = "human",
+                 reason: str = "", now: object = None) -> dict:
+    """Write the external stop marker consumed by a running supervisor."""
+    record = {
+        "schema": STOP_SCHEMA,
+        "actor": str(actor or "human")[:64],
+        "reason": str(reason or "")[:300],
+        "at": _iso(now),
+    }
+    _atomic_write(stop_path(root), record)
+    return record
+
+
+def clear_stop(root: str | os.PathLike) -> bool:
+    path = stop_path(root)
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# child command construction
+# --------------------------------------------------------------------------- #
+def _child_env(env: dict | None = None) -> dict:
+    merged = dict(os.environ if env is None else env)
+    package_dir = Path(__file__).resolve().parents[1]
+    parent = package_dir.parent
+    if (parent / "agent_evolution_protocol").is_dir():
+        existing = merged.get("PYTHONPATH", "")
+        parts = [item for item in existing.split(os.pathsep) if item]
+        if str(parent) not in parts:
+            merged["PYTHONPATH"] = os.pathsep.join([str(parent), *parts])
+    return merged
+
+
+def _cli_prefix(root: Path, *, python: str | None = None) -> list[str]:
+    exe = python or sys.executable
+    return [exe, "-m", "agent_evolution_protocol", "--coord-root", str(root)]
+
+
+def build_commands(root: str | os.PathLike, *, workspace: str | os.PathLike | None = None,
+                   interval: float = DEFAULT_INTERVAL, port: int = DEFAULT_PORT,
+                   token: str | None = None, threshold: int = DEFAULT_THRESHOLD,
+                   evolution_apply: bool = False, enable_cockpit: bool = True,
+                   enable_evolution: bool = True,
+                   python: str | None = None) -> dict[str, list[str]]:
+    """Build the argv for each enabled component (no process is started)."""
+    base = _root(root).resolve()
+    workspace_path = str(Path(workspace).resolve()) if workspace else str(base.parent)
+    prefix = _cli_prefix(base, python=python)
+    commands: dict[str, list[str]] = {}
+    commands["wake"] = [
+        *prefix, "coord-watch",
+        "--workspace", workspace_path,
+        "--interval", str(float(interval)),
+    ]
+    if enable_evolution:
+        evolution = [
+            *prefix, "coord-evolution-loop",
+            "--watch",
+            "--interval", str(float(interval)),
+            "--threshold", str(int(threshold)),
+            "--workspace", workspace_path,
+        ]
+        if evolution_apply:
+            evolution.append("--apply")
+        commands["evolution"] = evolution
+    if enable_cockpit:
+        cockpit = [
+            *prefix, "coord-cockpit",
+            "--host", DEFAULT_HOST,
+            "--port", str(int(port)),
+            "--workspace", workspace_path,
+        ]
+        if token:
+            cockpit.extend(["--token", str(token)])
+        commands["cockpit"] = cockpit
+    return commands
+
+
+# --------------------------------------------------------------------------- #
+# child process lifecycle
+# --------------------------------------------------------------------------- #
+def _force_kill(proc: Any) -> bool:
+    """Kill the whole child process tree; returns True when a tree kill ran."""
+    pid = getattr(proc, "pid", None)
+    if os.name == "nt" and pid:
+        taskkill = shutil.which("taskkill")
+        if taskkill:
+            try:
+                subprocess.run(
+                    [taskkill, "/PID", str(pid), "/T", "/F"],
+                    capture_output=True, text=True, timeout=10, check=False)
+                return True
+            except Exception:  # noqa: BLE001 - fall back to proc.kill
+                pass
+    elif pid:
+        try:
+            os.killpg(os.getpgid(int(pid)), signal.SIGKILL)
+            return True
+        except Exception:  # noqa: BLE001 - fall back to proc.kill
+            pass
+    try:
+        proc.kill()
+    except Exception:  # noqa: BLE001 - already gone
+        pass
+    return False
+
+
+class Supervisor:
+    """Process watchdog for ``wake`` + ``evolution`` + ``cockpit``."""
+
+    def __init__(self, root: str | os.PathLike, *,
+                 workspace: str | os.PathLike | None = None,
+                 interval: float = DEFAULT_INTERVAL,
+                 port: int = DEFAULT_PORT,
+                 token: str | None = None,
+                 enable_cockpit: bool = True,
+                 enable_evolution: bool = True,
+                 evolution_apply: bool = False,
+                 threshold: int = DEFAULT_THRESHOLD,
+                 backoff_base: float = DEFAULT_BACKOFF_BASE,
+                 backoff_max: float = DEFAULT_BACKOFF_MAX,
+                 healthy_seconds: float = DEFAULT_HEALTHY_SECONDS,
+                 grace_seconds: float = DEFAULT_GRACE_SECONDS,
+                 poll_seconds: float = DEFAULT_POLL_SECONDS,
+                 max_cycles: int | None = None,
+                 max_seconds: float | None = None,
+                 stop_event: threading.Event | None = None,
+                 stream=None,
+                 popen_factory: Callable[..., Any] | None = None,
+                 clock: Callable[[], float] = time.time,
+                 sleep: Callable[[float], None] = time.sleep,
+                 python: str | None = None,
+                 env: dict | None = None):
+        self.root = _root(root).resolve()
+        self.workspace = str(Path(workspace).resolve()) if workspace else str(self.root.parent)
+        self.interval = float(interval)
+        self.port = int(port)
+        self.token = str(token) if token else (secrets.token_hex(16) if enable_cockpit else "")
+        self.enable_cockpit = bool(enable_cockpit)
+        self.enable_evolution = bool(enable_evolution)
+        self.evolution_apply = bool(evolution_apply)
+        self.threshold = int(threshold)
+        self.backoff_base = float(backoff_base)
+        self.backoff_max = float(backoff_max)
+        self.healthy_seconds = float(healthy_seconds)
+        self.grace_seconds = float(grace_seconds)
+        self.poll_seconds = float(poll_seconds)
+        self.max_cycles = max_cycles
+        self.max_seconds = max_seconds
+        self._stop_event = stop_event or threading.Event()
+        self._stop_reason = ""
+        self._stream = stream or sys.stdout
+        self._popen = popen_factory or subprocess.Popen
+        self._clock = clock
+        self._sleep = sleep
+        self._python = python
+        self._env = _child_env(env)
+        self._procs: dict[str, Any] = {}
+        self._handles: dict[str, Any] = {}
+        self._started_epoch: dict[str, float] = {}
+        self._next_restart: dict[str, float] = {}
+        self._ever_started: set[str] = set()
+        self._state = _empty_state(self.root, workspace=self.workspace)
+        self._enabled = {
+            "wake": True,
+            "evolution": self.enable_evolution,
+            "cockpit": self.enable_cockpit,
+        }
+
+    # ---- state helpers --------------------------------------------------- #
+    def _save_state(self) -> None:
+        self._state["updated_at"] = _iso(self._clock())
+        _atomic_write(state_path(self.root), self._state)
+
+    def _audit(self, event: str, **fields: Any) -> None:
+        append_audit(self.root, {"event": event, **fields}, now=self._clock())
+
+    def _prepare_state(self) -> None:
+        self._state = _empty_state(self.root, workspace=self.workspace)
+        self._state["supervisor"].update({
+            "pid": os.getpid(),
+            "status": "starting",
+            "started_at": _iso(self._clock()),
+            "updated_at": _iso(self._clock()),
+            "cycle": 0,
+            "stop_reason": "",
+        })
+        self._state["cockpit"].update({
+            "enabled": self.enable_cockpit,
+            "host": DEFAULT_HOST,
+            "port": self.port,
+            "url": f"http://{DEFAULT_HOST}:{self.port}/",
+            "token": self.token,
+            "token_hint": (
+                "POST requests need X-Cockpit-Token; the cockpit page embeds it."
+                if self.token else
+                "cockpit disabled or no token recorded"
+            ),
+        })
+        for name in COMPONENTS:
+            row = self._state["components"][name]
+            row["enabled"] = self._enabled[name]
+            row["status"] = "pending" if self._enabled[name] else "disabled"
+            row["log_file"] = str(log_path(self.root, name))
+
+    # ---- child management ------------------------------------------------ #
+    def _commands(self) -> dict[str, list[str]]:
+        return build_commands(
+            self.root, workspace=self.workspace, interval=self.interval,
+            port=self.port, token=self.token or None, threshold=self.threshold,
+            evolution_apply=self.evolution_apply,
+            enable_cockpit=self.enable_cockpit,
+            enable_evolution=self.enable_evolution,
+            python=self._python)
+
+    def _start_component(self, name: str, cmd: list[str], now: float) -> None:
+        log_file = log_path(self.root, name)
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        handle = log_file.open("ab")
+        kwargs: dict[str, Any] = {
+            "cwd": str(self.root.parent),
+            "stdin": subprocess.DEVNULL,
+            "stdout": handle,
+            "stderr": subprocess.STDOUT,
+            "env": self._env,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            kwargs["start_new_session"] = True
+        try:
+            proc = self._popen(cmd, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - a failed spawn is a crash
+            handle.close()
+            self._record_exit(name, None, now, error=f"spawn_failed:{type(exc).__name__}",
+                              uptime=0.0)
+            return
+        self._procs[name] = proc
+        self._handles[name] = handle
+        self._started_epoch[name] = now
+        restart = name in self._ever_started
+        self._ever_started.add(name)
+        row = self._state["components"][name]
+        row.update({
+            "status": "running",
+            "pid": getattr(proc, "pid", None),
+            "started_at": _iso(now),
+            "last_error": "",
+        })
+        if restart:
+            row["restarts"] = int(row.get("restarts") or 0) + 1
+        self._next_restart[name] = 0.0
+        self._audit("component_started", component=name, pid=row["pid"],
+                    restart=restart, command=cmd)
+
+    def _close_handle(self, name: str) -> None:
+        handle = self._handles.pop(name, None)
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+    def _record_exit(self, name: str, code: int | None, now: float, *,
+                     error: str = "", uptime: float = 0.0) -> None:
+        row = self._state["components"][name]
+        if uptime >= self.healthy_seconds:
+            failures = 1
+        else:
+            failures = int(row.get("failures") or 0) + 1
+        backoff = min(self.backoff_max, self.backoff_base * (2 ** (failures - 1)))
+        self._next_restart[name] = now + backoff
+        row.update({
+            "status": "backoff",
+            "pid": None,
+            "exited_at": _iso(now),
+            "last_exit_code": code,
+            "last_error": error or f"exit_code={code}",
+            "failures": failures,
+            "next_restart_at": _iso(now + backoff),
+        })
+        self._audit("component_exited", component=name, exit_code=code,
+                    uptime_seconds=round(uptime, 3), failures=failures,
+                    backoff_seconds=backoff, next_restart_at=_iso(now + backoff),
+                    error=error)
+
+    def _poll_component(self, name: str, now: float) -> None:
+        proc = self._procs.get(name)
+        if proc is None:
+            row = self._state["components"][name]
+            due = self._next_restart.get(name, 0.0)
+            if now < due:
+                row["status"] = "backoff"
+                return
+            cmd = self._commands().get(name)
+            if not cmd:
+                row["status"] = "disabled"
+                return
+            self._start_component(name, cmd, now)
+            return
+        code = proc.poll()
+        if code is None:
+            self._state["components"][name]["status"] = "running"
+            return
+        started = self._started_epoch.get(name, now)
+        self._procs.pop(name, None)
+        self._close_handle(name)
+        self._record_exit(name, code, now, uptime=max(0.0, now - started))
+
+    def _stop_child(self, name: str, proc: Any) -> None:
+        pid = getattr(proc, "pid", None)
+        self._audit("component_stopping", component=name, pid=pid)
+        forced = False
+        try:
+            proc.terminate()
+        except Exception:  # noqa: BLE001 - already gone
+            pass
+        try:
+            proc.wait(timeout=self.grace_seconds)
+        except subprocess.TimeoutExpired:
+            forced = bool(_force_kill(proc))
+            try:
+                proc.wait(timeout=self.grace_seconds)
+            except Exception:  # noqa: BLE001 - best effort after kill
+                pass
+        except Exception:  # noqa: BLE001 - fake/terminated process
+            pass
+        self._audit("component_stopped", component=name, pid=pid, forced=forced)
+
+    def _shutdown(self) -> None:
+        self._state["supervisor"]["status"] = "stopping"
+        self._save_state()
+        for name in COMPONENTS:
+            proc = self._procs.pop(name, None)
+            if proc is not None:
+                self._stop_child(name, proc)
+            self._close_handle(name)
+            row = self._state["components"][name]
+            row["pid"] = None
+            if self._enabled[name]:
+                row["status"] = "stopped"
+            else:
+                row["status"] = "disabled"
+        self._state["supervisor"].update({
+            "status": "stopped",
+            "stopped_at": _iso(self._clock()),
+            "stop_reason": self._stop_reason,
+        })
+        self._save_state()
+        self._audit("supervisor_stopped", reason=self._stop_reason)
+        clear_stop(self.root)
+
+    # ---- main loop ------------------------------------------------------- #
+    def run(self) -> int:
+        lock = wake_daemon.SingleInstanceLock(lock_path(self.root))
+        if not lock.acquire():
+            print(json.dumps({
+                "schema": SCHEMA,
+                "status": "ALREADY_RUNNING",
+                "lock": str(lock_path(self.root)),
+            }, ensure_ascii=False), file=self._stream, flush=True)
+            return EXIT_ALREADY_RUNNING
+        previous_handlers: dict = {}
+
+        def _handle(signum, _frame):
+            self._stop_reason = f"signal:{signum}"
+            self._stop_event.set()
+
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            try:
+                previous_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle)
+            except (ValueError, OSError):
+                pass
+        started = self._clock()
+        cycles = 0
+        try:
+            self._prepare_state()
+            self._save_state()
+            self._audit("supervisor_started", pid=os.getpid(),
+                        components=[name for name in COMPONENTS if self._enabled[name]],
+                        workspace=self.workspace)
+            self._state["supervisor"]["status"] = "running"
+            while True:
+                now = self._clock()
+                marker = stop_requested(self.root)
+                if marker is not None:
+                    self._stop_reason = "stop-file"
+                    self._audit("stop_marker_consumed", actor=marker.get("actor", ""),
+                                reason=marker.get("reason", ""))
+                    break
+                if self._stop_event.is_set():
+                    self._stop_reason = self._stop_reason or "stop-event"
+                    break
+                if self.max_seconds is not None and now - started >= self.max_seconds:
+                    self._stop_reason = self._stop_reason or "max-seconds"
+                    break
+                if self.max_cycles is not None and cycles >= self.max_cycles:
+                    self._stop_reason = self._stop_reason or "max-cycles"
+                    break
+                cycles += 1
+                for name in COMPONENTS:
+                    if not self._enabled[name]:
+                        continue
+                    self._poll_component(name, now)
+                self._state["supervisor"]["cycle"] = cycles
+                self._state["supervisor"]["updated_at"] = _iso(now)
+                self._save_state()
+                if self.max_cycles is not None and cycles >= self.max_cycles:
+                    self._stop_reason = self._stop_reason or "max-cycles"
+                    break
+                self._sleep(self.poll_seconds)
+            return 0
+        finally:
+            try:
+                self._shutdown()
+            finally:
+                lock.release()
+                for sig, handler in previous_handlers.items():
+                    try:
+                        signal.signal(sig, handler)
+                    except (ValueError, OSError):
+                        pass
+
+
+def run_supervisor(root: str | os.PathLike, **kwargs: Any) -> int:
+    """Convenience wrapper: build a :class:`Supervisor` and run it."""
+    return Supervisor(root, **kwargs).run()
+
+
+# --------------------------------------------------------------------------- #
+# read-only status projection
+# --------------------------------------------------------------------------- #
+def _pid_alive(pid: Any) -> bool | None:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        from .process_identity import alive
+
+        return alive(pid)
+    except Exception:  # noqa: BLE001 - unknown is honest
+        return None
+
+
+def status_report(root: str | os.PathLike) -> dict:
+    """Read-only aggregation for ``coord-supervisor status`` and the tray."""
+    base = _root(root)
+    state = read_state(base)
+    supervisor = dict(state.get("supervisor") or {})
+    alive = _pid_alive(supervisor.get("pid"))
+    running = bool(supervisor.get("status") == "running" and alive is True)
+    components: dict[str, dict] = {}
+    for name in COMPONENTS:
+        row = dict(state["components"][name])
+        row["alive"] = _pid_alive(row.get("pid")) if row.get("pid") else None
+        components[name] = row
+    cockpit = dict(state.get("cockpit") or {})
+    if cockpit.get("enabled") and not cockpit.get("url"):
+        cockpit["url"] = f"http://{DEFAULT_HOST}:{cockpit.get('port') or DEFAULT_PORT}/"
+    return {
+        "schema": SCHEMA,
+        "at": _iso(),
+        "coord_root": str(base),
+        "running": running,
+        "supervisor": {
+            **supervisor,
+            "pid_alive": alive,
+        },
+        "components": components,
+        "cockpit": cockpit,
+        "audit_tail": read_audit(base, limit=5),
+    }
+
+
+def render_status(report: dict) -> str:
+    """Short human-readable status text for terminals without JSON tooling."""
+    lines = [
+        f"AEP coordinator supervisor: {'RUNNING' if report.get('running') else 'STOPPED'} "
+        f"(pid={report.get('supervisor', {}).get('pid')})",
+        f"coord_root: {report.get('coord_root', '')}",
+    ]
+    for name in COMPONENTS:
+        row = report.get("components", {}).get(name, {})
+        detail = (
+            f"  {name:9s} {str(row.get('status', 'unknown')):8s} "
+            f"pid={row.get('pid')} restarts={row.get('restarts', 0)} "
+            f"failures={row.get('failures', 0)}"
+        )
+        if row.get("next_restart_at"):
+            detail += f" next_restart_at={row['next_restart_at']}"
+        if row.get("last_error"):
+            detail += f" last_error={row['last_error']}"
+        lines.append(detail)
+    cockpit = report.get("cockpit", {})
+    if cockpit.get("enabled"):
+        lines.append(f"cockpit: {cockpit.get('url', '')}")
+        if cockpit.get("token"):
+            lines.append(f"token: {cockpit['token']}  (header X-Cockpit-Token)")
+        if cockpit.get("token_hint"):
+            lines.append(f"token_hint: {cockpit['token_hint']}")
+    return "\n".join(lines)
+
+
+__all__ = [
+    "SCHEMA", "STATE_SCHEMA", "AUDIT_SCHEMA", "STOP_SCHEMA", "COMPONENTS",
+    "EXIT_ALREADY_RUNNING", "supervisor_dir", "state_path", "audit_path",
+    "stop_path", "lock_path", "log_path", "read_state", "append_audit",
+    "read_audit", "stop_requested", "request_stop", "clear_stop",
+    "build_commands", "Supervisor", "run_supervisor", "status_report",
+    "render_status",
+]
