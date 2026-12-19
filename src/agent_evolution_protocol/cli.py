@@ -949,6 +949,11 @@ def coord_live(args: argparse.Namespace) -> int:
             raise ProtocolError("coord-live ask requires --text or --text-file")
         if not text.strip():
             raise ProtocolError("message body is empty")
+        # Liveness is sampled before the letter is published: a fast server
+        # can answer and exit between publish and this read, which would make
+        # target.live false even though the target was live and replied.
+        presence = live_channel.presence_of(root, receiver)
+        target_live = bool(presence and presence["fresh"])
         mid = live_channel.new_message_id()
         msg = {"id": mid, "at": utc_now(), "sender": sender, "to": receiver,
                "topic": args.topic, "kind": "question", "text": text}
@@ -961,8 +966,6 @@ def coord_live(args: argparse.Namespace) -> int:
                 sender=sender, kind="question", allow_launch=bool(args.allow_launch))
             msg["desktop_delivery"] = delivery
             atomic_write_json(coord_file(root, "messages", receiver, f"{mid}.json"), msg)
-        presence = live_channel.presence_of(root, receiver)
-        target_live = bool(presence and presence["fresh"])
         timeout = args.timeout if args.timeout is not None else (60.0 if target_live else 0.0)
         started = time.monotonic()
         result = live_channel.wait_for_reply(

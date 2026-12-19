@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.16 — Fix a race in `coord-live ask`: sample target liveness before publishing
+
+The v0.7.15 `main` CI run failed on `windows-latest / 3.12` in `test_ask_waits_for_reply_and_returns_it_with_latency`: `out["target"]["live"] is False` even though the reply arrived (`code == 0`, text `OK-42`, matching `in_reply_to`). The reply path was fine; the report was wrong. `coord-live ask` sampled the target's presence **after** publishing the letter, so a fast `serve` (instant adapter, `max_messages=1`) could answer, exit and clear its presence before that read. Liveness is now sampled **before** the letter is published — the question being answered is "was the target live when we asked".
+
+- `coord-live ask`: read `presence_of(root, receiver)` and compute `target_live` before writing/publishing the message; `timeout` still derives from it, and `target.live` no longer depends on how fast the server replies.
+- Tests: full suite 3,077 passed, 11 skipped, 1 pre-existing environment failure (`tests/test_windows_job.py::WindowsJobTests::test_contained_test_cannot_request_breakaway`), 1,126 subtests passed.
+
 ## 0.7.15 — Situation board: any agent can see the whole fight and take over
 
 A second agent arriving mid-flight could not answer "what is running, who is on it, is it stuck or dead, and what do I run to take over". `runtime-status` projected the ledger but only with an explicit `--workspace` and with no clock or liveness; `coord-live who` showed listeners, not what they were working on; `coord-triage` read `task_states/` not the runtime ledger; and `aep do` had no heartbeat, so an in-flight attempt was indistinguishable from a dead driver's orphan, and resuming silently fenced it. Design and evidence: `docs/coordination/SITUATION_AND_TAKEOVER_20261218.zh-CN.md`.
