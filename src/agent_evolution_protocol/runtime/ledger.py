@@ -1052,7 +1052,10 @@ class Ledger:
         open_deadline = time.monotonic() + 30.0
         while True:
             try:
-                handle = self.lock_path.open("a+b")
+                # Unbuffered: the lock byte is written before the byte-range
+                # lock is taken, and a buffered flush failing with EACCES
+                # would leave data behind in the buffer to fail again on close.
+                handle = self.lock_path.open("a+b", buffering=0)
                 break
             except PermissionError:
                 if time.monotonic() >= open_deadline:
@@ -1061,8 +1064,14 @@ class Ledger:
         with handle:
             handle.seek(0, 2)
             if handle.tell() == 0:
-                handle.write(b"0")
-                handle.flush()
+                try:
+                    handle.write(b"0")
+                except PermissionError:
+                    # Another process created the file between our open and
+                    # write and already holds the byte-range lock on offset 0;
+                    # its lock byte is the one we need, so fall through to the
+                    # lock wait below instead of failing the append.
+                    pass
             handle.seek(0)
             if os.name == "nt":
                 import msvcrt

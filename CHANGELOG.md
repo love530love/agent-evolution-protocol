@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.20 — Fix a Windows ledger-lock race between concurrent first writers
+
+Observed in the v0.7.19 tag CI (`windows-latest`, Python 3.10): `tests/test_runtime_ledger.py::test_concurrent_processes_append_once_and_serialise` failed in one spawned worker with `PermissionError: [Errno 13]` at `runtime/ledger.py` `handle.flush()` while writing the initial lock byte. The same commit had passed the main-branch matrix, so it is a race, not a regression from the safety gate.
+
+- **Root cause**: the lock byte was written to the freshly created `ledger.lock` *before* the byte-range lock was acquired. Two processes opening the file at size 0 both saw `tell() == 0`; process A wrote `0` and locked offset 0, then process B wrote at offset 0 — a locked range on Windows — and the buffered `flush()` raised `PermissionError` (and would have raised again on close).
+- **Fix** in `runtime/ledger.py` `_locked()`: open the lock file unbuffered (`buffering=0`) so a failed write raises immediately and leaves nothing buffered for close, and tolerate `PermissionError` on the initial byte write — another process already wrote and locked the byte we need, so the code falls through to the existing `LK_NBLCK` wait instead of failing the append. The retry loop for transient `EACCES` on open is unchanged.
+- **Tests**: `tests/test_runtime_ledger.py` 30 passed; full suite 3,179 passed, 11 skipped, 1 pre-existing environment failure (`tests/test_windows_job.py::WindowsJobTests::test_contained_test_cannot_request_breakaway`), 1,126 subtests passed.
+
 ## 0.7.19 — Desktop safety gate: allow / confirm / deny over proposed input, with an unwaivable floor
 
 Requested: assess four "Skydive alternative / client" projects — `walidboulanouar/freefall`, `ThinkFlowLab/openSkydive`, `Valen-Team/open-skydive`, `colonelpanic8/freefall` — for absorbable capabilities. All four had grown the same safety floor; AEP's desktop path had none of it: `policy_executor` refused shell *action names* (`bash`) but never looked at the *content* of a `type` or a `keypress`, so typing `rm -rf /` or pressing `Win+R` was an ordinary step. Design and evidence: `docs/coordination/SKYDIVE_CLONES_ABSORPTION_20261219.zh-CN.md`.
