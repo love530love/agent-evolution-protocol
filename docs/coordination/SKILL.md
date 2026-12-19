@@ -9,10 +9,10 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**134**
-- 风险分布：read-only 30、mutating 88、irreversible 16
-- 用途已记录：**72** / 134（未记录 62，只允许减少）
-- 清单摘要：`sha256:c9912e56006f2b28c80b82fecbe6038b58863d797f3bd6ef8e1f7bcc69ba80fb`
+- 命令总数：**135**
+- 风险分布：read-only 30、mutating 89、irreversible 16
+- 用途已记录：**76** / 135（未记录 59，只允许减少）
+- 清单摘要：`sha256:ab6d9c7bbc55fa4e5acf1854b23c8549b41313c69cffd04af4ba779321159397`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -59,6 +59,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-adversarial` | mutating | `ACTION --task --submission` | *未记录* |
 | `coord-agent-mcp` | mutating | `ACTION` | Manage per-Agent MCP bundles without claiming delivery or ACK. |
 | `coord-agentd` | mutating | `—` | Resident loopback service: readiness, dispatch queue and order state. |
+| `coord-approvals` | mutating | `ACTION` | Manage approval requests written when a managed policy_executor step stopped at NEEDS_CONFIRMATION: list pending requests, approve (unblocks the task and announces it on the shared feed) or reject (keeps it blocked). |
 | `coord-archive-stale` | irreversible | `—` | *未记录* |
 | `coord-assign` | irreversible | `--workspace --task --target` | One call that writes a DAG node, takes the lease and deposits the order. |
 | `coord-autonomous` | mutating | `—` | One bounded duty-officer pass: sense, judge, decide, optional act, loop. |
@@ -72,7 +73,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-chat-digest` | mutating | `--agent` | What has the rest of the legion said recently, for an agent just joining. |
 | `coord-chat-publish` | irreversible | `--source --role` | *未记录* |
 | `coord-chat-read` | mutating | `--agent` | Read journal events for an agent; --latest returns the newest matches instead of forward paging. |
-| `coord-claim` | mutating | `--agent --task` | *未记录* |
+| `coord-claim` | mutating | `--agent --task` | Claim a task before writing: records claims/<TASK>/owner. |
 | `coord-claim-renew` | mutating | `--agent --task` | Extend the caller's claim lease through the normal ``aep`` entrypoint. |
 | `coord-clawchat` | irreversible | `--sender --target --event-id` | *未记录* |
 | `coord-client` | mutating | `ACTION` | Name, find, anchor and open the desktop clients the legion can command. |
@@ -127,7 +128,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-providers` | mutating | `ACTION` | List, promote or retire optional execution providers. |
 | `coord-reasoning` | mutating | `ACTION` | *未记录* |
 | `coord-relay-drill` | mutating | `—` | One-shot relay drill: plan or execute in-turn multi-agent dispatch. |
-| `coord-release` | mutating | `--agent --task` | *未记录* |
+| `coord-release` | mutating | `--agent --task` | Release claims/<TASK>/owner. |
 | `coord-result-check` | read-only | `—` | Verify that declared deliverables exist and match their declared identity. |
 | `coord-route` | read-only | `--observation --window` | Replay a routing decision from recorded receipts, offline. |
 | `coord-runtime` | read-only | `—` | Read-only proof of interpreter self-sufficiency; never installs or writes. |
@@ -139,7 +140,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-skill-manifest` | mutating | `—` | Describe the command surface from the parser that defines it. |
 | `coord-status` | read-only | `—` | *未记录* |
 | `coord-target-cooldown` | read-only | `--agent` | Why is the scheduler not sending to this agent? |
-| `coord-task-state` | mutating | `--agent --task --phase --goal` | *未记录* |
+| `coord-task-state` | mutating | `--agent --task --phase --goal` | Write task_states/<TASK>. |
 | `coord-trajectory` | mutating | `ACTION` | Record, check and replay a run without letting the replay re-fire it. |
 | `coord-transcript` | irreversible | `ACTION` | Shared conversation bus so every agent can perceive every other session. |
 | `coord-triage` | mutating | `--agent` | Read-only: everything waiting on one agent, merged across every root. |

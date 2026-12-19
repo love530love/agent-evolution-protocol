@@ -109,6 +109,28 @@ def adapter_report(stdout: str) -> dict:
     return {}
 
 
+def structured_wake_evidence(stdout: str) -> dict | None:
+    """Extract a structured physical-delivery receipt from adapter output.
+
+    An adapter or managed executor may print one JSON object carrying
+    ``before_probe``, ``after_probe`` and ``marker`` (plus optional ``action``,
+    ``dispatched``, ``error``, ``expected_hwnd``).  When present, the watcher
+    grades it with :mod:`physical_delivery` instead of falling back to the
+    adapter's generic ``status``/``task_delivered`` flags, so verified evidence
+    counts as ``DELIVERED`` and does not trip the 3-failure breaker.
+    """
+    for line in reversed(stdout.splitlines()):
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        if all(key in item for key in ("before_probe", "after_probe", "marker")):
+            return item
+    return None
+
+
 def append_log(entry: dict) -> None:
     LOG.parent.mkdir(parents=True, exist_ok=True)
     with LOG.open("a", encoding="utf-8") as f:
@@ -658,6 +680,37 @@ def _adapter_transport(root: Path, agent: str):
             capture_output=True, timeout=60, check=False)
         report = adapter_report(completed.stdout)
         report["returncode"] = completed.returncode
+        evidence = structured_wake_evidence(completed.stdout)
+        if evidence is not None:
+            from . import physical_delivery
+
+            receipt = physical_delivery.build_receipt(
+                action=str(evidence.get("action") or "type"),
+                dispatched=bool(evidence.get("dispatched", True)),
+                error=str(evidence.get("error") or ""),
+                before=evidence.get("before_probe"),
+                after=evidence.get("after_probe"),
+                marker=str(evidence.get("marker") or ""),
+                expected_hwnd=evidence.get("expected_hwnd"),
+            )
+            report["delivery"] = receipt
+            report["wake_evidence"] = {"schema": receipt["schema"],
+                                       "state": receipt["state"],
+                                       "reason": receipt["reason"]}
+            if receipt["state"] == physical_delivery.DELIVERY_VERIFIED:
+                session = payload.get("session") if isinstance(payload.get("session"), dict) else {}
+                session_id = str(session.get("session_id") or "")
+                report.update({
+                    "status": "DELIVERED",
+                    "event_id_visible": True,
+                    "visible_event_id": event_id,
+                    "visible_session_id": session_id,
+                    "input_attempted": True,
+                })
+            elif receipt["state"] == physical_delivery.DISPATCHED:
+                report.update({"status": "INPUT_SUBMITTED", "input_submitted": True})
+            elif receipt["state"] == physical_delivery.FAILED:
+                report["status"] = "FAILED"
         return report
 
     return Transport(name=f"adapter:{agent}", send=send, priority=10)

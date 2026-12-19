@@ -42,7 +42,7 @@ from uuid import uuid4
 
 from ..federation.locking import workspace_lock
 from ..isotime import parse_iso_or_none
-from . import live_channel, process_identity, role_contract, shared_feed
+from . import live_channel, process_identity, role_contract, roles_scaffold, shared_feed
 
 SCHEMA = "aep-liveness-v1"
 FAILOVER_SCHEMA = "aep-failover-v1"
@@ -354,36 +354,53 @@ def _read_ledger_signals(workspace: Path | None, now_epoch: float) -> dict:
     return result
 
 
+def commander_pool(root: str | os.PathLike) -> list[str]:
+    """Ordered commander candidates declared in ``shared/roles.json``.
+
+    Sources: ``pools.commander`` first, then any agent mapped to
+    ``commander`` in ``roles`` / ``agents``.  Invalid names are dropped.
+    """
+    base = Path(root)
+    ordered: list[str] = []
+    for name in roles_scaffold.pool(base, "commander"):
+        if name not in ordered:
+            ordered.append(name)
+    data = _read_json(base.joinpath(*ROLES_PARTS))
+    if isinstance(data, dict):
+        roles = data.get("roles")
+        if isinstance(roles, dict):
+            for agent, role in roles.items():
+                who = str(agent or "").strip().lower()
+                if str(role or "").strip().lower() == "commander" and _AGENT.fullmatch(who) and who not in ordered:
+                    ordered.append(who)
+        agents = data.get("agents")
+        if isinstance(agents, dict):
+            for agent, row in agents.items():
+                who = str(agent or "").strip().lower()
+                role = row.get("role") if isinstance(row, dict) else row
+                if str(role or "").strip().lower() == "commander" and _AGENT.fullmatch(who) and who not in ordered:
+                    ordered.append(who)
+        elif isinstance(agents, list):
+            for row in agents:
+                if not isinstance(row, dict):
+                    continue
+                who = str(row.get("agent") or "").strip().lower()
+                if (str(row.get("role") or "").strip().lower() == "commander"
+                        and _AGENT.fullmatch(who) and who not in ordered):
+                    ordered.append(who)
+    return ordered
+
+
 def is_commander(root: str | os.PathLike, agent: str) -> bool:
     """True when ``shared/roles.json`` assigns *agent* the commander role.
 
-    Accepted shapes: ``{"roles": {"<agent>": "commander"}}`` or
+    Accepted shapes: ``{"roles": {"<agent>": "commander"}}``,
+    ``{"pools": {"commander": ["<agent>", ...]}}``,
     ``{"agents": {"<agent>": {"role": "commander"}}}`` or
     ``{"agents": [{"agent": "<agent>", "role": "commander"}]}``.
     """
     who = _agent(agent)
-    data = _read_json(Path(root).joinpath(*ROLES_PARTS))
-    if not isinstance(data, dict):
-        return False
-    roles = data.get("roles")
-    if isinstance(roles, dict):
-        if str(roles.get(who) or "").strip().lower() == "commander":
-            return True
-    agents = data.get("agents")
-    if isinstance(agents, dict):
-        row = agents.get(who)
-        if isinstance(row, str) and row.strip().lower() == "commander":
-            return True
-        if isinstance(row, dict) and str(row.get("role") or "").strip().lower() == "commander":
-            return True
-    if isinstance(agents, list):
-        for row in agents:
-            if not isinstance(row, dict):
-                continue
-            if (str(row.get("agent") or "").strip().lower() == who
-                    and str(row.get("role") or "").strip().lower() == "commander"):
-                return True
-    return False
+    return who in commander_pool(root)
 
 
 def _active_quota(root: Path, agent: str, ledger_quota: dict | None,
@@ -698,6 +715,34 @@ def read_audit(root: str | os.PathLike, *, limit: int = 50) -> list[dict]:
     return rows
 
 
+def record_quota(root: str | os.PathLike, agent: str, *, reason: str = "usage_limit",
+                 detail: str = "", source: str = "ocr", reset_at: str = "",
+                 failover_id: str = "", now: object = None) -> dict:
+    """Write an active quota-exhausted record so probes report ``QUOTA_EXHAUSTED``.
+
+    Used by the optional OCR observer when it sees a rate/usage limit banner on
+    screen.  The record obeys the same expiry rules as a failover quota record
+    (``reset_at``, 24h staleness, a later alive heartbeat, a later ledger
+    signal).
+    """
+    base = Path(root)
+    who = _agent(agent)
+    epoch = _epoch(now)
+    record = {
+        "schema": QUOTA_SCHEMA,
+        "agent": who,
+        "state": "exhausted",
+        "reason": str(reason or "usage_limit"),
+        "detail": str(detail or "")[:200],
+        "reset_at": str(reset_at or ""),
+        "source": str(source or "ocr"),
+        "failover_id": str(failover_id or ""),
+        "at": _iso(epoch),
+    }
+    _atomic_write(_liveness_root(base) / QUOTA_DIR / f"{who}.json", record)
+    return record
+
+
 def mark_blocked(root: str | os.PathLike, agent: str, *, reason: str,
                  failover_id: str = "", now: object = None) -> dict:
     """Record that an agent is blocked (e.g. 3 consecutive wake failures)."""
@@ -813,6 +858,15 @@ def failover(root: str | os.PathLike, *, agent: str, reason: str = "quota_exhaus
         after_snapshot = probe(root, workspace=workspace, now=epoch,
                                process_alive=process_alive, window_title=window_title)
         ordered = candidates(after_snapshot, exclude=[who])
+        pool = commander_pool(root) if commander else []
+        if commander and pool:
+            def _successor_order(row: dict) -> tuple:
+                try:
+                    rank = pool.index(row["agent"])
+                except ValueError:
+                    rank = len(pool)
+                return (rank, len(row.get("active_claims") or []), row["agent"])
+            ordered = sorted(ordered, key=_successor_order)
         candidate = ordered[0] if ordered else None
         brief = None
         brief_path = None
@@ -902,6 +956,6 @@ __all__ = [
     "BRIEF_SCHEMA", "QUOTA_SCHEMA", "BLOCKED_SCHEMA", "STATES",
     "ONLINE_IDLE", "BUSY_GENERATING", "QUOTA_EXHAUSTED", "OFFLINE_STALE",
     "QUOTA_REASONS", "FAILOVER_REASONS", "DEFAULT_QUOTA_TTL_SECONDS",
-    "SUCCESSOR_ROLE", "is_commander", "probe", "probe_agent", "candidates",
-    "release_claim", "mark_blocked", "failover", "read_audit",
+    "SUCCESSOR_ROLE", "is_commander", "commander_pool", "probe", "probe_agent", "candidates",
+    "release_claim", "mark_blocked", "record_quota", "failover", "read_audit",
 ]

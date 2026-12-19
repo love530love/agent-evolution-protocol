@@ -486,12 +486,16 @@ def migrate(
     text: str | None = None,
     source: str = "workbuddyai",
     workspace: str | os.PathLike | None = None,
+    roles_scaffold: bool = False,
+    commander: str | None = None,
 ) -> dict:
     """Enroll every discovered agent on the shared board (dry run by default).
 
-    ``apply=True`` performs exactly two writes: one announcement event in the
-    shared ``agent-legion`` timeline and ``shared/enrollment.json``.  It never
-    sends mail, wakes an agent or fabricates read receipts.
+    ``apply=True`` performs two writes: one announcement event in the shared
+    ``agent-legion`` timeline and ``shared/enrollment.json``.  With
+    ``roles_scaffold=True`` it also writes a default ``shared/roles.json``
+    when that file does not exist yet (never overwriting an existing role
+    table).  It never sends mail, wakes an agent or fabricates read receipts.
     """
     root = Path(root)
     signer = _agent(source)
@@ -521,6 +525,9 @@ def migrate(
         "writes_performed": 0,
         "announcement": None,
         "enrollment_path": None,
+        "roles_scaffold": bool(roles_scaffold),
+        "roles_path": None,
+        "roles_created": False,
         "next": [
             f"aep --coord-root {root} coord-situation --agent <agent>",
             f"aep --coord-root {root} coord-feed --agent <agent> --ack",
@@ -554,10 +561,20 @@ def migrate(
         "announcement_event_id": event["id"],
     }
     _atomic_write_json(path, payload)
+    writes = 2
+    roles_result = None
+    if roles_scaffold:
+        from . import roles_scaffold as roles_module
+
+        roles_result = roles_module.ensure_scaffold(
+            root, agents=[row["agent"] for row in agents],
+            commander=commander if commander is not None else signer)
+        if roles_result.get("created"):
+            writes += 1
     report.update(
         applied=True,
         verdict="ENROLLED",
-        writes_performed=2,
+        writes_performed=writes,
         announcement={
             "event_id": event["id"],
             "room": SHARED_ROOM,
@@ -565,6 +582,8 @@ def migrate(
             "source": signer,
         },
         enrollment_path=str(path),
+        roles_path=(roles_result or {}).get("path"),
+        roles_created=bool((roles_result or {}).get("created")),
         note=(
             "ENROLLED records the roster and publishes one announcement; it does not "
             "send mail, wake agents or fabricate read receipts."

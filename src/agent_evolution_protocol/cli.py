@@ -1258,7 +1258,9 @@ def coord_migrate(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).resolve() if args.workspace else None
     try:
         report = shared_feed.migrate(
-            root, apply=bool(args.apply), text=text, source=source, workspace=workspace
+            root, apply=bool(args.apply), text=text, source=source, workspace=workspace,
+            roles_scaffold=bool(getattr(args, "roles_scaffold", False)),
+            commander=getattr(args, "commander", None),
         )
     except (OSError, ValueError) as exc:
         raise ProtocolError(str(exc)) from exc
@@ -3116,6 +3118,14 @@ def workspace_init(args: argparse.Namespace) -> None:
         "updated_at": utc_now(),
     }
     atomic_write_json(workspace / WORKSPACE_CONFIG, config)
+    if getattr(args, "roles_scaffold", False):
+        from agent_evolution_protocol.coordination import roles_scaffold
+
+        roles_result = roles_scaffold.ensure_scaffold(
+            coord, commander=getattr(args, "commander", None))
+        config["roles_file"] = roles_result["path"]
+        config["roles_created"] = bool(roles_result["created"])
+        atomic_write_json(workspace / WORKSPACE_CONFIG, config)
     atomic_write(workspace / AEP_JOIN_FILE, natural_join_text(workspace, coord, kernel, args.default_task or "").encode("utf-8"))
     if args.agents_md:
         agents_path = workspace / "AGENTS.md"
@@ -3994,6 +4004,38 @@ def coord_watch(args: argparse.Namespace) -> int:
             cooldown=float(args.cooldown), max_failures=int(args.max_failures))
     except (OSError, ValueError) as exc:
         raise ProtocolError(str(exc)) from exc
+
+
+def coord_approvals(args: argparse.Namespace) -> int:
+    """List pending desktop-step approval requests, or approve/reject one with an audited receipt.
+
+    ``list`` is read-only.  ``approve`` and ``reject`` record a write-once
+    decision under ``approvals/decided/`` plus a hash-chained audit line:
+    approval unblocks the suspended task and announces it on the shared feed;
+    rejection keeps the task blocked.  A decision can never be overwritten.
+    """
+    from agent_evolution_protocol.coordination import approvals
+
+    root = coord_root(args)
+    action = str(getattr(args, "action", "") or "list")
+    try:
+        if action == "list":
+            payload = approvals.list_approvals(root, include_decided=bool(getattr(args, "all", False)))
+        elif action in ("approve", "reject"):
+            if not args.id:
+                raise ProtocolError("--id is required")
+            if not args.actor:
+                raise ProtocolError("--actor is required")
+            if action == "approve":
+                payload = approvals.approve(root, args.id, actor=args.actor, note=args.note or "")
+            else:
+                payload = approvals.reject(root, args.id, actor=args.actor, note=args.note or "")
+        else:
+            raise ProtocolError(f"unknown action: {action}")
+    except approvals.ApprovalError as exc:
+        raise ProtocolError(str(exc)) from exc
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
 
 
 def coord_route(args: argparse.Namespace) -> None:
@@ -5304,7 +5346,7 @@ def build_parser() -> argparse.ArgumentParser:
     restart = commands.add_parser("resume"); restart.add_argument("--round-id", required=True); restart.add_argument("--actor", required=True); restart.add_argument("--reason", required=True); restart.add_argument("--human-approved", action="store_true"); restart.set_defaults(func=resume)
     check = commands.add_parser("audit"); check.add_argument("--round-id", required=True); check.set_defaults(func=audit)
     commands.add_parser("doctor").set_defaults(func=coord_doctor)
-    workspace = commands.add_parser("workspace-init"); workspace.add_argument("--workspace"); workspace.add_argument("--coord-dir"); workspace.add_argument("--kernel-dir"); workspace.add_argument("--default-task"); workspace.add_argument("--agents-md", action="store_true"); workspace.set_defaults(func=workspace_init)
+    workspace = commands.add_parser("workspace-init"); workspace.add_argument("--workspace"); workspace.add_argument("--coord-dir"); workspace.add_argument("--kernel-dir"); workspace.add_argument("--default-task"); workspace.add_argument("--agents-md", action="store_true"); workspace.add_argument("--roles-scaffold", action="store_true", help="also write a default coordination shared/roles.json (commander/executor/catfish pools) when absent"); workspace.add_argument("--commander", default=None, help="with --roles-scaffold: agent to declare as commander candidate"); workspace.set_defaults(func=workspace_init)
     inspect = commands.add_parser("inspect"); inspect.add_argument("--stale-wake-hours", type=float, default=24); inspect.add_argument("--checkpoint-limit", type=int, default=5); inspect.add_argument("--markdown", action="store_true"); inspect.set_defaults(func=inspect_system)
     join = commands.add_parser("join"); join.add_argument("--agent", required=True); join.add_argument("--task"); join.add_argument("--workspace"); join.add_argument("--requested-session-id"); join.add_argument("--allow-new-session", action="store_true"); join.add_argument("--markdown", action="store_true"); join.set_defaults(func=join_agent)
     route = commands.add_parser("route"); route.add_argument("--agent", required=True); route.add_argument("--intent", required=True); route.add_argument("--task"); route.add_argument("--target-agent"); route.add_argument("--workspace"); route.add_argument("--markdown", action="store_true"); route.add_argument("--propose", action="store_true", help="consult a local model only when no rule matched (never widens a read-only verdict)"); route.add_argument("--propose-model", default=""); route.set_defaults(func=route_intent)
@@ -5390,6 +5432,10 @@ def build_parser() -> argparse.ArgumentParser:
                              help="write shared/enrollment.json and publish one announcement (default: dry run)")
     migrate_cmd.add_argument("--refresh-join", action="store_true",
                              help="with --apply: regenerate the workspace AEP_JOIN.md from the current template")
+    migrate_cmd.add_argument("--roles-scaffold", action="store_true",
+                             help="with --apply: also write a default shared/roles.json (commander/executor/catfish pools) when absent")
+    migrate_cmd.add_argument("--commander", default=None,
+                             help="with --roles-scaffold: agent to declare as commander candidate (default: --source)")
     migrate_cmd.set_defaults(func=coord_migrate)
     send = commands.add_parser("coord-send")
     send.add_argument("--from", dest="sender", required=True); send.add_argument("--to", required=True); send.add_argument("--topic", required=True); send.add_argument("--kind", choices=MESSAGE_KINDS, required=True)
@@ -5555,10 +5601,25 @@ def build_parser() -> argparse.ArgumentParser:
     archive = commands.add_parser("coord-archive-stale"); archive.add_argument("--older-than-hours", type=float, default=24); archive.add_argument("--archive-name", default="archived-stale"); archive.add_argument("--all", action="store_true"); archive.set_defaults(func=coord_archive_stale)
     onboarding = commands.add_parser("coord-onboarding"); onboarding.add_argument("--agent", required=True); onboarding.set_defaults(func=coord_onboarding)
     retry = commands.add_parser("coord-guided-retry"); retry.add_argument("--attempted-action", required=True); retry.add_argument("--error", required=True); retry.add_argument("--risk-level", choices=RISK_LEVELS, default="medium"); retry.add_argument("--goal"); retry.set_defaults(func=coord_guided_retry)
-    task_state = commands.add_parser("coord-task-state"); task_state.add_argument("--agent", required=True); task_state.add_argument("--task", required=True); task_state.add_argument("--phase", required=True); task_state.add_argument("--goal", required=True); task_state.add_argument("--evidence", nargs="*"); task_state.add_argument("--blocked-reason"); task_state.add_argument("--next-action"); task_state.add_argument("--wake-phrase"); task_state.add_argument("--human-required", action="store_true"); task_state.add_argument("--stale-after-hours", type=float, default=12); task_state.set_defaults(func=coord_task_state)
-    claim = commands.add_parser("coord-claim"); claim.add_argument("--agent", required=True); claim.add_argument("--task", required=True); claim.add_argument("--paths", nargs="*"); claim.add_argument("--ttl-hours", type=float, default=48.0); claim.set_defaults(func=coord_claim)
+    task_state = commands.add_parser(
+        "coord-task-state",
+        help="write the shared task state file (phase, goal, evidence, blockers, wake phrase, human_required)",
+        description="Write task_states/<TASK>.json so every agent sees the current phase, goal, evidence, blocked reason, next action, wake phrase and staleness horizon for one task.",
+    )
+    task_state.add_argument("--agent", required=True); task_state.add_argument("--task", required=True); task_state.add_argument("--phase", required=True); task_state.add_argument("--goal", required=True); task_state.add_argument("--evidence", nargs="*"); task_state.add_argument("--blocked-reason"); task_state.add_argument("--next-action"); task_state.add_argument("--wake-phrase"); task_state.add_argument("--human-required", action="store_true"); task_state.add_argument("--stale-after-hours", type=float, default=12); task_state.set_defaults(func=coord_task_state)
+    claim = commands.add_parser(
+        "coord-claim",
+        help="claim a task for one agent with a lease (owner-checked; paths declare the write scope)",
+        description="Claim a task before writing: records claims/<TASK>/owner.json with the owning agent, declared paths and a lease expiry (default 48h), refusing a claim already held by another live owner.",
+    )
+    claim.add_argument("--agent", required=True); claim.add_argument("--task", required=True); claim.add_argument("--paths", nargs="*"); claim.add_argument("--ttl-hours", type=float, default=48.0); claim.set_defaults(func=coord_claim)
     renew_claim = commands.add_parser("coord-claim-renew"); renew_claim.add_argument("--agent", required=True); renew_claim.add_argument("--task", required=True); renew_claim.add_argument("--ttl-hours", type=float, default=48.0); renew_claim.set_defaults(func=coord_claim_renew)
-    release = commands.add_parser("coord-release"); release.add_argument("--agent", required=True); release.add_argument("--task", required=True); release.set_defaults(func=coord_release)
+    release = commands.add_parser(
+        "coord-release",
+        help="release a task claim held by the calling agent (owner-checked; returns it to the unclaimed queue)",
+        description="Release claims/<TASK>/owner.json only when the caller is the recorded owner, returning the task to the unclaimed queue so another agent can take it over.",
+    )
+    release.add_argument("--agent", required=True); release.add_argument("--task", required=True); release.set_defaults(func=coord_release)
     commands.add_parser("kernel-status").set_defaults(func=kernel_status)
     lease_acquire = commands.add_parser("kernel-lease-acquire"); lease_acquire.add_argument("--lease-type", choices=("TASK_WRITE_LEASE", "UPLOAD_INTENT_LEASE", "BROWSER_SESSION_LEASE"), required=True); lease_acquire.add_argument("--resource", required=True); lease_acquire.add_argument("--executor", required=True); lease_acquire.add_argument("--task-id"); lease_acquire.add_argument("--artifact-sha"); lease_acquire.add_argument("--ttl-seconds", type=int, default=300); lease_acquire.set_defaults(func=kernel_lease_acquire)
     lease_release = commands.add_parser("kernel-lease-release"); lease_release.add_argument("--lease-type", choices=("TASK_WRITE_LEASE", "UPLOAD_INTENT_LEASE", "BROWSER_SESSION_LEASE"), required=True); lease_release.add_argument("--resource", required=True); lease_release.add_argument("--executor", required=True); lease_release.add_argument("--lease-epoch", type=int, required=True); lease_release.set_defaults(func=kernel_lease_release)
@@ -5727,6 +5788,25 @@ def build_parser() -> argparse.ArgumentParser:
     watch_cmd.add_argument("--workspace", type=Path, default=None,
                            help="workspace holding runtime/events.jsonl for liveness quota signals")
     watch_cmd.set_defaults(func=coord_watch)
+
+    approvals_cmd = commands.add_parser(
+        "coord-approvals",
+        help="list pending desktop-step approval requests and approve or reject one with a write-once decision and hash-chained audit",
+        description="Manage approval requests written when a managed policy_executor step stopped at NEEDS_CONFIRMATION: list pending requests, approve (unblocks the task and announces it on the shared feed) or reject (keeps it blocked). Decisions are write-once, audited in a hash chain, and approval is a one-time token for that exact step, never a permanent rule waiver.",
+    )
+    approvals_sub = approvals_cmd.add_subparsers(dest="action", required=True)
+    approvals_list = approvals_sub.add_parser("list", help="read-only: list pending approval requests (with --all: include decided/consumed)")
+    approvals_list.add_argument("--json", action="store_true", help="emit JSON (output is always JSON)")
+    approvals_list.add_argument("--all", action="store_true", help="include decided and consumed requests")
+    approvals_approve = approvals_sub.add_parser("approve", help="approve one pending request; unblocks its task and announces it on the shared feed")
+    approvals_approve.add_argument("--id", required=True, help="approval id")
+    approvals_approve.add_argument("--actor", required=True, help="human or commander approving the step")
+    approvals_approve.add_argument("--note", default="", help="optional reason stored in the decision and audit")
+    approvals_reject = approvals_sub.add_parser("reject", help="reject one pending request; its task stays blocked")
+    approvals_reject.add_argument("--id", required=True, help="approval id")
+    approvals_reject.add_argument("--actor", required=True, help="human or commander rejecting the step")
+    approvals_reject.add_argument("--note", default="", help="optional reason stored in the decision and audit")
+    approvals_cmd.set_defaults(func=coord_approvals)
 
     route = commands.add_parser("coord-route", help="decide which leg locates the input, from recorded receipts")
     route.add_argument("--observation", required=True, help="a coord-uia observe receipt, as JSON")

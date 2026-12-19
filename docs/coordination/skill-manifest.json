@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 88,
+    "mutating": 89,
     "read-only": 30
   },
   "commands": [
@@ -578,6 +578,31 @@
       "name": "coord-agentd",
       "purpose": "Resident loopback service: readiness, dispatch queue and order state.",
       "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "choices": [
+            "approve",
+            "list",
+            "reject"
+          ],
+          "dest": "action",
+          "flags": [],
+          "kind": "positional",
+          "nargs": "A...",
+          "required": true
+        }
+      ],
+      "documented": true,
+      "name": "coord-approvals",
+      "purpose": "Manage approval requests written when a managed policy_executor step stopped at NEEDS_CONFIRMATION: list pending requests, approve (unblocks the task and announces it on the shared feed) or reject (keeps it blocked).",
+      "risk": "mutating",
+      "subcommands": [
+        "approve",
+        "list",
+        "reject"
+      ]
     },
     {
       "arguments": [
@@ -1477,8 +1502,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-claim",
+      "purpose": "Claim a task before writing: records claims/<TASK>/owner.",
       "risk": "mutating"
     },
     {
@@ -4914,6 +4940,26 @@
           "kind": "flag",
           "nargs": 0,
           "required": false
+        },
+        {
+          "default": false,
+          "dest": "roles_scaffold",
+          "flags": [
+            "--roles-scaffold"
+          ],
+          "help": "with --apply: also write a default shared/roles.json (commander/executor/catfish pools) when absent",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "dest": "commander",
+          "flags": [
+            "--commander"
+          ],
+          "help": "with --roles-scaffold: agent to declare as commander candidate (default: --source)",
+          "kind": "option",
+          "required": false
         }
       ],
       "documented": true,
@@ -5588,8 +5634,9 @@
           "required": true
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-release",
+      "purpose": "Release claims/<TASK>/owner.",
       "risk": "mutating"
     },
     {
@@ -6261,8 +6308,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-task-state",
+      "purpose": "Write task_states/<TASK>.",
       "risk": "mutating"
     },
     {
@@ -8833,6 +8881,26 @@
           "kind": "flag",
           "nargs": 0,
           "required": false
+        },
+        {
+          "default": false,
+          "dest": "roles_scaffold",
+          "flags": [
+            "--roles-scaffold"
+          ],
+          "help": "also write a default coordination shared/roles.json (commander/executor/catfish pools) when absent",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "dest": "commander",
+          "flags": [
+            "--commander"
+          ],
+          "help": "with --roles-scaffold: agent to declare as commander candidate",
+          "kind": "option",
+          "required": false
         }
       ],
       "documented": false,
@@ -8840,9 +8908,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 134,
-  "digest": "sha256:c9912e56006f2b28c80b82fecbe6038b58863d797f3bd6ef8e1f7bcc69ba80fb",
-  "documented": 72,
+  "count": 135,
+  "digest": "sha256:ab6d9c7bbc55fa4e5acf1854b23c8549b41313c69cffd04af4ba779321159397",
+  "documented": 76,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {
@@ -8884,5 +8952,5 @@
     }
   ],
   "schema": "aep-skill-manifest-v1",
-  "undocumented": 62
+  "undocumented": 59
 }

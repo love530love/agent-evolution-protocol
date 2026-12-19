@@ -31,6 +31,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from agent_evolution_protocol.coordination import (
+    approvals,
     conversation_journal,
     desktop_providers,
     physical_delivery,
@@ -294,7 +295,9 @@ class PolicyExecutor:
                  managed: bool = False,
                  on_confirmation: Callable[[dict[str, Any]], Any] | None = None,
                  probe: Callable[[], dict[str, Any]] | None = None,
-                 delivery_marker: str = ""):
+                 delivery_marker: str = "",
+                 approval_root: str | os.PathLike | None = None,
+                 approval_id: str = ""):
         if max_steps < 1:
             raise ValueError("max_steps must be positive")
         if safety_policy is None and managed:
@@ -315,7 +318,10 @@ class PolicyExecutor:
         self.on_confirmation = on_confirmation
         self.probe = probe
         self.delivery_marker = str(delivery_marker or "")
+        self.approval_root = Path(approval_root) if approval_root is not None else None
+        self.approval_id = str(approval_id or "")
         self.confirmation: dict[str, Any] | None = None
+        self.approval_consumption: dict[str, Any] | None = None
         self.steps: list[Step] = []
 
     def _observe(self) -> dict[str, Any] | None:
@@ -349,6 +355,7 @@ class PolicyExecutor:
     def run(self, policy: Any, *, task: str = "") -> dict[str, Any]:
         self.steps = []
         self.confirmation = None
+        self.approval_consumption = None
         stopped = "step-budget-exhausted"
         for index in range(self.max_steps):
             proposal = policy.next_action({"task": task, "steps": [s.as_dict() for s in self.steps],
@@ -388,16 +395,38 @@ class PolicyExecutor:
                     if decision["action"] == safety_gate.DENY:
                         step.note = f"safety gate denied: {decision['reason']}"
                         stopped = f"SAFETY_DENY:{decision['reason']}"
+                        self.steps.append(step)
+                        break
+                    approved = False
+                    approval_error = ""
+                    if self.approval_root is not None and self.approval_id:
+                        try:
+                            # One-time token: same task/step/operation/rule,
+                            # consumed once.  A replay raises and falls back
+                            # to a normal confirmation stop.
+                            self.approval_consumption = approvals.consume_token(
+                                self.approval_root, self.approval_id, task=task,
+                                step_index=step.index, operation=operation,
+                                rule=str(decision.get("rule") or ""),
+                                actor="policy-executor")
+                            approved = True
+                        except approvals.ApprovalError as exc:
+                            approval_error = str(exc)
+                    if approved:
+                        step.note = (f"safety gate confirmed and approved once: "
+                                     f"{decision['reason']} (approval={self.approval_id})")
                     else:
                         step.note = (f"safety gate needs confirmation: {decision['reason']} "
                                      f"({decision['prompt']['question']})")
                         stopped = f"NEEDS_CONFIRMATION:{decision['reason']}"
                         block = confirmation_block(step, decision, task=task,
                                                    window=self.focus_window)
+                        if approval_error:
+                            block["approval_error"] = approval_error
                         self._notify_confirmation(block)
                         self.confirmation = block
-                    self.steps.append(step)
-                    break
+                        self.steps.append(step)
+                        break
             before = self._observe() if self.probe is not None else None
             try:
                 step.result = self.execute(operation, instruction["arguments"]) or {}
@@ -425,6 +454,7 @@ class PolicyExecutor:
         return {"state": "STOPPED" if stopped != "policy-finished" else "COMPLETED",
                 "stopped_because": stopped, "steps": [s.as_dict() for s in self.steps],
                 "confirmation": self.confirmation,
+                "approval_consumed": self.approval_consumption,
                 "note": "the executor never decides that a step worked; the evidence ladder does"}
 
 
