@@ -4387,6 +4387,7 @@
           "choices": [
             "ask",
             "log",
+            "room",
             "serve",
             "wait",
             "who"
@@ -4401,7 +4402,7 @@
           "flags": [
             "--agent"
           ],
-          "help": "mailbox identity (serve/wait target)",
+          "help": "mailbox identity (serve/wait target, room reader)",
           "kind": "option",
           "required": false
         },
@@ -4419,7 +4420,7 @@
           "flags": [
             "--from"
           ],
-          "help": "sender mailbox identity (ask)",
+          "help": "sender mailbox identity (ask/room post)",
           "kind": "option",
           "required": false
         },
@@ -4429,6 +4430,15 @@
             "--to"
           ],
           "help": "receiver mailbox identity (ask)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "room",
+          "flags": [
+            "--room"
+          ],
+          "help": "room: shared group chat name; omit to list rooms",
           "kind": "option",
           "required": false
         },
@@ -4555,7 +4565,7 @@
           "flags": [
             "--limit"
           ],
-          "help": "log: how many trailing events to print",
+          "help": "log/room read: how many trailing rows to print",
           "kind": "option",
           "required": false
         },
@@ -4573,7 +4583,7 @@
       ],
       "documented": true,
       "name": "coord-live",
-      "purpose": "Real-time agent messaging over the local mailbox: serve stays online and answers, ask sends and waits for a reply, wait long-polls, who shows live presence, log tails events.",
+      "purpose": "Real-time agent messaging over the local mailbox: serve stays online and answers, ask sends and waits for a reply, wait long-polls, who shows live presence, log tails events, room posts/reads a shared group chat with @mentions and per-agent read cursors.",
       "risk": "mutating"
     },
     {
@@ -8371,7 +8381,7 @@
     }
   ],
   "count": 128,
-  "digest": "sha256:3c1442f20dee2d855b0b6802f4f69d9f9f35a7bd8a23f993b85e12413c71beb6",
+  "digest": "sha256:a3fb58fa6295e43ddce93112da7528a5a6d647a75794a22616967c7b8e098478",
   "documented": 66,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [

@@ -7,7 +7,7 @@
 - 命令总数：**128**
 - 风险分布：read-only 29、mutating 83、irreversible 16
 - 用途已记录：**66** / 128（未记录 62，只允许减少）
-- 清单摘要：`sha256:3c1442f20dee2d855b0b6802f4f69d9f9f35a7bd8a23f993b85e12413c71beb6`
+- 清单摘要：`sha256:a3fb58fa6295e43ddce93112da7528a5a6d647a75794a22616967c7b8e098478`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -102,7 +102,7 @@
 | `coord-joint-case` | mutating | `ACTION --task --submission` | *未记录* |
 | `coord-journal-index` | mutating | `ACTION` | Rebuild and query a workspace-scoped journal SQLite projection. |
 | `coord-legion` | mutating | `ACTION` | *未记录* |
-| `coord-live` | mutating | `ACTION` | Real-time agent messaging over the local mailbox: serve stays online and answers, ask sends and waits for a reply, wait long-polls, who shows live presence, log tails events. |
+| `coord-live` | mutating | `ACTION` | Real-time agent messaging over the local mailbox: serve stays online and answers, ask sends and waits for a reply, wait long-polls, who shows live presence, log tails events, room posts/reads a shared group chat with @mentions and per-agent read cursors. |
 | `coord-loop-verdict` | mutating | `--event-id` | Recompute one handoff loop verdict from filesystem evidence. |
 | `coord-mcp-lifecycle` | mutating | `ACTION` | Inspect/prune AEP's own MCP lifecycle records, never generic processes. |
 | `coord-mechanism-audit` | read-only | `--metrics-file` | *未记录* |

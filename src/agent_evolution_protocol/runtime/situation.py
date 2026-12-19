@@ -215,6 +215,10 @@ def build_situation(
 
     inbox_counts = _inbox_counts(root)
     fresh_agents = {row["agent"] for row in rows if row.get("fresh")}
+    rooms = [
+        {**row, "last_text": _clip(row.get("last_text"), _TEXT_CLIP)}
+        for row in live_channel.room_overview(root, viewer=viewer)
+    ]
 
     # -- runtime tasks ------------------------------------------------------
     runtime_tasks: list[dict] = []
@@ -493,6 +497,7 @@ def build_situation(
             "unread_count": int(info.get("unread", 0)),
             "unreadable_count": int(info.get("unreadable", 0)),
             "oldest_unread_at": info.get("oldest_unread_at", ""),
+            "unread_room_messages": sum(int(row.get("unread") or 0) for row in rooms),
         }
 
     unread_total = sum(int(info.get("unread", 0)) for info in inbox_counts.values())
@@ -510,6 +515,10 @@ def build_situation(
         "working_agents": sum(1 for row in rows if row.get("working")),
         "waiting_mailboxes": len(waiting),
         "unread_total": unread_total,
+        "rooms": len(rooms),
+        "unread_room_messages": (
+            sum(int(row.get("unread") or 0) for row in rooms) if viewer else 0
+        ),
         "legacy_open": len(legacy),
         "legacy_stale": sum(1 for item in legacy if item["stale"]),
         "legacy_human_required": sum(1 for item in legacy if item["human_required"]),
@@ -530,6 +539,7 @@ def build_situation(
             "diagnostics": diagnostics[:limit],
         },
         "legacy_tasks": legacy,
+        "rooms": rooms,
         "live": {
             "agents": live_agents,
             "waiting": waiting,

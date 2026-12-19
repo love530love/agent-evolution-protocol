@@ -30,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -43,6 +44,11 @@ SCHEMA = "aep-live-channel-v1"
 KINDS = ("message", "reply", "note")
 DEFAULT_POLL_INTERVAL = 0.1
 DEFAULT_TTL_S = 15.0
+
+#: A shared room name: same shape as an agent name, no path characters.
+ROOM_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+#: ``@agent`` mention; ignores e-mail-like ``a@b`` by requiring no word char before ``@``.
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_-]{0,63})")
 
 
 def now_iso() -> str:
@@ -360,6 +366,210 @@ def write_message(
         message["in_reply_to"] = str(in_reply_to)
     _atomic_write_json(Path(root) / "messages" / who_to / f"{message_id}.json", message)
     return message
+
+
+# ---------------------------------------------------------------------------
+# Rooms: shared group chat beside the point-to-point mailbox
+# ---------------------------------------------------------------------------
+
+#: Group chat is a *communication* surface: a room message is not a mailbox
+#: letter, does not wake ``coord-live wait`` and is not an ACK.  Rooms answer
+#: "what did the team discuss" (one shared log every agent can read, with
+#: ``@agent`` mentions and a per-agent read cursor); the ledger + ``aep do``
+#: remain the authority for "who owns the task and what was verified".
+
+
+def normalize_room(name: object) -> str:
+    """Validate a room name (same shape as an agent name, no path chars)."""
+    room = str(name or "").strip().lower()
+    if not ROOM_NAME_RE.match(room):
+        raise ValueError(
+            f"invalid room name {name!r}; use lowercase letters, digits, '_' or '-' "
+            "(1-64 chars, starting with a letter or digit)"
+        )
+    return room
+
+
+def parse_mentions(text: object) -> list[str]:
+    """Agent names mentioned as ``@name`` in *text* (order kept, de-duplicated)."""
+    seen: list[str] = []
+    for match in _MENTION_RE.finditer(str(text or "")):
+        name = match.group(1).lower()
+        if name not in seen:
+            seen.append(name)
+    return seen
+
+
+def room_dir(root: str | os.PathLike) -> Path:
+    return live_dir(root) / "rooms"
+
+
+def room_path(root: str | os.PathLike, room: str) -> Path:
+    return room_dir(root) / f"{normalize_room(room)}.jsonl"
+
+
+def room_reads_path(root: str | os.PathLike, room: str) -> Path:
+    return room_dir(root) / f"{normalize_room(room)}.reads.json"
+
+
+def post_room(
+    root: str | os.PathLike,
+    room: str,
+    *,
+    sender: str,
+    text: str,
+    reply_to: str | None = None,
+) -> dict:
+    """Append one message to a shared room and return it with its room-local ``seq``."""
+    name = normalize_room(room)
+    who = inbox_gate.normalize_agent(sender)
+    body = str(text or "")
+    if not body.strip():
+        raise ValueError("room message body is empty")
+    path = room_path(root, name)
+    with _lock(root):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        seq = _last_seq(path) + 1
+        record: dict = {
+            "seq": seq,
+            "id": f"{name}-{seq:08d}-{uuid.uuid4().hex[:8]}",
+            "at": now_iso(),
+            "room": name,
+            "sender": who,
+            "text": body,
+            "mentions": parse_mentions(body),
+        }
+        if reply_to:
+            record["reply_to"] = str(reply_to)
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    return record
+
+
+def scan_room(root: str | os.PathLike, room: str, after_seq: int = 0) -> tuple[list[dict], int]:
+    """Room messages with ``seq > after_seq`` plus the count of corrupt lines."""
+    path = room_path(root, room)
+    if not path.is_file():
+        return [], 0
+    messages: list[dict] = []
+    corrupt = 0
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return [], 1
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+            seq = int(record["seq"])
+        except (ValueError, KeyError, TypeError):
+            corrupt += 1
+            continue
+        if seq > int(after_seq):
+            messages.append(record)
+    messages.sort(key=lambda item: item["seq"])
+    return messages, corrupt
+
+
+def read_room(root: str | os.PathLike, room: str, after_seq: int = 0) -> list[dict]:
+    return scan_room(root, room, after_seq)[0]
+
+
+def room_last_seq(root: str | os.PathLike, room: str) -> int:
+    return _last_seq(room_path(root, room))
+
+
+def room_cursor(root: str | os.PathLike, room: str, agent: str) -> int:
+    """How far *agent* has read in *room* (0 when it never acknowledged)."""
+    who = inbox_gate.normalize_agent(agent)
+    try:
+        data = json.loads(room_reads_path(root, room).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    readers = data.get("readers")
+    if not isinstance(readers, dict):
+        return 0
+    entry = readers.get(who)
+    if not isinstance(entry, dict):
+        return 0
+    try:
+        return int(entry.get("seq", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def room_ack(
+    root: str | os.PathLike,
+    room: str,
+    agent: str,
+    *,
+    upto: int | None = None,
+) -> dict:
+    """Advance *agent*'s read cursor in *room* (never moves backwards)."""
+    name = normalize_room(room)
+    who = inbox_gate.normalize_agent(agent)
+    with _lock(root):
+        last = _last_seq(room_path(root, name))
+        target = last if upto is None else max(0, int(upto))
+        if target > last:
+            target = last
+        path = room_reads_path(root, name)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError):
+            data = {}
+        readers = data.get("readers")
+        if not isinstance(readers, dict):
+            readers = {}
+        try:
+            previous = int((readers.get(who) or {}).get("seq", 0))
+        except (TypeError, ValueError, AttributeError):
+            previous = 0
+        seq = max(previous, target)
+        readers[who] = {"seq": seq, "at": now_iso()}
+        data = {"room": name, "readers": readers}
+        _atomic_write_json(path, data)
+    return {"room": name, "agent": who, "read_seq": seq, "previous_seq": previous, "last_seq": last}
+
+
+def room_overview(root: str | os.PathLike, *, viewer: str | None = None) -> list[dict]:
+    """One summary row per room, newest activity first (read-only)."""
+    folder = room_dir(root)
+    if not folder.is_dir():
+        return []
+    who = inbox_gate.normalize_agent(viewer) if viewer else None
+    rows: list[dict] = []
+    for path in sorted(folder.glob("*.jsonl")):
+        name = path.stem
+        if not ROOM_NAME_RE.match(name):
+            continue
+        messages, corrupt = scan_room(root, name, 0)
+        last = messages[-1] if messages else None
+        cursor = room_cursor(root, name, who) if who else 0
+        unread = sum(1 for item in messages if int(item.get("seq", 0)) > cursor)
+        rows.append(
+            {
+                "room": name,
+                "messages": len(messages),
+                "last_seq": int(last.get("seq", 0)) if last else 0,
+                "last_at": last.get("at") if last else "",
+                "last_sender": last.get("sender") if last else "",
+                "last_text": (last.get("text") if last else "") or "",
+                "last_mentions": list(last.get("mentions") or []) if last else [],
+                "corrupt_lines": corrupt,
+                "read_seq": cursor if who else None,
+                "unread": unread if who else None,
+            }
+        )
+    rows.sort(key=lambda item: (item["last_seq"], item["room"]), reverse=True)
+    return rows
 
 
 # ---------------------------------------------------------------------------

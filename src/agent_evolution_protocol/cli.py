@@ -1081,6 +1081,85 @@ def coord_live(args: argparse.Namespace) -> int:
             "events": events,
         }, ensure_ascii=False, indent=2))
         return 0
+    if action == "room":
+        room_arg = getattr(args, "room", None)
+        if not room_arg:
+            viewer = valid_agent(args.agent) if args.agent else None
+            rooms = live_channel.room_overview(root, viewer=viewer)
+            print(json.dumps({
+                "schema": live_channel.SCHEMA,
+                "action": "room",
+                "subaction": "list",
+                "viewer": viewer,
+                "rooms": rooms,
+                "summary": {
+                    "rooms": len(rooms),
+                    "messages": sum(item["messages"] for item in rooms),
+                    "unread": (
+                        sum(item["unread"] or 0 for item in rooms) if viewer else None
+                    ),
+                },
+            }, ensure_ascii=False, indent=2))
+            return 0
+        try:
+            room = live_channel.normalize_room(room_arg)
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from exc
+        if args.text is not None or args.text_file:
+            if not args.sender:
+                raise ProtocolError("coord-live room post requires --from <agent>")
+            sender = valid_agent(args.sender)
+            if args.text is not None:
+                text = args.text
+            else:
+                text = Path(args.text_file).read_text(encoding="utf-8")
+            if not text.strip():
+                raise ProtocolError("message body is empty")
+            try:
+                record = live_channel.post_room(root, room, sender=sender, text=text)
+            except ValueError as exc:
+                raise ProtocolError(str(exc)) from exc
+            print(json.dumps({
+                "schema": live_channel.SCHEMA,
+                "action": "room",
+                "subaction": "post",
+                "room": room,
+                "message": record,
+            }, ensure_ascii=False, indent=2))
+            return 0
+        who = valid_agent(args.agent) if args.agent else None
+        after = args.after if args.after is not None else (
+            live_channel.room_cursor(root, room, who) if who else 0
+        )
+        messages, corrupt = live_channel.scan_room(root, room, after)
+        total = len(messages)
+        limit = max(1, int(args.limit)) if args.limit else 0
+        truncated = bool(limit and total > limit)
+        if truncated:
+            messages = messages[-limit:]
+        acked = None
+        if args.ack:
+            if not who:
+                raise ProtocolError("coord-live room --ack requires --agent")
+            upto = messages[-1]["seq"] if messages else after
+            acked = live_channel.room_ack(root, room, who, upto=upto)
+        next_cursor = messages[-1]["seq"] if messages else after
+        print(json.dumps({
+            "schema": live_channel.SCHEMA,
+            "action": "room",
+            "subaction": "read",
+            "room": room,
+            "agent": who,
+            "after": after,
+            "next": next_cursor,
+            "count": len(messages),
+            "total": total,
+            "truncated": truncated,
+            "messages": messages,
+            "corrupt_lines": corrupt,
+            "acked": acked,
+        }, ensure_ascii=False, indent=2))
+        return 0
     raise ProtocolError(f"unknown coord-live action: {action}")
 
 
@@ -2917,7 +2996,8 @@ Operating rules:
 - If the human phrase includes takeover/review/wake/upload/status, run `aep route --agent <your_agent_name> --intent "<human phrase>" --markdown` first.
 - Before starting any task, drain your mailbox: `aep --coord-root {powershell_literal(str(coord))} coord-inbox --agent <your_agent_name> --ack` (add `--check` to fail with exit 3 while mail is unread). Unread letters are also injected into dispatched prompts; a task reply that does not ACK them does not verify.
 - When you need an answer now, do not only drop a letter: `aep --coord-root {powershell_literal(str(coord))} coord-live ask --from <you> --to <peer> --topic <T> --text '<question>'` waits for the reply and fails fast (exit 4) when nobody is listening; `coord-live serve --agent <you> --adapter <cli>` keeps you answering; `coord-live who` shows who is live.
-- Before starting anything new, or when you may need to take over: `aep --coord-root {powershell_literal(str(coord))} coord-situation --agent <you>` prints the whole board (running tasks, live workers, stuck or dead attempts, unread mail) and, for every open task, the exact `aep do --task-id ...` command to take it over. A live worker is protected: taking it over requires `--force-takeover`.
+- Before starting anything new, or when you may need to take over: `aep --coord-root {powershell_literal(str(coord))} coord-situation --agent <you>` prints the whole board (running tasks, live workers, stuck or dead attempts, unread mail, rooms) and, for every open task, the exact `aep do --task-id ...` command to take it over. A live worker is protected: taking it over requires `--force-takeover`.
+- For shared discussion / multi-agent coordination use a room: `aep --coord-root {powershell_literal(str(coord))} coord-live room --room <name> --from <you> --text '<message @agent>'` posts, `coord-live room --room <name> --agent <you> --ack` reads and advances your cursor, `coord-live room` lists rooms and your unread. A room is a communication surface: it is not a mailbox letter, does not wake `coord-live wait`, and a post is not an ACK or acceptance -- write conclusions back to the ledger/task.
 - Ordinary messages do not wake models.
 - Read digest/status before acting on old wake requests.
 - Claim before writes.
@@ -5069,13 +5149,14 @@ def build_parser() -> argparse.ArgumentParser:
     inbox.set_defaults(func=coord_inbox)
     live = commands.add_parser(
         "coord-live",
-        help="real-time agent messaging: serve (stay online), ask (send and wait for a reply), wait, who, log",
-        description="Real-time agent messaging over the local mailbox: serve stays online and answers, ask sends and waits for a reply, wait long-polls, who shows live presence, log tails events.")
-    live.add_argument("action", choices=("serve", "ask", "wait", "who", "log"))
-    live.add_argument("--agent", help="mailbox identity (serve/wait target)")
+        help="real-time agent messaging: serve (stay online), ask (send and wait for a reply), wait, who, log, room (shared group chat)",
+        description="Real-time agent messaging over the local mailbox: serve stays online and answers, ask sends and waits for a reply, wait long-polls, who shows live presence, log tails events, room posts/reads a shared group chat with @mentions and per-agent read cursors.")
+    live.add_argument("action", choices=("serve", "ask", "wait", "who", "log", "room"))
+    live.add_argument("--agent", help="mailbox identity (serve/wait target, room reader)")
     live.add_argument("--adapter", help="CLI adapter for serve (qodercli, copilot, gemini)")
-    live.add_argument("--from", dest="sender", help="sender mailbox identity (ask)")
+    live.add_argument("--from", dest="sender", help="sender mailbox identity (ask/room post)")
     live.add_argument("--to", dest="receiver", help="receiver mailbox identity (ask)")
+    live.add_argument("--room", help="room: shared group chat name; omit to list rooms")
     live.add_argument("--topic", default="live")
     live.add_argument("--text")
     live.add_argument("--text-file")
@@ -5089,7 +5170,7 @@ def build_parser() -> argparse.ArgumentParser:
     live.add_argument("--session-policy", choices=("fresh", "sticky"), default="fresh", help="serve: fresh session per message or one sticky session")
     live.add_argument("--message-timeout", type=float, default=180.0, help="serve: per-message adapter timeout in seconds")
     live.add_argument("--heartbeat-interval", type=float, default=2.0, help="serve: presence heartbeat interval in seconds")
-    live.add_argument("--limit", type=int, default=20, help="log: how many trailing events to print")
+    live.add_argument("--limit", type=int, default=20, help="log/room read: how many trailing rows to print")
     live.add_argument("--ack", action="store_true", help="wait: write read receipts for the message events returned")
     live.set_defaults(func=coord_live)
     situation_cmd = commands.add_parser(
