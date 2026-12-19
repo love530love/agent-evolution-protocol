@@ -4,10 +4,10 @@
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**127**
-- 风险分布：read-only 28、mutating 83、irreversible 16
-- 用途已记录：**65** / 127（未记录 62，只允许减少）
-- 清单摘要：`sha256:f07ec98a2a961db06747ce70ca814555fe5860ee5bc6d49734626f8146425014`
+- 命令总数：**128**
+- 风险分布：read-only 29、mutating 83、irreversible 16
+- 用途已记录：**66** / 128（未记录 62，只允许减少）
+- 清单摘要：`sha256:3c1442f20dee2d855b0b6802f4f69d9f9f35a7bd8a23f993b85e12413c71beb6`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -125,6 +125,7 @@
 | `coord-send` | irreversible | `--from --to --topic --kind` | *未记录* |
 | `coord-session-readiness` | mutating | `—` | Read-only original-session anchor readiness; not a delivery or ACK claim. |
 | `coord-session-set` | mutating | `--agent` | *未记录* |
+| `coord-situation` | read-only | `—` | One read-only board of what is running, who is alive, what is stuck or dead, and the exact `aep do --task-id . |
 | `coord-skill-manifest` | mutating | `—` | Describe the command surface from the parser that defines it. |
 | `coord-status` | read-only | `—` | *未记录* |
 | `coord-target-cooldown` | read-only | `--agent` | Why is the scheduler not sending to this agent? |

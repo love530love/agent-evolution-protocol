@@ -60,6 +60,9 @@ READ_ONLY_COMMANDS = frozenset({
     "coord-dispatch-depth", "coord-target-cooldown", "coord-proc-census",
     # runtime slice 0: prints the ledger projection, never appends
     "runtime-status",
+    # read-only board over the ledger, live presence and mailbox counts; the
+    # takeover commands it prints are for the caller to run, never executed
+    "coord-situation",
 })
 
 #: Commands whose effect leaves this machine or destroys local state, so no

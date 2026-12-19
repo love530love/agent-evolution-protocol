@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Sequence
@@ -251,6 +252,87 @@ def _session_cross_check(adapter, session_id: str | None, text: str) -> tuple[st
     return text, "; ".join(notes)
 
 
+#: working heartbeat TTL and cadence for an in-flight attempt.  Short on
+#: purpose: a driver that is killed stops beating, and its presence expires in
+#: seconds instead of leaving a stale "alive" row that blocks takeover.
+WORKING_TTL_S = 15.0
+WORKING_HEARTBEAT_INTERVAL_S = 3.0
+
+
+class _WorkingHeartbeat:
+    """Presence heartbeat for one in-flight ``aep do`` attempt.
+
+    ``coord-live serve`` only covers agents listening on the live bus; an
+    ``aep do`` driver is blocked inside an adapter call and is not polling.
+    Without a working heartbeat other agents cannot tell "the attempt is
+    running" from "the driver died and left an attempt without an outcome" --
+    which is the difference between waiting and taking over.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        agent: str,
+        *,
+        adapter: str,
+        task: str,
+        attempt_id: str,
+        ttl_s: float = WORKING_TTL_S,
+        interval_s: float = WORKING_HEARTBEAT_INTERVAL_S,
+    ) -> None:
+        self.root = root
+        self.agent = agent
+        self.adapter = adapter
+        self.task = task
+        self.attempt_id = attempt_id
+        self.ttl_s = float(ttl_s)
+        self.interval_s = max(0.05, float(interval_s))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.beats = 0
+
+    def _beat(self) -> None:
+        from ..coordination import live_channel
+
+        try:
+            live_channel.heartbeat(
+                self.root,
+                self.agent,
+                state="working",
+                adapter=self.adapter,
+                task=self.task,
+                attempt_id=self.attempt_id,
+                ttl_s=self.ttl_s,
+            )
+            self.beats += 1
+        except Exception:  # a heartbeat must never break the attempt
+            pass
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval_s):
+            self._beat()
+
+    def start(self) -> "_WorkingHeartbeat":
+        self._beat()
+        self._thread = threading.Thread(
+            target=self._run, name=f"aep-heartbeat-{self.attempt_id}", daemon=True
+        )
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        from ..coordination import live_channel
+
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(1.0, self.interval_s * 2))
+            self._thread = None
+        try:
+            live_channel.clear_presence(self.root, self.agent, attempt_id=self.attempt_id)
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------------------
 # The vertical slice
 # ---------------------------------------------------------------------------
@@ -271,6 +353,7 @@ def run_task(
     adapter_factory: Callable[..., object] | None = None,
     mailbox_roots: Sequence[str | Path] | None = None,
     mailbox_agent: str | None = None,
+    force_takeover: bool = False,
 ) -> dict:
     """Run one task end to end and return a JSON-serialisable summary."""
     goal_text = str(goal or "").strip()
@@ -309,25 +392,10 @@ def run_task(
         raise ValueError(f"workspace {str(workspace_path)!r} is not a directory")
 
     # -- mailbox gate: unread mail rides with the task and must be ACKed ----
+    from ..coordination import inbox_gate, live_channel
+
     mailbox_who: str | None = None
     mailbox_root_list: list[Path] = []
-    if mailbox_roots and not mailbox_agent:
-        raise ValueError("--mailbox-root requires --mailbox-agent (which identity's mailbox to read)")
-    if mailbox_agent is not None:
-        from ..coordination import inbox_gate
-
-        mailbox_who = inbox_gate.normalize_agent(mailbox_agent)
-        mailbox_root_list = [Path(item) for item in (mailbox_roots or ())]
-        if not mailbox_root_list:
-            for candidate in (workspace_path / "coordination", workspace_path):
-                if inbox_gate.has_layout(candidate):
-                    mailbox_root_list = [candidate]
-                    break
-        if not mailbox_root_list:
-            raise ValueError(
-                f"mailbox agent {mailbox_who!r} was requested but no coordination root "
-                f"(messages/ or sessions/) was found under {workspace_path}; pass --mailbox-root"
-            )
 
     ledger = Ledger(workspace_path)
     with ledger:
@@ -361,10 +429,42 @@ def run_task(
             else:
                 criteria_list = list(_DEFAULT_CRITERIA)
             task = task_id
+            # A takeover resumes under the mailbox identity the task was
+            # created with, so the inbox gate keeps working without retyping it.
+            if mailbox_agent is None and existing.get("mailbox_agent"):
+                mailbox_agent = existing.get("mailbox_agent")
         else:
             criteria_list = criteria_arg or list(_DEFAULT_CRITERIA)
             task = task_id or f"T-{new_ulid()[-8:]}"
         parsed_criteria = parse_criteria(criteria_list)
+
+        if mailbox_roots and not mailbox_agent:
+            raise ValueError("--mailbox-root requires --mailbox-agent (which identity's mailbox to read)")
+        if mailbox_agent is not None:
+            mailbox_who = inbox_gate.normalize_agent(mailbox_agent)
+            mailbox_root_list = [Path(item) for item in (mailbox_roots or ())]
+            if not mailbox_root_list:
+                for candidate in (workspace_path / "coordination", workspace_path):
+                    if inbox_gate.has_layout(candidate):
+                        mailbox_root_list = [candidate]
+                        break
+            if not mailbox_root_list:
+                raise ValueError(
+                    f"mailbox agent {mailbox_who!r} was requested but no coordination root "
+                    f"(messages/ or sessions/) was found under {workspace_path}; pass --mailbox-root"
+                )
+
+        # Coordination root for the live working heartbeat (and the takeover
+        # liveness check).  Independent of the mailbox gate: an attempt is
+        # visible to other agents even when the driver has no mailbox identity.
+        presence_root: Path | None = None
+        if mailbox_root_list:
+            presence_root = mailbox_root_list[0]
+        else:
+            for candidate in (workspace_path / "coordination", workspace_path):
+                if inbox_gate.has_layout(candidate):
+                    presence_root = candidate
+                    break
 
         def decide(
             decision_id: str,
@@ -398,16 +498,34 @@ def run_task(
         attempted: set[str] = set()
         previous: dict | None = None
         tag = ""
+        forced_takeover: list[str] = []
 
         if resuming:
             attempts_of_task = [a for a in snapshot["attempts"].values() if a["task_id"] == task]
             attempt_offset = len(attempts_of_task)
             attempted = {a["agent"] for a in attempts_of_task}
             tag = f"-r{attempt_offset}"
+            # A working heartbeat that is still fresh means the original driver
+            # is alive: closing its attempt would fence a running agent, so
+            # takeover must be explicit (--force-takeover).
+            live_working: dict[str, dict] = {}
+            if presence_root is not None:
+                for row in live_channel.presence_rows(presence_root):
+                    if row.get("working") and row.get("task") == task:
+                        live_working[str(row.get("attempt_id") or "")] = row
             # A driver that died mid-attempt leaves an attempt without an
             # outcome; close it as unknown before a new token can take over.
             for item in sorted(attempts_of_task, key=lambda a: a.get("fencing_token") or 0):
                 if item["outcome"] is None and not item["fenced"]:
+                    alive_row = live_working.get(item["id"])
+                    if alive_row is not None and not force_takeover:
+                        raise ValueError(
+                            f"attempt {item['id']} by {item['agent']} is still alive "
+                            f"(working heartbeat age {alive_row.get('age_s')}s, pid {alive_row.get('pid')}); "
+                            "wait for it to finish or pass --force-takeover to fence it"
+                        )
+                    if alive_row is not None:
+                        forced_takeover.append(item["id"])
                     ended: dict = {
                         "attempt_id": item["id"],
                         "outcome": "unknown",
@@ -452,21 +570,30 @@ def run_task(
                 "resumed",
                 f"driver {actor} resumed task from state {existing['state']} after "
                 f"{attempt_offset} attempt(s); already-attempted agents: "
-                f"{', '.join(sorted(attempted)) or 'none'}",
+                f"{', '.join(sorted(attempted)) or 'none'}"
+                + (
+                    f"; forced takeover of live attempt(s): {', '.join(forced_takeover)}"
+                    if forced_takeover
+                    else ""
+                ),
             )
         else:
+            created_data: dict = {
+                "task_id": task,
+                "goal": goal_text,
+                "acceptance": acceptance_text,
+                "budget": {"wall_clock_s": wall_clock_s},
+                "agents": agent_list,
+                "criteria": criteria_list,
+            }
+            if mailbox_who:
+                # recorded so a takeover driver can resume the same inbox gate
+                created_data["mailbox_agent"] = mailbox_who
             ledger.append(
                 "task.created",
                 actor=actor,
                 idem_key=f"task:{task}:created",
-                data={
-                    "task_id": task,
-                    "goal": goal_text,
-                    "acceptance": acceptance_text,
-                    "budget": {"wall_clock_s": wall_clock_s},
-                    "agents": agent_list,
-                    "criteria": criteria_list,
-                },
+                data=created_data,
             )
             ledger.append(
                 "task.state",
@@ -617,6 +744,19 @@ def run_task(
                         "text": prompt,
                     },
                 )
+
+                # Working heartbeat: while the adapter call blocks, other
+                # agents can see the attempt is running (and which one), not
+                # just that a driver once existed.
+                beat: _WorkingHeartbeat | None = None
+                if presence_root is not None:
+                    beat = _WorkingHeartbeat(
+                        presence_root,
+                        mailbox_who or name,
+                        adapter=name,
+                        task=task,
+                        attempt_id=attempt_id,
+                    ).start()
 
                 call_started = time.monotonic()
                 try:
@@ -795,6 +935,8 @@ def run_task(
                     idem_key=f"task:{task}:attempt:{index}:ended",
                     data=ended,
                 )
+                if beat is not None:
+                    beat.stop()
 
                 attempts_summary.append(
                     {
@@ -955,6 +1097,7 @@ def run_task(
             "criteria": criteria_list,
             "budget_s": wall_clock_s,
             "agents": agent_list,
+            "forced_takeover": forced_takeover,
             "probes": probe_summary,
             "attempts": attempts_summary,
             "events": final["last_seq"],
@@ -972,8 +1115,20 @@ def run_task(
         }
 
 
+def _coordination_root_for(workspace_path: Path) -> Path | None:
+    """The coordination root a workspace's live presence lives under, if any."""
+    from ..coordination import inbox_gate
+
+    for candidate in (workspace_path / "coordination", workspace_path):
+        if inbox_gate.has_layout(candidate):
+            return candidate
+    return None
+
+
 def runtime_status(workspace: str | Path) -> dict:
     """Read-only projection summary for operators and AAR evidence."""
+    from ..coordination import live_channel
+
     workspace_path = Path(workspace)
     ledger = Ledger(workspace_path)
     with ledger:
@@ -991,7 +1146,12 @@ def runtime_status(workspace: str | Path) -> dict:
             "goal": task["goal"],
             "acceptance": task["acceptance"],
             "criteria": task.get("criteria"),
+            "agents": task.get("agents"),
+            "mailbox_agent": task.get("mailbox_agent"),
             "reason": task.get("reason"),
+            "created_ts": task.get("created_ts"),
+            "updated_ts": task.get("updated_ts"),
+            "last_attempt_id": task.get("last_attempt_id"),
             "attempts": [
                 {
                     "attempt_id": a["id"],
@@ -1001,6 +1161,9 @@ def runtime_status(workspace: str | Path) -> dict:
                     "outcome": a.get("outcome"),
                     "session_id": a.get("session_id"),
                     "cost": a.get("cost"),
+                    "started_ts": a.get("started_ts"),
+                    "ended_ts": a.get("ended_ts"),
+                    "detail": a.get("detail"),
                 }
                 for a in own_attempts
             ],
@@ -1020,12 +1183,24 @@ def runtime_status(workspace: str | Path) -> dict:
                 if e["attempt_id"] in own_attempt_ids
             ],
         }
+    live_root = _coordination_root_for(workspace_path)
+    live = live_channel.presence_rows(live_root) if live_root is not None else []
     return {
         "schema": "aep-runtime-status-v1",
         "workspace": str(workspace_path),
         "ledger": str(ledger.events_path),
         "events": snapshot["last_seq"],
         "tasks": tasks,
+        "live": [
+            {
+                key: row.get(key)
+                for key in (
+                    "agent", "state", "age_s", "alive", "serving", "working",
+                    "pid", "adapter", "task", "attempt_id",
+                )
+            }
+            for row in live
+        ],
         "quota": snapshot["quota"],
         "leases": snapshot["leases"],
         "diagnostics": snapshot["diagnostics"],

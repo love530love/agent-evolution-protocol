@@ -2,7 +2,7 @@
   "by_risk": {
     "irreversible": 16,
     "mutating": 83,
-    "read-only": 28
+    "read-only": 29
   },
   "commands": [
     {
@@ -5665,6 +5665,42 @@
     {
       "arguments": [
         {
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "help": "workspace holding runtime/events.jsonl (default: discovered from cwd)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "agent",
+          "flags": [
+            "--agent"
+          ],
+          "help": "viewer identity: unread count is reported for it and takeover argv carries --actor <agent>",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 10,
+          "dest": "limit",
+          "flags": [
+            "--limit"
+          ],
+          "help": "how many recent live events and diagnostics to include",
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-situation",
+      "purpose": "One read-only board of what is running, who is alive, what is stuck or dead, and the exact `aep do --task-id .",
+      "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
           "choices": [
             "check",
             "show",
@@ -7265,6 +7301,17 @@
           "help": "mailbox identity of the executing agent, e.g. qoder; unread letters are injected into the prompt and must be ACKed in the reply or the task is not verified",
           "kind": "option",
           "required": false
+        },
+        {
+          "default": false,
+          "dest": "force_takeover",
+          "flags": [
+            "--force-takeover"
+          ],
+          "help": "on resume, fence an attempt whose working heartbeat is still alive (refused by default: never silently close a running worker)",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
         }
       ],
       "documented": true,
@@ -8323,9 +8370,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 127,
-  "digest": "sha256:f07ec98a2a961db06747ce70ca814555fe5860ee5bc6d49734626f8146425014",
-  "documented": 65,
+  "count": 128,
+  "digest": "sha256:3c1442f20dee2d855b0b6802f4f69d9f9f35a7bd8a23f993b85e12413c71beb6",
+  "documented": 66,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

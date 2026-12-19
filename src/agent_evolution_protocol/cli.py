@@ -1081,6 +1081,27 @@ def coord_live(args: argparse.Namespace) -> int:
     raise ProtocolError(f"unknown coord-live action: {action}")
 
 
+def coord_situation(args: argparse.Namespace) -> int:
+    """Read-only: one board of runtime tasks, live workers, legacy states and unread mail.
+
+    Answers "what is in progress, who is on it, is it stuck or dead, and what
+    do I run to take over" in one command.  Each open runtime task carries an
+    executable ``aep do --task-id ...`` argv rebuilt from the ledger, with
+    ``--force-takeover`` added only when a live worker would be fenced.
+    """
+    from agent_evolution_protocol.runtime import situation
+
+    root = coord_root(args)
+    workspace = workspace_root(args)
+    viewer = valid_agent(args.agent) if args.agent else None
+    try:
+        board = situation.build_situation(workspace, root, viewer=viewer, limit=args.limit)
+    except (OSError, ValueError) as exc:
+        raise ProtocolError(str(exc)) from exc
+    print(json.dumps(board, ensure_ascii=False, indent=2))
+    return 0
+
+
 def coord_send(args: argparse.Namespace) -> None:
     root = coord_root(args)
     sender, receiver = valid_agent(args.sender), valid_agent(args.to)
@@ -2893,6 +2914,7 @@ Operating rules:
 - If the human phrase includes takeover/review/wake/upload/status, run `aep route --agent <your_agent_name> --intent "<human phrase>" --markdown` first.
 - Before starting any task, drain your mailbox: `aep --coord-root {powershell_literal(str(coord))} coord-inbox --agent <your_agent_name> --ack` (add `--check` to fail with exit 3 while mail is unread). Unread letters are also injected into dispatched prompts; a task reply that does not ACK them does not verify.
 - When you need an answer now, do not only drop a letter: `aep --coord-root {powershell_literal(str(coord))} coord-live ask --from <you> --to <peer> --topic <T> --text '<question>'` waits for the reply and fails fast (exit 4) when nobody is listening; `coord-live serve --agent <you> --adapter <cli>` keeps you answering; `coord-live who` shows who is live.
+- Before starting anything new, or when you may need to take over: `aep --coord-root {powershell_literal(str(coord))} coord-situation --agent <you>` prints the whole board (running tasks, live workers, stuck or dead attempts, unread mail) and, for every open task, the exact `aep do --task-id ...` command to take it over. A live worker is protected: taking it over requires `--force-takeover`.
 - Ordinary messages do not wake models.
 - Read digest/status before acting on old wake requests.
 - Claim before writes.
@@ -4964,6 +4986,7 @@ def run_do(args: argparse.Namespace) -> int:
             max_attempts=args.max_attempts,
             mailbox_roots=list(getattr(args, "mailbox_root", None) or []),
             mailbox_agent=getattr(args, "mailbox_agent", None),
+            force_takeover=bool(getattr(args, "force_takeover", False)),
         )
     except ValueError as exc:
         print(f"aep do: {exc}", file=sys.stderr)
@@ -5066,6 +5089,16 @@ def build_parser() -> argparse.ArgumentParser:
     live.add_argument("--limit", type=int, default=20, help="log: how many trailing events to print")
     live.add_argument("--ack", action="store_true", help="wait: write read receipts for the message events returned")
     live.set_defaults(func=coord_live)
+    situation_cmd = commands.add_parser(
+        "coord-situation",
+        help="read-only: one board of runtime tasks, live workers, legacy task states and unread mail, with executable takeover commands",
+        description="One read-only board of what is running, who is alive, what is stuck or dead, and the exact `aep do --task-id ...` argv to take over each open task.",
+    )
+    situation_cmd.add_argument("--workspace", type=Path, default=None,
+                               help="workspace holding runtime/events.jsonl (default: discovered from cwd)")
+    situation_cmd.add_argument("--agent", help="viewer identity: unread count is reported for it and takeover argv carries --actor <agent>")
+    situation_cmd.add_argument("--limit", type=int, default=10, help="how many recent live events and diagnostics to include")
+    situation_cmd.set_defaults(func=coord_situation)
     send = commands.add_parser("coord-send")
     send.add_argument("--from", dest="sender", required=True); send.add_argument("--to", required=True); send.add_argument("--topic", required=True); send.add_argument("--kind", choices=MESSAGE_KINDS, required=True)
     body = send.add_mutually_exclusive_group(required=True); body.add_argument("--text"); body.add_argument("--text-file")
@@ -5740,6 +5773,9 @@ def build_parser() -> argparse.ArgumentParser:
     do_cmd.add_argument("--mailbox-agent",
                         help="mailbox identity of the executing agent, e.g. qoder; unread letters are "
                              "injected into the prompt and must be ACKed in the reply or the task is not verified")
+    do_cmd.add_argument("--force-takeover", action="store_true",
+                        help="on resume, fence an attempt whose working heartbeat is still alive "
+                             "(refused by default: never silently close a running worker)")
     do_cmd.set_defaults(func=run_do)
 
     rt_status = commands.add_parser(

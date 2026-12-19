@@ -374,10 +374,17 @@ def heartbeat(
     state: str = "serving",
     adapter: str = "",
     task: str = "",
+    attempt_id: str = "",
     ttl_s: float = DEFAULT_TTL_S,
     pid: int | None = None,
 ) -> dict:
-    """Write a presence heartbeat for *agent* (seconds-scale liveness)."""
+    """Write a presence heartbeat for *agent* (seconds-scale liveness).
+
+    ``state`` is ``serving`` for a ``coord-live serve`` listener and
+    ``working`` for an ``aep do`` attempt in flight; ``attempt_id`` lets a
+    takeover check tell whether the heartbeat belongs to the attempt it is
+    about to close.
+    """
     who = inbox_gate.normalize_agent(agent)
     now = time.time()
     record = {
@@ -389,13 +396,19 @@ def heartbeat(
         "pid": os.getpid() if pid is None else int(pid),
         "adapter": str(adapter or ""),
         "task": str(task or ""),
+        "attempt_id": str(attempt_id or ""),
     }
     _atomic_write_json(presence_dir(root) / f"{who}.json", record)
     return record
 
 
-def clear_presence(root: str | os.PathLike, agent: str) -> None:
-    """Mark *agent* offline (keeps the last adapter/task for the record)."""
+def clear_presence(root: str | os.PathLike, agent: str, *, attempt_id: str | None = None) -> bool:
+    """Mark *agent* offline (keeps the last adapter/task for the record).
+
+    When *attempt_id* is given, only clear a row that still belongs to that
+    attempt: a finishing driver must not erase the heartbeat of the attempt
+    that fenced and replaced it.  Returns whether the row was cleared.
+    """
     who = inbox_gate.normalize_agent(agent)
     path = presence_dir(root) / f"{who}.json"
     try:
@@ -404,8 +417,11 @@ def clear_presence(root: str | os.PathLike, agent: str) -> None:
             row = {}
     except (OSError, ValueError):
         row = {}
+    if attempt_id is not None and row.get("attempt_id") not in ("", None, attempt_id):
+        return False
     row.update({"agent": who, "state": "offline", "at": now_iso(), "epoch": time.time()})
     _atomic_write_json(path, row)
+    return True
 
 
 def _effective(row: dict, now: float | None = None) -> dict:
@@ -420,8 +436,19 @@ def _effective(row: dict, now: float | None = None) -> dict:
         ttl_value = float(ttl)
     except (TypeError, ValueError):
         ttl_value = DEFAULT_TTL_S
-    fresh = row.get("state") == "serving" and age is not None and age <= ttl_value
-    return {**row, "age_s": None if age is None else round(age, 3), "fresh": bool(fresh)}
+    within_ttl = age is not None and age <= ttl_value
+    serving = row.get("state") == "serving" and within_ttl
+    working = row.get("state") == "working" and within_ttl
+    return {
+        **row,
+        "age_s": None if age is None else round(age, 3),
+        # ``fresh`` stays "a live listener is answering asks"; ``working`` is an
+        # attempt in flight (not necessarily reading the live channel).
+        "fresh": bool(serving),
+        "serving": bool(serving),
+        "working": bool(working),
+        "alive": bool(serving or working),
+    }
 
 
 def presence_of(root: str | os.PathLike, agent: str, *, now: float | None = None) -> dict | None:
