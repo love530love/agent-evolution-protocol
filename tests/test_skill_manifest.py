@@ -11,7 +11,7 @@ Two asymmetries are deliberate and are what most of these tests are about:
 * Marking a command that writes as ``read-only`` is the mistake that costs
   something, so only that direction is policed. A command left unlabelled
   defaults to ``mutating``, which is merely unhelpful.
-* The count of undocumented commands is a ratchet, not a target. Fifty-nine of
+* The count of undocumented commands is a ratchet, not a target. Fifty-five of
   the current surface have no description anywhere near their definition; the number
   may fall freely and may only rise with a deliberate edit here.
 """
@@ -32,7 +32,7 @@ DOCS = Path(__file__).resolve().parents[1] / "docs" / "coordination"
 
 #: Measured when the manifest was first generated. Lower it whenever you
 #: document a command; raise it only after deciding *not* to.
-UNDOCUMENTED_CEILING = 59
+UNDOCUMENTED_CEILING = 55
 
 
 def live_names() -> set[str]:

@@ -635,6 +635,12 @@ def audit(args: argparse.Namespace) -> None:
 
 def coord_doctor(args: argparse.Namespace) -> None:
     root = coord_root(args)
+    if getattr(args, "windows_probe", False):
+        from agent_evolution_protocol.coordination import windows_probe_doctor
+
+        report = windows_probe_doctor.probe(root)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
     checks = []
     checks.append({"name": "python", "ok": sys.version_info >= (3, 10), "detail": sys.version.split()[0]})
     checks.append({"name": "coord_root_exists", "ok": root.exists(), "detail": str(root)})
@@ -4038,6 +4044,39 @@ def coord_approvals(args: argparse.Namespace) -> int:
     return 0
 
 
+def coord_evolution_loop(args: argparse.Namespace) -> int:
+    """Run one read-only evaluation pass or an explicit apply/watch evolution loop pass."""
+    from agent_evolution_protocol.coordination import evolution_loop
+
+    root = coord_root(args)
+    workspace = Path(args.workspace).resolve() if args.workspace else workspace_root(args)
+    try:
+        return evolution_loop.run_loop(
+            root, apply=bool(args.apply), once=not bool(args.watch),
+            interval=float(args.interval), threshold=int(args.threshold),
+            workspace=str(workspace))
+    except (OSError, ValueError) as exc:
+        raise ProtocolError(str(exc)) from exc
+
+
+def coord_cockpit(args: argparse.Namespace) -> int:
+    """Serve the local loopback cockpit, or print one read-only state snapshot with --state-only."""
+    from agent_evolution_protocol.coordination import cockpit_server
+
+    root = coord_root(args)
+    workspace = Path(args.workspace).resolve() if args.workspace else workspace_root(args)
+    if getattr(args, "state_only", False):
+        state = cockpit_server.collect_state(root, workspace=workspace)
+        print(json.dumps(state, ensure_ascii=False, indent=2))
+        return 0
+    try:
+        return cockpit_server.serve(
+            root, host=args.host, port=int(args.port), token=args.token,
+            workspace=workspace)
+    except (OSError, ValueError) as exc:
+        raise ProtocolError(str(exc)) from exc
+
+
 def coord_route(args: argparse.Namespace) -> None:
     """Replay a routing decision from recorded receipts, offline.
 
@@ -5345,14 +5384,30 @@ def build_parser() -> argparse.ArgumentParser:
     pause = commands.add_parser("hold"); pause.add_argument("--round-id", required=True); pause.add_argument("--actor", required=True); pause.add_argument("--reason", required=True); pause.add_argument("--kind", choices=["HUMAN_HOLD", "INCIDENT_HOLD"], default="HUMAN_HOLD"); pause.set_defaults(func=hold)
     restart = commands.add_parser("resume"); restart.add_argument("--round-id", required=True); restart.add_argument("--actor", required=True); restart.add_argument("--reason", required=True); restart.add_argument("--human-approved", action="store_true"); restart.set_defaults(func=resume)
     check = commands.add_parser("audit"); check.add_argument("--round-id", required=True); check.set_defaults(func=audit)
-    commands.add_parser("doctor").set_defaults(func=coord_doctor)
+    doctor_cmd = commands.add_parser(
+        "doctor",
+        help="check the coordination root and runtime prerequisites; --windows-probe reports UIA/OCR/clipboard/PowerShell/roles health",
+        description="Check required coordination directories, sessions and runtime prerequisites. With --windows-probe, run a read-only Windows readiness probe covering UIA, RapidOCR/screenshot, clipboard access, PowerShell execution policy and shared/roles.json health with concrete fixes.",
+    )
+    doctor_cmd.add_argument("--windows-probe", action="store_true",
+                            help="read-only Windows environment probe: UIA, RapidOCR/screenshot, clipboard, PowerShell policy, roles.json health")
+    doctor_cmd.set_defaults(func=coord_doctor)
     workspace = commands.add_parser("workspace-init"); workspace.add_argument("--workspace"); workspace.add_argument("--coord-dir"); workspace.add_argument("--kernel-dir"); workspace.add_argument("--default-task"); workspace.add_argument("--agents-md", action="store_true"); workspace.add_argument("--roles-scaffold", action="store_true", help="also write a default coordination shared/roles.json (commander/executor/catfish pools) when absent"); workspace.add_argument("--commander", default=None, help="with --roles-scaffold: agent to declare as commander candidate"); workspace.set_defaults(func=workspace_init)
     inspect = commands.add_parser("inspect"); inspect.add_argument("--stale-wake-hours", type=float, default=24); inspect.add_argument("--checkpoint-limit", type=int, default=5); inspect.add_argument("--markdown", action="store_true"); inspect.set_defaults(func=inspect_system)
     join = commands.add_parser("join"); join.add_argument("--agent", required=True); join.add_argument("--task"); join.add_argument("--workspace"); join.add_argument("--requested-session-id"); join.add_argument("--allow-new-session", action="store_true"); join.add_argument("--markdown", action="store_true"); join.set_defaults(func=join_agent)
     route = commands.add_parser("route"); route.add_argument("--agent", required=True); route.add_argument("--intent", required=True); route.add_argument("--task"); route.add_argument("--target-agent"); route.add_argument("--workspace"); route.add_argument("--markdown", action="store_true"); route.add_argument("--propose", action="store_true", help="consult a local model only when no rule matched (never widens a read-only verdict)"); route.add_argument("--propose-model", default=""); route.set_defaults(func=route_intent)
     commands.add_parser("coord-bootstrap").set_defaults(func=coord_bootstrap)
-    commands.add_parser("coord-status").set_defaults(func=coord_status)
-    digest = commands.add_parser("coord-digest"); digest.add_argument("--agent", required=True); digest.add_argument("--limit", type=int, default=20); digest.add_argument("--samples", type=int, default=2); digest.add_argument("--preview-chars", type=int, default=240); digest.set_defaults(func=coord_digest)
+    commands.add_parser(
+        "coord-status",
+        help="show the coordination board summary: sessions, unread mail, wake queue counts and task states",
+        description="Print a JSON summary of the coordination zone: per-agent session state, unread mailbox counts, wake queue/done/failed/pending counts and every task_states/*.json row.",
+    ).set_defaults(func=coord_status)
+    digest = commands.add_parser(
+        "coord-digest",
+        help="summarise an agent's unread mailbox by topic (latest time, senders, sample previews)",
+        description="Read-only digest for one agent: groups unread mailbox messages by topic with counts, latest timestamps, senders and sample previews, plus unreadable message count and session state.",
+    )
+    digest.add_argument("--agent", required=True); digest.add_argument("--limit", type=int, default=20); digest.add_argument("--samples", type=int, default=2); digest.add_argument("--preview-chars", type=int, default=240); digest.set_defaults(func=coord_digest)
     triage = commands.add_parser("coord-triage", help="read-only: one agent's unread mail, unreadable files and stale tasks merged across every coordination root")
     triage.add_argument("--agent", required=True); triage.add_argument("--root", type=Path, action="append", help="a coordination root; repeat for each root (default: the configured --coord-root)"); triage.add_argument("--limit", type=int, default=5)
     triage.set_defaults(func=coord_triage)
@@ -5437,7 +5492,11 @@ def build_parser() -> argparse.ArgumentParser:
     migrate_cmd.add_argument("--commander", default=None,
                              help="with --roles-scaffold: agent to declare as commander candidate (default: --source)")
     migrate_cmd.set_defaults(func=coord_migrate)
-    send = commands.add_parser("coord-send")
+    send = commands.add_parser(
+        "coord-send",
+        help="send a mailbox letter to one agent (optionally dispatching it immediately to the target's desktop session)",
+        description="Write a letter into messages/<to>/ and publish it on the live bus; --dispatch (default for warning letters) also attempts immediate desktop delivery, --mailbox-only opts out, --allow-launch permits launching the registered client.",
+    )
     send.add_argument("--from", dest="sender", required=True); send.add_argument("--to", required=True); send.add_argument("--topic", required=True); send.add_argument("--kind", choices=MESSAGE_KINDS, required=True)
     body = send.add_mutually_exclusive_group(required=True); body.add_argument("--text"); body.add_argument("--text-file")
     send.add_argument("--dispatch", action="store_true", help="immediately deliver to the target's existing desktop session")
@@ -5807,6 +5866,31 @@ def build_parser() -> argparse.ArgumentParser:
     approvals_reject.add_argument("--actor", required=True, help="human or commander rejecting the step")
     approvals_reject.add_argument("--note", default="", help="optional reason stored in the decision and audit")
     approvals_cmd.set_defaults(func=coord_approvals)
+
+    evolution_cmd = commands.add_parser(
+        "coord-evolution-loop",
+        help="red-queen/catfish/creative-destruction loop: verified agent results spawn CATFISH_CHALLENGE; 3 consecutive failures archive the branch, release the claim and re-dispatch with negative constraints (read-only unless --apply)",
+        description="Autonomous evolution loop over agent_result events. Read-only evaluation by default: a verified result proposes a CATFISH_CHALLENGE to the roles.json catfish pool; consecutive failed/refuted results reaching --threshold (default 3) propose CREATIVE_DESTRUCTION (archive snapshot, release failed claim, dispatch a new candidate with Negative Constraints). Pass --apply to write challenges, archives, destruction records, task-state updates and shared-feed announcements; --watch loops until interrupted.",
+    )
+    evolution_cmd.add_argument("--once", action="store_true", help="run one evaluation pass and exit (default)")
+    evolution_cmd.add_argument("--watch", action="store_true", help="watch shared_feed changes and run passes until interrupted")
+    evolution_cmd.add_argument("--interval", type=float, default=2.0, help="seconds between passes in --watch mode")
+    evolution_cmd.add_argument("--apply", action="store_true", help="write challenges/destructions/announcements (default: read-only evaluation)")
+    evolution_cmd.add_argument("--threshold", type=int, default=3, help="consecutive failures before creative destruction (default 3)")
+    evolution_cmd.add_argument("--workspace", type=Path, default=None, help="workspace holding runtime/events.jsonl for liveness")
+    evolution_cmd.set_defaults(func=coord_evolution_loop)
+
+    cockpit_cmd = commands.add_parser(
+        "coord-cockpit",
+        help="local loopback Windows control tower: read-only liveness/feed/tasks/approvals dashboard with token-protected Approve/Reject and global HOLD/Resume",
+        description="Serve a zero-dependency local cockpit on 127.0.0.1 only (inline HTML/CSS/JS): read-only aggregates of coord-liveness four-state matrix, shared_feed stream, tasks and claims, plus pending approvals with token-protected Approve/Reject (calls the locked hash-chained approvals API) and a global HOLD/Resume emergency breaker honoured by coord-watch. --state-only prints one read-only JSON snapshot and exits.",
+    )
+    cockpit_cmd.add_argument("--host", default="127.0.0.1", help="bind address; only 127.0.0.1 is accepted")
+    cockpit_cmd.add_argument("--port", type=int, default=8765, help="local port (default 8765; 0 picks a free port)")
+    cockpit_cmd.add_argument("--token", default=None, help="fixed X-Cockpit-Token value (default: random per process)")
+    cockpit_cmd.add_argument("--workspace", type=Path, default=None, help="workspace holding runtime/events.jsonl for liveness")
+    cockpit_cmd.add_argument("--state-only", action="store_true", help="print one read-only state snapshot as JSON and exit")
+    cockpit_cmd.set_defaults(func=coord_cockpit)
 
     route = commands.add_parser("coord-route", help="decide which leg locates the input, from recorded receipts")
     route.add_argument("--observation", required=True, help="a coord-uia observe receipt, as JSON")

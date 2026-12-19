@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 89,
+    "mutating": 91,
     "read-only": 30
   },
   "commands": [
@@ -2151,6 +2151,63 @@
     {
       "arguments": [
         {
+          "default": "127.0.0.1",
+          "dest": "host",
+          "flags": [
+            "--host"
+          ],
+          "help": "bind address; only 127.0.0.1 is accepted",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 8765,
+          "dest": "port",
+          "flags": [
+            "--port"
+          ],
+          "help": "local port (default 8765; 0 picks a free port)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "token",
+          "flags": [
+            "--token"
+          ],
+          "help": "fixed X-Cockpit-Token value (default: random per process)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "help": "workspace holding runtime/events.jsonl for liveness",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "state_only",
+          "flags": [
+            "--state-only"
+          ],
+          "help": "print one read-only state snapshot as JSON and exit",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-cockpit",
+      "purpose": "Serve a zero-dependency local cockpit on 127.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
           "choices": [
             "result",
             "submission",
@@ -3293,8 +3350,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-digest",
+      "purpose": "Read-only digest for one agent: groups unread mailbox messages by topic with counts, latest timestamps, senders and sample previews, plus unreadable message count and session state.",
       "risk": "read-only"
     },
     {
@@ -3550,6 +3608,76 @@
       ],
       "documented": false,
       "name": "coord-evolution",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "default": false,
+          "dest": "once",
+          "flags": [
+            "--once"
+          ],
+          "help": "run one evaluation pass and exit (default)",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "watch",
+          "flags": [
+            "--watch"
+          ],
+          "help": "watch shared_feed changes and run passes until interrupted",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": 2.0,
+          "dest": "interval",
+          "flags": [
+            "--interval"
+          ],
+          "help": "seconds between passes in --watch mode",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "apply",
+          "flags": [
+            "--apply"
+          ],
+          "help": "write challenges/destructions/announcements (default: read-only evaluation)",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": 3,
+          "dest": "threshold",
+          "flags": [
+            "--threshold"
+          ],
+          "help": "consecutive failures before creative destruction (default 3)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "help": "workspace holding runtime/events.jsonl for liveness",
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-evolution-loop",
+      "purpose": "Autonomous evolution loop over agent_result events.",
       "risk": "mutating"
     },
     {
@@ -6008,8 +6136,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-send",
+      "purpose": "Write a letter into messages/<to>/ and publish it on the live bus; --dispatch (default for warning letters) also attempts immediate desktop delivery, --mailbox-only opts out, --allow-launch permits launching the registered client.",
       "risk": "irreversible"
     },
     {
@@ -6189,8 +6318,9 @@
     },
     {
       "arguments": [],
-      "documented": false,
+      "documented": true,
       "name": "coord-status",
+      "purpose": "Print a JSON summary of the coordination zone: per-agent session state, unread mailbox counts, wake queue/done/failed/pending counts and every task_states/*.",
       "risk": "read-only"
     },
     {
@@ -7838,9 +7968,22 @@
       "risk": "mutating"
     },
     {
-      "arguments": [],
-      "documented": false,
+      "arguments": [
+        {
+          "default": false,
+          "dest": "windows_probe",
+          "flags": [
+            "--windows-probe"
+          ],
+          "help": "read-only Windows environment probe: UIA, RapidOCR/screenshot, clipboard, PowerShell policy, roles.json health",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
       "name": "doctor",
+      "purpose": "Check required coordination directories, sessions and runtime prerequisites.",
       "risk": "read-only"
     },
     {
@@ -8908,9 +9051,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 135,
-  "digest": "sha256:ab6d9c7bbc55fa4e5acf1854b23c8549b41313c69cffd04af4ba779321159397",
-  "documented": 76,
+  "count": 137,
+  "digest": "sha256:af489e52b484da1a49bdd366cdb97daef985158dbce9f554efdd6f49261e7792",
+  "documented": 82,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {
@@ -8952,5 +9095,5 @@
     }
   ],
   "schema": "aep-skill-manifest-v1",
-  "undocumented": 59
+  "undocumented": 55
 }

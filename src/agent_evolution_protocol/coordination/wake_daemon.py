@@ -608,6 +608,7 @@ def high_priority_events(root: Path, agent: str, *, state_row: dict | None = Non
         event_id = str(item.get("id") or "")
         if not event_id or event_id in handled:
             continue
+        hint = item.get("resume_hint")
         events.append({
             "kind": "feed",
             "id": event_id,
@@ -615,6 +616,7 @@ def high_priority_events(root: Path, agent: str, *, state_row: dict | None = Non
             "text": str(item.get("text") or ""),
             "at": str(item.get("at") or ""),
             "actor": str(item.get("actor") or ""),
+            **({"resume_hint": hint} if isinstance(hint, dict) else {}),
         })
     folder = root / "legion" / "challenges"
     if folder.is_dir():
@@ -642,11 +644,60 @@ def high_priority_events(root: Path, agent: str, *, state_row: dict | None = Non
     return events
 
 
-def wake_text(agent: str, event: dict) -> str:
+def wake_text(agent: str, event: dict, *, resume: dict | None = None) -> str:
     text = " ".join(str(event.get("text") or "").split())
     if len(text) > 300:
         text = text[:300] + "..."
-    return f"[coord-watch] {event.get('category')} {event.get('id')} for {agent}: {text}"
+    line = f"[coord-watch] {event.get('category')} {event.get('id')} for {agent}: {text}"
+    hint = resume if isinstance(resume, dict) else event.get("resume_hint")
+    if isinstance(hint, dict) and hint.get("approval_id"):
+        line += (f" [resume approval_id={hint['approval_id']}"
+                 f" task={hint.get('task_id') or ''}]")
+    return line
+
+
+def resume_hint_for(root: Path, agent: str, event: dict) -> dict | None:
+    """Validate an approval resume hint carried by a feed event for *agent*.
+
+    Returns the hint only when the approval exists, is ``APPROVED`` and not yet
+    consumed, and targets this agent (or has no target).  A spent token is
+    never injected into a brief.
+    """
+    from . import approvals
+
+    hint = event.get("resume_hint")
+    if not isinstance(hint, dict):
+        return None
+    ident = str(hint.get("approval_id") or "").strip()
+    if not ident:
+        return None
+    target = str(hint.get("target_agent") or "").strip().lower()
+    if target and target != agent:
+        return None
+    try:
+        row = approvals.status(root, ident)
+    except approvals.ApprovalError:
+        return None
+    if row.get("status") != approvals.APPROVED:
+        return None
+    task = str(hint.get("task_id") or row.get("task_id") or "").strip().upper()
+    return {"approval_id": ident, "task_id": task, "target_agent": target or agent}
+
+
+def handoff_for_resume(agent: str, resume: dict, *, event: dict | None = None) -> dict:
+    """Build a handoff brief carrying the approved one-time token."""
+    from . import liveness_sentinel, role_contract
+
+    actor = str((event or {}).get("actor") or "system")
+    brief = role_contract.handoff_brief(
+        liveness_sentinel.SUCCESSOR_ROLE,
+        from_agent=actor if actor and actor != "system" else "commander",
+        to_agent=agent,
+        reason="approval approved resume",
+        approval_id=resume["approval_id"],
+    )
+    brief["task_id"] = str(resume.get("task_id") or "")
+    return brief
 
 
 def _adapter_transport(root: Path, agent: str):
@@ -771,6 +822,30 @@ def watch_pass(root: Path, *, workspace: str | None = None, now: float | None = 
 
     results: list[dict] = []
     woken = blocked_count = skipped = 0
+    from . import cockpit_server
+
+    if cockpit_server.is_held(root):
+        for row in liveness.get("agents", []):
+            agent = row.get("agent")
+            if not agent:
+                continue
+            if row.get("state") == liveness_sentinel.ONLINE_IDLE:
+                skipped += 1
+                results.append({"agent": agent, "action": "skipped", "reason": "global-hold"})
+        return {
+            "schema": WATCH_SCHEMA,
+            "at": _iso_epoch(epoch),
+            "coord_root": str(root),
+            "dry_run": bool(dry_run),
+            "held": True,
+            "checked": len(liveness.get("agents", [])),
+            "woken": 0,
+            "blocked": 0,
+            "skipped": skipped,
+            "results": results,
+            "state_path": str(state_path(root)),
+        }
+
     for row in liveness.get("agents", []):
         agent = row.get("agent")
         if not agent:
@@ -797,10 +872,12 @@ def watch_pass(root: Path, *, workspace: str | None = None, now: float | None = 
             continue
         event = events[0]
         wake_event_id = f"watch-{agent}-{event['id']}"
-        text = wake_text(agent, event)
+        resume = resume_hint_for(root, agent, event)
+        text = wake_text(agent, event, resume=resume)
         if dry_run:
             results.append({"agent": agent, "action": "dry-run", "event": event["id"],
-                            "event_id": wake_event_id, "category": event["category"]})
+                            "event_id": wake_event_id, "category": event["category"],
+                            **({"resume_hint": resume} if resume else {})})
             continue
         try:
             outcome = route(root, agent=agent, text=text, event_id=wake_event_id,
@@ -819,11 +896,15 @@ def watch_pass(root: Path, *, workspace: str | None = None, now: float | None = 
             agent_state["next_attempt_at"] = 0.0
             agent_state["last_error"] = ""
             woken += 1
-            results.append({
+            entry = {
                 "agent": agent, "action": "woken", "event": event["id"],
                 "event_id": wake_event_id, "status": status,
                 "cooldown_until": _iso_epoch(epoch + float(cooldown)),
-            })
+            }
+            if resume:
+                entry["resume_hint"] = resume
+                entry["handoff"] = handoff_for_resume(agent, resume, event=event)
+            results.append(entry)
             continue
 
         failures = int(agent_state.get("failures") or 0) + 1

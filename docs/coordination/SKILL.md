@@ -9,10 +9,10 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**135**
-- 风险分布：read-only 30、mutating 89、irreversible 16
-- 用途已记录：**76** / 135（未记录 59，只允许减少）
-- 清单摘要：`sha256:ab6d9c7bbc55fa4e5acf1854b23c8549b41313c69cffd04af4ba779321159397`
+- 命令总数：**137**
+- 风险分布：read-only 30、mutating 91、irreversible 16
+- 用途已记录：**82** / 137（未记录 55，只允许减少）
+- 清单摘要：`sha256:af489e52b484da1a49bdd366cdb97daef985158dbce9f554efdd6f49261e7792`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -31,7 +31,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `commit` | irreversible | `--round-id --card` | *未记录* |
 | `decide` | mutating | `--round-id --actor --file` | *未记录* |
 | `do` | mutating | `--goal --acceptance --agents` | Dispatch one small task to CLI agents through the runtime ledger (<workspace>/runtime/events. |
-| `doctor` | read-only | `—` | *未记录* |
+| `doctor` | read-only | `—` | Check required coordination directories, sessions and runtime prerequisites. |
 | `hold` | mutating | `--round-id --actor --reason` | *未记录* |
 | `init` | mutating | `--round-id --task --leader --cells --budget` | *未记录* |
 | `inspect` | read-only | `—` | *未记录* |
@@ -79,6 +79,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-client` | mutating | `ACTION` | Name, find, anchor and open the desktop clients the legion can command. |
 | `coord-closure-audit` | mutating | `—` | Read-only three-layer closure audit; never promotes one layer into another. |
 | `coord-coalition` | mutating | `ACTION` | Plan vendor-diverse role succession and execute guarded handoffs. |
+| `coord-cockpit` | mutating | `—` | Serve a zero-dependency local cockpit on 127. |
 | `coord-codex-rollout` | mutating | `ACTION` | Read a Codex Desktop thread result from its local rollout, read-only. |
 | `coord-commander` | irreversible | `ACTION` | Queue directives, run the unattended loop, and prove every transition. |
 | `coord-delivery-audit` | read-only | `—` | Read-only evidence ladder for all locally recorded deliveries. |
@@ -93,11 +94,12 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-desktop-acceptance` | mutating | `--agent --event-id` | Run one explicit, evidence-graded original-session acceptance attempt. |
 | `coord-desktop-ipc` | mutating | `ACTION --workspace-id --agent` | Persist/recover Supervisor ↔ Desktop Runner events and receipts. |
 | `coord-desktop-runner` | mutating | `ACTION --agent` | Plan/launch/wait for a GUI Agent in the interactive user session. |
-| `coord-digest` | read-only | `--agent` | *未记录* |
+| `coord-digest` | read-only | `--agent` | Read-only digest for one agent: groups unread mailbox messages by topic with counts, latest timestamps, senders and sample previews, plus unreadable message count and session state. |
 | `coord-dispatch` | mutating | `—` | Preview and gate queued orders without touching the desktop. |
 | `coord-dispatch-depth` | read-only | `--agent` | Report how far an agent sits from a human, and whether it may dispatch. |
 | `coord-do` | mutating | `—` | Run one catalogued action and print its envelope. |
 | `coord-evolution` | mutating | `ACTION` | *未记录* |
+| `coord-evolution-loop` | mutating | `—` | Autonomous evolution loop over agent_result events. |
 | `coord-failover` | mutating | `--agent` | Failover one agent: record its quota or blocked state, release every active claim it holds back to the unclaimed queue, append an immutable audit event with a write-once checkpoint handoff summary, and generate a handoff brief for the next ONLINE_IDLE candidate. |
 | `coord-feed` | mutating | `—` | Read the shared feed merging the conversation journal (user instructions, model replies, announcements, progress) and live rooms into one chronological stream with per-agent unread counts. |
 | `coord-governance` | mutating | `ACTION` | *未记录* |
@@ -133,12 +135,12 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-route` | read-only | `--observation --window` | Replay a routing decision from recorded receipts, offline. |
 | `coord-runtime` | read-only | `—` | Read-only proof of interpreter self-sufficiency; never installs or writes. |
 | `coord-safety-gate` | read-only | `—` | Decide allow, confirm or deny for one proposed desktop input before it happens: dangerous shell text and Windows destructive/encoded commands are denied, confirmation floors (terminal input, sensitive fields, secret text, high-risk verbs, close/delete shortcuts, multiline typing) always ask, and turbo never waives a floor. |
-| `coord-send` | irreversible | `--from --to --topic --kind` | *未记录* |
+| `coord-send` | irreversible | `--from --to --topic --kind` | Write a letter into messages/<to>/ and publish it on the live bus; --dispatch (default for warning letters) also attempts immediate desktop delivery, --mailbox-only opts out, --allow-launch permits launching the registered client. |
 | `coord-session-readiness` | mutating | `—` | Read-only original-session anchor readiness; not a delivery or ACK claim. |
 | `coord-session-set` | mutating | `--agent` | *未记录* |
 | `coord-situation` | read-only | `—` | One read-only board of what is running, who is alive, what is stuck or dead, and the exact `aep do --task-id . |
 | `coord-skill-manifest` | mutating | `—` | Describe the command surface from the parser that defines it. |
-| `coord-status` | read-only | `—` | *未记录* |
+| `coord-status` | read-only | `—` | Print a JSON summary of the coordination zone: per-agent session state, unread mailbox counts, wake queue/done/failed/pending counts and every task_states/*. |
 | `coord-target-cooldown` | read-only | `--agent` | Why is the scheduler not sending to this agent? |
 | `coord-task-state` | mutating | `--agent --task --phase --goal` | Write task_states/<TASK>. |
 | `coord-trajectory` | mutating | `ACTION` | Record, check and replay a run without letting the replay re-fire it. |

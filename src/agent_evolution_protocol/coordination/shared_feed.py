@@ -122,6 +122,12 @@ def _journal_item(event: dict, cursor_id: str | None) -> dict:
     }
     if cursor_id is not None:
         item["unread"] = bool(str(event.get("id") or "") > cursor_id)
+    raw_hook = event.get("raw_hook")
+    if isinstance(raw_hook, dict) and raw_hook:
+        item["raw_hook"] = raw_hook
+        hint = raw_hook.get("resume_hint")
+        if isinstance(hint, dict):
+            item["resume_hint"] = hint
     return item
 
 

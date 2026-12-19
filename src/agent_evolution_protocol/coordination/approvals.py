@@ -406,12 +406,17 @@ def decide(root: str | os.PathLike, approval_id: str, *, decision: str,
                 f"step={request.get('step_index')}, actor={who})。"
                 "任务保持阻断，严禁继续该动作；如需继续必须重新发起确认。"
             )
+        resume_hint = (
+            {"approval_id": ident, "task_id": task, "target_agent": owner}
+            if verdict == APPROVED else None
+        )
         event = conversation_journal.append_event(
             base, room=shared_feed.SHARED_ROOM, actor="system", source="system",
             kind="message", text=text,
             raw_hook={"origin": "approvals", "approval_id": ident, "decision": verdict,
                       "task": task, "owner": owner, "rule": request.get("rule") or "",
-                      "step_index": request.get("step_index")},
+                      "step_index": request.get("step_index"),
+                      "resume_hint": resume_hint},
         )
         audit = _append_audit(base, {
             "schema": AUDIT_SCHEMA,
@@ -443,6 +448,7 @@ def decide(root: str | os.PathLike, approval_id: str, *, decision: str,
         "task_state_phase": ("in_progress" if owner else "ready") if (verdict == APPROVED and task_updated) else ("blocked" if task_updated else ""),
         "decision_file": str(_decision_path(base, ident)),
         "feed_event_id": event["id"],
+        "resume_hint": resume_hint,
         "audit": audit,
     }
 

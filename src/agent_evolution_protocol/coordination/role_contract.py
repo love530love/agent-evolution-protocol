@@ -263,8 +263,15 @@ def plan_battle_order(tasks: Iterable[Any], *, roster: Iterable[Any],
 
 
 def handoff_brief(role: Any, *, from_agent: str, to_agent: str, reason: str,
-                  roles: Iterable[Any] | None = None) -> dict[str, Any]:
-    """Build a structured, vendor-neutral brief for taking over a role."""
+                  roles: Iterable[Any] | None = None, approval_id: str = "",
+                  negative_constraints: Iterable[Any] | None = None) -> dict[str, Any]:
+    """Build a structured, vendor-neutral brief for taking over a role.
+
+    ``approval_id`` attaches an approved one-time desktop-step token so the
+    receiver can resume a suspended task without a second confirmation; it is
+    still consumed once by the executor.  ``negative_constraints`` carries the
+    distilled failure lessons for a creative-destruction reconstruction.
+    """
     index = _role_index(list(ROLES) if roles is None else roles)
     if isinstance(role, str):
         resolved = index.get(role.strip())
@@ -302,6 +309,19 @@ def handoff_brief(role: Any, *, from_agent: str, to_agent: str, reason: str,
         ],
         "note": "本简报仅用于协调分工，不构成授权、命令或执行凭据。",
     }
+    token = str(approval_id or "").strip()
+    if token:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{3,127}", token):
+            raise ValueError("approval_id is not a valid approval identifier")
+        brief["approval_id"] = token
+        brief["resume"] = {
+            "approval_id": token,
+            "one_time": True,
+            "note": "pass approval_root/approval_id to PolicyExecutor; the token is spent once",
+        }
+    constraints = [str(item).strip() for item in (negative_constraints or []) if str(item).strip()]
+    if constraints:
+        brief["negative_constraints"] = [_neutral(item, "negative_constraints") for item in constraints[:50]]
     return json.loads(json.dumps(brief, ensure_ascii=False, allow_nan=False))
 
 
