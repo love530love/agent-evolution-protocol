@@ -185,7 +185,7 @@ def build_situation(
     now: datetime | None = None,
 ) -> dict:
     """Assemble the unified board.  Read-only; never writes any file."""
-    from ..coordination import live_channel
+    from ..coordination import live_channel, shared_feed
 
     workspace_path = Path(workspace).resolve()
     moment = to_utc(now) if now is not None else datetime.now(timezone.utc)
@@ -219,6 +219,22 @@ def build_situation(
         {**row, "last_text": _clip(row.get("last_text"), _TEXT_CLIP)}
         for row in live_channel.room_overview(root, viewer=viewer)
     ]
+    feed = shared_feed.read_feed(root, viewer=viewer, limit=limit)
+    roster = shared_feed.roster(root)
+    feed_events: list[dict] = []
+    for item in feed["events"]:
+        row = {
+            key: item.get(key)
+            for key in ("stream", "id", "at", "room", "category", "role",
+                        "actor", "source", "kind", "unread")
+            if key in item
+        }
+        if "seq" in item:
+            row["seq"] = item["seq"]
+        if "mentions" in item:
+            row["mentions"] = item["mentions"]
+        row["text"] = _clip(item.get("text"), _TEXT_CLIP)
+        feed_events.append(row)
 
     # -- runtime tasks ------------------------------------------------------
     runtime_tasks: list[dict] = []
@@ -492,12 +508,17 @@ def build_situation(
     viewer_info = None
     if viewer:
         info = inbox_counts.get(viewer, {})
+        feed_unread = (feed.get("unread") or {}).get("by_category") or {}
         viewer_info = {
             "agent": viewer,
             "unread_count": int(info.get("unread", 0)),
             "unreadable_count": int(info.get("unreadable", 0)),
             "oldest_unread_at": info.get("oldest_unread_at", ""),
-            "unread_room_messages": sum(int(row.get("unread") or 0) for row in rooms),
+            "unread_room_messages": int(feed_unread.get("room_message", 0)),
+            "unread_feed": int((feed.get("unread") or {}).get("total", 0)),
+            "unread_user_instructions": int(feed_unread.get("user_instruction", 0)),
+            "unread_assistant_replies": int(feed_unread.get("assistant_reply", 0)),
+            "unread_announcements": int(feed_unread.get("announcement", 0)),
         }
 
     unread_total = sum(int(info.get("unread", 0)) for info in inbox_counts.values())
@@ -519,6 +540,9 @@ def build_situation(
         "unread_room_messages": (
             sum(int(row.get("unread") or 0) for row in rooms) if viewer else 0
         ),
+        "agents": len(roster),
+        "feed_events": len(feed_events),
+        "unread_feed": viewer_info["unread_feed"] if viewer_info else 0,
         "legacy_open": len(legacy),
         "legacy_stale": sum(1 for item in legacy if item["stale"]),
         "legacy_human_required": sum(1 for item in legacy if item["human_required"]),
@@ -540,6 +564,13 @@ def build_situation(
         },
         "legacy_tasks": legacy,
         "rooms": rooms,
+        "feed": {
+            "events": feed_events,
+            "counts": feed["counts"],
+            "unread": feed["unread"],
+            "cursors": feed["cursors"],
+        },
+        "roster": roster,
         "live": {
             "agents": live_agents,
             "waiting": waiting,

@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 83,
+    "mutating": 85,
     "read-only": 29
   },
   "commands": [
@@ -3529,6 +3529,73 @@
     {
       "arguments": [
         {
+          "dest": "agent",
+          "flags": [
+            "--agent"
+          ],
+          "help": "viewer identity: unread counts and cursors are computed for it",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 50,
+          "dest": "limit",
+          "flags": [
+            "--limit"
+          ],
+          "help": "how many newest matching events to print (1-500)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "category",
+          "flags": [
+            "--category"
+          ],
+          "help": "only this category (repeatable): user_instruction, assistant_reply, announcement, agent_result, status, ack, room_message",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "room",
+          "flags": [
+            "--room"
+          ],
+          "help": "only events from this room (journal room or live room name)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "no_rooms",
+          "flags": [
+            "--no-rooms"
+          ],
+          "help": "exclude live room messages; journal events only",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "ack",
+          "flags": [
+            "--ack"
+          ],
+          "help": "advance the viewer's journal and room cursors through the newest returned event (requires --agent)",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-feed",
+      "purpose": "Read the shared feed merging the conversation journal (user instructions, model replies, announcements, progress) and live rooms into one chronological stream with per-agent unread counts.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
           "choices": [
             "history",
             "intervene",
@@ -4678,6 +4745,71 @@
       "documented": false,
       "name": "coord-mechanism-audit",
       "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "help": "workspace whose AEP_JOIN.md is refreshed by --refresh-join",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "workbuddyai",
+          "dest": "source",
+          "flags": [
+            "--source"
+          ],
+          "help": "agent signing the migration announcement (default: workbuddyai)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "text",
+          "flags": [
+            "--text"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "text_file",
+          "flags": [
+            "--text-file"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "apply",
+          "flags": [
+            "--apply"
+          ],
+          "help": "write shared/enrollment.json and publish one announcement (default: dry run)",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "refresh_join",
+          "flags": [
+            "--refresh-join"
+          ],
+          "help": "with --apply: regenerate the workspace AEP_JOIN.md from the current template",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-migrate",
+      "purpose": "Discover every agent that left a trace in the coordination zone (sessions, mailboxes, task states, claims, presence, journal, rooms), report each agent's unread mail/feed and ready commands, and with --apply write shared/enrollment.",
+      "risk": "mutating"
     },
     {
       "arguments": [
@@ -8380,9 +8512,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 128,
-  "digest": "sha256:a3fb58fa6295e43ddce93112da7528a5a6d647a75794a22616967c7b8e098478",
-  "documented": 66,
+  "count": 130,
+  "digest": "sha256:7e77754c8fc65243bab1ed0d1f3997f47e44c3b5c2f1d94f15281a3755c7c38b",
+  "documented": 68,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

@@ -273,8 +273,19 @@ def _family_of(command: str) -> str:
 
 
 def render_markdown(manifest: dict[str, Any]) -> str:
-    """A human-readable surface, generated so it cannot describe a different one."""
+    """A human-readable surface, generated so it cannot describe a different one.
+
+    The leading YAML frontmatter follows the Agent Skills convention
+    (``agentskills.io`` / anthropics/skills ``SKILL.md``): ``name`` and
+    ``description`` are the metadata a host reads before loading the body, so
+    the generated file can be dropped into a skill-aware runtime unchanged.
+    """
     lines = [
+        "---",
+        "name: aep-coordination",
+        "description: AEP multi-agent coordination CLI surface: run and take over tasks, read the shared board and feed (user instructions, model replies, announcements, rooms), and inspect the generated command manifest.",
+        "---",
+        "",
         "# AEP 技能清单",
         "",
         "> **本文件由 `aep coord-skill-manifest write` 生成，请勿手改。**",

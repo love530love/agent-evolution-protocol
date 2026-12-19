@@ -157,7 +157,12 @@ def test_situation_on_empty_workspace_is_read_only(tmp_path):
     assert board["next"] == []
     assert board["viewer"] == {"agent": "workbuddyai", "unread_count": 0,
                                "unreadable_count": 0, "oldest_unread_at": "",
-                               "unread_room_messages": 0}
+                               "unread_room_messages": 0, "unread_feed": 0,
+                               "unread_user_instructions": 0,
+                               "unread_assistant_replies": 0,
+                               "unread_announcements": 0}
+    assert board["feed"]["events"] == []
+    assert board["roster"] == []
     # read-only: building the board must not create a ledger directory
     assert not (workspace / "runtime").exists()
 

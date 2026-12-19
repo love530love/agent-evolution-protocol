@@ -1,13 +1,18 @@
+---
+name: aep-coordination
+description: AEP multi-agent coordination CLI surface: run and take over tasks, read the shared board and feed (user instructions, model replies, announcements, rooms), and inspect the generated command manifest.
+---
+
 # AEP 技能清单
 
 > **本文件由 `aep coord-skill-manifest write` 生成，请勿手改。**
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**128**
-- 风险分布：read-only 29、mutating 83、irreversible 16
-- 用途已记录：**66** / 128（未记录 62，只允许减少）
-- 清单摘要：`sha256:a3fb58fa6295e43ddce93112da7528a5a6d647a75794a22616967c7b8e098478`
+- 命令总数：**130**
+- 风险分布：read-only 29、mutating 85、irreversible 16
+- 用途已记录：**68** / 130（未记录 62，只允许减少）
+- 清单摘要：`sha256:7e77754c8fc65243bab1ed0d1f3997f47e44c3b5c2f1d94f15281a3755c7c38b`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -92,6 +97,7 @@
 | `coord-dispatch-depth` | read-only | `--agent` | Report how far an agent sits from a human, and whether it may dispatch. |
 | `coord-do` | mutating | `—` | Run one catalogued action and print its envelope. |
 | `coord-evolution` | mutating | `ACTION` | *未记录* |
+| `coord-feed` | mutating | `—` | Read the shared feed merging the conversation journal (user instructions, model replies, announcements, progress) and live rooms into one chronological stream with per-agent unread counts. |
 | `coord-governance` | mutating | `ACTION` | *未记录* |
 | `coord-guided-retry` | mutating | `--attempted-action --error` | *未记录* |
 | `coord-improvement` | mutating | `ACTION` | *未记录* |
@@ -106,6 +112,7 @@
 | `coord-loop-verdict` | mutating | `--event-id` | Recompute one handoff loop verdict from filesystem evidence. |
 | `coord-mcp-lifecycle` | mutating | `ACTION` | Inspect/prune AEP's own MCP lifecycle records, never generic processes. |
 | `coord-mechanism-audit` | read-only | `--metrics-file` | *未记录* |
+| `coord-migrate` | mutating | `—` | Discover every agent that left a trace in the coordination zone (sessions, mailboxes, task states, claims, presence, journal, rooms), report each agent's unread mail/feed and ready commands, and with --apply write shared/enrollment. |
 | `coord-nightly-loop` | mutating | `ACTION` | Advance the bounded unattended relay loop by one safe step. |
 | `coord-onboarding` | mutating | `--agent` | *未记录* |
 | `coord-orca` | mutating | `ACTION` | *未记录* |

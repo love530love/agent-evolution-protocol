@@ -1184,6 +1184,91 @@ def coord_situation(args: argparse.Namespace) -> int:
     return 0
 
 
+def coord_feed(args: argparse.Namespace) -> int:
+    """Read the shared feed: user instructions, model replies, announcements, progress and room messages.
+
+    One chronological stream over the conversation journal and live rooms with
+    per-agent unread counts.  Read-only by default; ``--ack`` is the only write
+    path and advances the journal cursor plus every room cursor through the
+    newest returned event.
+    """
+    from agent_evolution_protocol.coordination import shared_feed
+
+    root = coord_root(args)
+    viewer = valid_agent(args.agent) if args.agent else None
+    try:
+        feed = shared_feed.read_feed(
+            root,
+            viewer=viewer,
+            limit=args.limit,
+            categories=args.category or None,
+            room=args.room,
+            include_rooms=not args.no_rooms,
+        )
+    except (OSError, ValueError) as exc:
+        raise ProtocolError(str(exc)) from exc
+    acked = None
+    if args.ack:
+        if not viewer:
+            raise ProtocolError("coord-feed --ack requires --agent")
+        try:
+            acked = shared_feed.ack_from_feed(root, viewer, feed)
+        except (OSError, ValueError) as exc:
+            raise ProtocolError(str(exc)) from exc
+    payload = {**feed, "acked": acked}
+    if acked is not None:
+        payload["ack_note"] = (
+            "cursors are positional: acknowledging through the newest returned event "
+            "marks every earlier journal event and room message read, including "
+            "categories or rooms filtered out of this view"
+        )
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _refresh_join_file(workspace: Path) -> str:
+    workspace = Path(workspace).resolve()
+    config_path = workspace / WORKSPACE_CONFIG
+    config = read_json(config_path) if config_path.is_file() else {}
+    coord = Path(config.get("coord_root") or (workspace / "coordination"))
+    kernel = Path(config.get("kernel_root") or (workspace / ".aep-kernel"))
+    default_task = str(config.get("default_task") or "")
+    target = workspace / AEP_JOIN_FILE
+    atomic_write(target, natural_join_text(workspace, coord, kernel, default_task).encode("utf-8"))
+    return str(target)
+
+
+def coord_migrate(args: argparse.Namespace) -> int:
+    """Discover every agent in the coordination zone and enroll them on the shared board.
+
+    Dry run by default: reports each agent's sources, unread mail/feed counts
+    and ready commands.  ``--apply`` writes ``shared/enrollment.json`` and
+    publishes one announcement into the shared ``agent-legion`` timeline;
+    ``--refresh-join`` also regenerates the workspace ``AEP_JOIN.md``.
+    """
+    from agent_evolution_protocol.coordination import shared_feed
+
+    root = coord_root(args)
+    source = valid_agent(args.source)
+    text = None
+    if args.text is not None:
+        text = args.text
+    elif args.text_file:
+        text = Path(args.text_file).read_text(encoding="utf-8")
+    workspace = Path(args.workspace).resolve() if args.workspace else None
+    try:
+        report = shared_feed.migrate(
+            root, apply=bool(args.apply), text=text, source=source, workspace=workspace
+        )
+    except (OSError, ValueError) as exc:
+        raise ProtocolError(str(exc)) from exc
+    if args.apply and args.refresh_join:
+        target = workspace if workspace is not None else workspace_root(args)
+        report["join_file"] = _refresh_join_file(target)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
 def coord_send(args: argparse.Namespace) -> None:
     root = coord_root(args)
     sender, receiver = valid_agent(args.sender), valid_agent(args.to)
@@ -2166,6 +2251,8 @@ def coord_onboarding(args: argparse.Namespace) -> None:
         "coord_root": str(root),
         "session": session_state(root, who),
         "unread_digest_command": f"agent-evolution --coord-root {root} coord-digest --agent {who}",
+        "situation_command": f"agent-evolution --coord-root {root} coord-situation --agent {who}",
+        "feed_command": f"agent-evolution --coord-root {root} coord-feed --agent {who}",
         "status_command": f"agent-evolution --coord-root {root} coord-status",
         "claim_command": f"agent-evolution --coord-root {root} coord-claim --agent {who} --task <TASK>",
         "renew_claim_command": f"agent-evolution --coord-root {root} coord-claim-renew --agent {who} --task <TASK> --ttl-hours 24",
@@ -2173,6 +2260,7 @@ def coord_onboarding(args: argparse.Namespace) -> None:
         "continuation_plan_command": f"agent-evolution --kernel-root {kernel_root(args)} kernel-continuation-plan --agent {who} --workspace <WORKSPACE>",
         "rules": [
             "Read README / introduction / latest status board before acting.",
+            "Read coord-situation for the whole board (running tasks, live workers, unread mail, rooms, shared feed) and coord-feed for user instructions, model replies, announcements and room messages.",
             "Read coord-digest for your agent before accepting new work.",
             "Ordinary messages do not wake models; use explicit wake requests.",
             "Prefer digest-first handoff and existing sticky sessions.",
@@ -2998,6 +3086,7 @@ Operating rules:
 - When you need an answer now, do not only drop a letter: `aep --coord-root {powershell_literal(str(coord))} coord-live ask --from <you> --to <peer> --topic <T> --text '<question>'` waits for the reply and fails fast (exit 4) when nobody is listening; `coord-live serve --agent <you> --adapter <cli>` keeps you answering; `coord-live who` shows who is live.
 - Before starting anything new, or when you may need to take over: `aep --coord-root {powershell_literal(str(coord))} coord-situation --agent <you>` prints the whole board (running tasks, live workers, stuck or dead attempts, unread mail, rooms) and, for every open task, the exact `aep do --task-id ...` command to take it over. A live worker is protected: taking it over requires `--force-takeover`.
 - For shared discussion / multi-agent coordination use a room: `aep --coord-root {powershell_literal(str(coord))} coord-live room --room <name> --from <you> --text '<message @agent>'` posts, `coord-live room --room <name> --agent <you> --ack` reads and advances your cursor, `coord-live room` lists rooms and your unread. A room is a communication surface: it is not a mailbox letter, does not wake `coord-live wait`, and a post is not an ACK or acceptance -- write conclusions back to the ledger/task.
+- Shared visibility: `aep --coord-root {powershell_literal(str(coord))} coord-feed --agent <you>` reads one stream of user instructions, model replies, announcements, progress and room messages with your unread counts; `--ack` advances the journal cursor and every room cursor. `coord-situation` includes the recent feed and the roster of every known coordination agent (`aep --coord-root {powershell_literal(str(coord))} coord-migrate` reports them and, with `--apply`, enrolls them on the shared board).
 - Ordinary messages do not wake models.
 - Read digest/status before acting on old wake requests.
 - Claim before writes.
@@ -5183,6 +5272,36 @@ def build_parser() -> argparse.ArgumentParser:
     situation_cmd.add_argument("--agent", help="viewer identity: unread count is reported for it and takeover argv carries --actor <agent>")
     situation_cmd.add_argument("--limit", type=int, default=10, help="how many recent live events and diagnostics to include")
     situation_cmd.set_defaults(func=coord_situation)
+    feed_cmd = commands.add_parser(
+        "coord-feed",
+        help="read one shared feed of user instructions, model replies, announcements, progress and room messages with per-agent unread; --ack advances cursors",
+        description="Read the shared feed merging the conversation journal (user instructions, model replies, announcements, progress) and live rooms into one chronological stream with per-agent unread counts. Read-only unless --ack is given.",
+    )
+    feed_cmd.add_argument("--agent", help="viewer identity: unread counts and cursors are computed for it")
+    feed_cmd.add_argument("--limit", type=int, default=50, help="how many newest matching events to print (1-500)")
+    feed_cmd.add_argument("--category", action="append",
+                          help="only this category (repeatable): user_instruction, assistant_reply, announcement, agent_result, status, ack, room_message")
+    feed_cmd.add_argument("--room", help="only events from this room (journal room or live room name)")
+    feed_cmd.add_argument("--no-rooms", action="store_true", help="exclude live room messages; journal events only")
+    feed_cmd.add_argument("--ack", action="store_true",
+                          help="advance the viewer's journal and room cursors through the newest returned event (requires --agent)")
+    feed_cmd.set_defaults(func=coord_feed)
+    migrate_cmd = commands.add_parser(
+        "coord-migrate",
+        help="discover every agent in the coordination zone and enroll them on the shared board (dry run; --apply writes enrollment + one announcement)",
+        description="Discover every agent that left a trace in the coordination zone (sessions, mailboxes, task states, claims, presence, journal, rooms), report each agent's unread mail/feed and ready commands, and with --apply write shared/enrollment.json plus one announcement into the shared agent-legion timeline.",
+    )
+    migrate_cmd.add_argument("--workspace", type=Path, default=None,
+                             help="workspace whose AEP_JOIN.md is refreshed by --refresh-join")
+    migrate_cmd.add_argument("--source", default="workbuddyai",
+                             help="agent signing the migration announcement (default: workbuddyai)")
+    migrate_cmd.add_argument("--text")
+    migrate_cmd.add_argument("--text-file")
+    migrate_cmd.add_argument("--apply", action="store_true",
+                             help="write shared/enrollment.json and publish one announcement (default: dry run)")
+    migrate_cmd.add_argument("--refresh-join", action="store_true",
+                             help="with --apply: regenerate the workspace AEP_JOIN.md from the current template")
+    migrate_cmd.set_defaults(func=coord_migrate)
     send = commands.add_parser("coord-send")
     send.add_argument("--from", dest="sender", required=True); send.add_argument("--to", required=True); send.add_argument("--topic", required=True); send.add_argument("--kind", choices=MESSAGE_KINDS, required=True)
     body = send.add_mutually_exclusive_group(required=True); body.add_argument("--text"); body.add_argument("--text-file")
