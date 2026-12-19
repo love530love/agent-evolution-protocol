@@ -22,11 +22,33 @@ enforces four rules that a model cannot be trusted to enforce on itself:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
 from typing import Any, Callable
+from uuid import uuid4
 
-from agent_evolution_protocol.coordination import desktop_providers, safety_gate, vision_grounding
+from agent_evolution_protocol.coordination import (
+    conversation_journal,
+    desktop_providers,
+    physical_delivery,
+    safety_gate,
+    shared_feed,
+    vision_grounding,
+)
 
 COORDINATE_SCALE = vision_grounding.COORDINATE_SCALE
+
+#: Managed desktop delivery defaults to this safety policy.  ``smart`` asks for
+#: a person on every unwaivable floor (terminal input, secrets, multiline
+#: typing, close/delete/system chords) and waives only soft rules; ``turbo``
+#: never waives a floor and ``always`` asks for everything.
+RECOMMENDED_SAFETY_POLICY = "smart"
+CONFIRMATION_BLOCK_SCHEMA = "aep-confirmation-block-v1"
+APPROVAL_SCHEMA = "aep-approval-request-v1"
+APPROVAL_DIR = "approvals"
 
 # Mage primitive -> AEP operation.  Only the ones with a real binding.
 SUPPORTED = {
@@ -75,11 +97,15 @@ class Step:
     result: dict[str, Any] = field(default_factory=dict)
     verified: bool | None = None
     note: str = ""
+    delivery: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {"index": self.index, "action": self.action, "operation": self.operation,
-                "arguments": self.arguments, "result": self.result,
-                "verified": self.verified, "note": self.note}
+        row = {"index": self.index, "action": self.action, "operation": self.operation,
+               "arguments": self.arguments, "result": self.result,
+               "verified": self.verified, "note": self.note}
+        if self.delivery is not None:
+            row["delivery"] = self.delivery
+        return row
 
 
 def normalise(action: Any, *, window: vision_grounding.Region) -> dict[str, Any]:
@@ -130,6 +156,128 @@ def normalise(action: Any, *, window: vision_grounding.Region) -> dict[str, Any]
     return {"operation": operation, "arguments": arguments, "action": name}
 
 
+def confirmation_block(step: Step, decision: dict[str, Any], *, task: str = "",
+                       window: str = "") -> dict[str, Any]:
+    """Describe a step that stopped for a person; the input text is not echoed."""
+    prompt = decision.get("prompt") or {}
+    return {
+        "schema": CONFIRMATION_BLOCK_SCHEMA,
+        "kind": "NEEDS_CONFIRMATION",
+        "state": "SUSPENDED_AWAITING_HUMAN",
+        "step_index": step.index,
+        "operation": step.operation,
+        "reason": str(decision.get("reason") or ""),
+        "rule": str(decision.get("rule") or ""),
+        "floor": bool(decision.get("floor")),
+        "policy": str(decision.get("policy") or ""),
+        "question": str(prompt.get("question") or ""),
+        "allow_label": str(prompt.get("allow_label") or ""),
+        "task": str(task or ""),
+        "window": str(window or ""),
+        "note": "no input was sent; a person must approve before this step can run",
+    }
+
+
+def suspend_confirmation(coord_root: str | os.PathLike, block: dict[str, Any], *,
+                         task: str = "", now: str | None = None) -> dict[str, Any]:
+    """Suspend the task and post a blocking notice to the shared feed.
+
+    Writes an approval request under ``approvals/`` (status ``AWAITING_HUMAN``),
+    marks ``task_states/<task>.json`` as ``blocked`` with ``human_required``
+    when a task is named, and appends one announcement to the shared journal so
+    every agent sees the block.  Nothing is approved, sent or bypassed.
+    """
+    root = Path(coord_root)
+    moment = now or datetime.now(timezone.utc).isoformat()
+    approval_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:8]
+    task_name = str(task or block.get("task") or "").strip().upper()
+    record = {
+        "schema": APPROVAL_SCHEMA,
+        "approval_id": approval_id,
+        "status": "AWAITING_HUMAN",
+        "created_at": moment,
+        "task": task_name,
+        "step_index": block.get("step_index"),
+        "operation": block.get("operation", ""),
+        "reason": block.get("reason", ""),
+        "rule": block.get("rule", ""),
+        "floor": bool(block.get("floor")),
+        "question": block.get("question", ""),
+        "allow_label": block.get("allow_label", ""),
+        "note": "task suspended; no input was sent; approval is never automatic",
+    }
+    approval_path = root / APPROVAL_DIR / f"{approval_id}.json"
+    approval_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = approval_path.with_name(approval_path.name + "." + uuid4().hex + ".tmp")
+    try:
+        temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, approval_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+    task_state_updated = False
+    if task_name and re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{0,63}", task_name):
+        state_path = root / "task_states" / f"{task_name}.json"
+        existing: dict[str, Any] = {}
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, ValueError):
+            existing = {}
+        owner = str(existing.get("owner") or "")
+        if not owner:
+            try:
+                claim = json.loads((root / "claims" / task_name / "owner.json").read_text(encoding="utf-8"))
+                if isinstance(claim, dict):
+                    owner = str(claim.get("agent") or "")
+            except (OSError, ValueError):
+                owner = ""
+        state = {
+            **existing,
+            "task": task_name,
+            "owner": owner,
+            "phase": "blocked",
+            "at": moment,
+            "goal": str(existing.get("goal") or task_name),
+            "evidence": list(existing.get("evidence") or []),
+            "blocked_reason": f"NEEDS_CONFIRMATION:{block.get('reason', '')}",
+            "next_action": str(block.get("question") or "await human confirmation"),
+            "wake_phrase": str(existing.get("wake_phrase") or (f"@wake {owner}" if owner else "")),
+            "human_required": True,
+            "stale_after_hours": existing.get("stale_after_hours", 12),
+        }
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_state = state_path.with_name(state_path.name + "." + uuid4().hex + ".tmp")
+        try:
+            temp_state.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(temp_state, state_path)
+        finally:
+            temp_state.unlink(missing_ok=True)
+        task_state_updated = True
+
+    text = (
+        f"[policy-executor] 阻断通知：等待人工审批。{record['question'] or '确认这一步?'} "
+        f"(reason={record['reason']}, step={record['step_index']}, task={task_name or '-'})。"
+        "任务已挂起，未发送任何输入；严禁绕过确认。"
+    )
+    event = conversation_journal.append_event(
+        root, room=shared_feed.SHARED_ROOM, actor="system", source="system",
+        kind="message", text=text,
+        raw_hook={"origin": "policy-executor", "approval_id": approval_id,
+                  "reason": record["reason"], "task": task_name,
+                  "step_index": record["step_index"]},
+    )
+    return {
+        "schema": APPROVAL_SCHEMA,
+        "approval_id": approval_id,
+        "status": "AWAITING_HUMAN",
+        "approval_file": str(approval_path),
+        "task_state_updated": task_state_updated,
+        "feed_event_id": event["id"],
+    }
+
+
 class PolicyExecutor:
     """Drive a policy against one window, under AEP's rules.
 
@@ -142,9 +290,17 @@ class PolicyExecutor:
     def __init__(self, execute: Callable[[str, dict], dict], *, window: vision_grounding.Region,
                  verify: Callable[[Step], bool] | None = None, max_steps: int = 15,
                  allowed: set[str] | None = None, safety_policy: str | None = None,
-                 platform: str | None = None, focus_window: str = ""):
+                 platform: str | None = None, focus_window: str = "",
+                 managed: bool = False,
+                 on_confirmation: Callable[[dict[str, Any]], Any] | None = None,
+                 probe: Callable[[], dict[str, Any]] | None = None,
+                 delivery_marker: str = ""):
         if max_steps < 1:
             raise ValueError("max_steps must be positive")
+        if safety_policy is None and managed:
+            # Managed delivery never runs ungated: ``smart`` is the recommended
+            # policy and every type/keys step must pass the safety gate first.
+            safety_policy = RECOMMENDED_SAFETY_POLICY
         if safety_policy is not None and safety_policy not in safety_gate.ASK_POLICIES:
             raise ValueError(f"unknown safety policy {safety_policy!r}")
         self.execute = execute
@@ -155,10 +311,44 @@ class PolicyExecutor:
         self.safety_policy = safety_policy
         self.platform = platform
         self.focus_window = focus_window
+        self.managed = bool(managed)
+        self.on_confirmation = on_confirmation
+        self.probe = probe
+        self.delivery_marker = str(delivery_marker or "")
+        self.confirmation: dict[str, Any] | None = None
         self.steps: list[Step] = []
+
+    def _observe(self) -> dict[str, Any] | None:
+        if self.probe is None:
+            return None
+        try:
+            value = self.probe()
+        except Exception:  # noqa: BLE001 - a failed observation is unknown
+            return None
+        return value if isinstance(value, dict) else None
+
+    def _marker_for(self, operation: str, arguments: dict[str, Any]) -> str:
+        if operation == "type":
+            return str(arguments.get("text") or "")
+        if operation == "keys":
+            return self.delivery_marker
+        return ""
+
+    def _notify_confirmation(self, block: dict[str, Any]) -> Any:
+        if self.on_confirmation is None:
+            return None
+        try:
+            result = self.on_confirmation(block)
+        except Exception as exc:  # noqa: BLE001 - suspension failure must not un-stop the run
+            block["suspension_error"] = type(exc).__name__
+            return None
+        if isinstance(result, dict):
+            block["suspension"] = result
+        return result
 
     def run(self, policy: Any, *, task: str = "") -> dict[str, Any]:
         self.steps = []
+        self.confirmation = None
         stopped = "step-budget-exhausted"
         for index in range(self.max_steps):
             proposal = policy.next_action({"task": task, "steps": [s.as_dict() for s in self.steps],
@@ -202,16 +392,31 @@ class PolicyExecutor:
                         step.note = (f"safety gate needs confirmation: {decision['reason']} "
                                      f"({decision['prompt']['question']})")
                         stopped = f"NEEDS_CONFIRMATION:{decision['reason']}"
+                        block = confirmation_block(step, decision, task=task,
+                                                   window=self.focus_window)
+                        self._notify_confirmation(block)
+                        self.confirmation = block
                     self.steps.append(step)
                     break
+            before = self._observe() if self.probe is not None else None
             try:
                 step.result = self.execute(operation, instruction["arguments"]) or {}
             except Exception as exc:  # noqa: BLE001 - a driver failure is a step failure
                 step.note = f"driver failed: {type(exc).__name__}"
                 step.verified = False
+                if self.probe is not None:
+                    step.delivery = physical_delivery.build_receipt(
+                        action=operation, dispatched=False, error=type(exc).__name__,
+                        before=before, after=None,
+                        marker=self._marker_for(operation, instruction["arguments"]))
                 self.steps.append(step)
                 stopped = "DRIVER_FAILED"
                 break
+            if self.probe is not None:
+                after = self._observe()
+                step.delivery = physical_delivery.build_receipt(
+                    action=operation, dispatched=True, before=before, after=after,
+                    marker=self._marker_for(operation, instruction["arguments"]))
             step.verified = bool(self.verify(step)) if self.verify else None
             self.steps.append(step)
             if self.verify is not None and not step.verified:
@@ -219,6 +424,7 @@ class PolicyExecutor:
                 break
         return {"state": "STOPPED" if stopped != "policy-finished" else "COMPLETED",
                 "stopped_because": stopped, "steps": [s.as_dict() for s in self.steps],
+                "confirmation": self.confirmation,
                 "note": "the executor never decides that a step worked; the evidence ladder does"}
 
 

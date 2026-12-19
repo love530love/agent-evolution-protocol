@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 85,
+    "mutating": 88,
     "read-only": 30
   },
   "commands": [
@@ -3533,6 +3533,79 @@
           "flags": [
             "--agent"
           ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "choices": [
+            "credit_exhausted",
+            "heartbeat_timeout",
+            "quota_exhausted",
+            "time_limit",
+            "usage_limit",
+            "wake_failed_3x"
+          ],
+          "default": "quota_exhausted",
+          "dest": "reason",
+          "flags": [
+            "--reason"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "help": "workspace holding runtime/events.jsonl for liveness signals",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "choices": [
+            "commander"
+          ],
+          "dest": "role",
+          "flags": [
+            "--role"
+          ],
+          "help": "assert the agent holds the COMMANDER role when no roles file records it",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "reset_at",
+          "flags": [
+            "--reset-at"
+          ],
+          "help": "optional ISO time when the quota resets",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "note",
+          "flags": [
+            "--note"
+          ],
+          "help": "operator note stored in the audit event",
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-failover",
+      "purpose": "Failover one agent: record its quota or blocked state, release every active claim it holds back to the unclaimed queue, append an immutable audit event with a write-once checkpoint handoff summary, and generate a handoff brief for the next ONLINE_IDLE candidate.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "agent",
+          "flags": [
+            "--agent"
+          ],
           "help": "viewer identity: unread counts and cursors are computed for it",
           "kind": "option",
           "required": false
@@ -4656,6 +4729,43 @@
     {
       "arguments": [
         {
+          "dest": "agent",
+          "flags": [
+            "--agent"
+          ],
+          "help": "only this agent (default: every discovered agent)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "help": "workspace holding runtime/events.jsonl for ledger quota signals",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "json",
+          "flags": [
+            "--json"
+          ],
+          "help": "emit the full JSON report (output is always JSON)",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-liveness",
+      "purpose": "Read-only real liveness probe per agent: combines OS process liveness for the heartbeat pid, presence heartbeat freshness, active claims, quota signals and an optional window-title probe; never wakes an agent or writes a file.",
+      "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
           "dest": "event_id",
           "flags": [
             "--event-id"
@@ -5028,12 +5138,32 @@
           "help": "focused window/app name for the safety gate's terminal floor",
           "kind": "option",
           "required": false
+        },
+        {
+          "default": false,
+          "dest": "managed",
+          "flags": [
+            "--managed"
+          ],
+          "help": "managed delivery: default safety policy is smart (the recommended policy) when --safety-policy is omitted",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "dest": "suspend_root",
+          "flags": [
+            "--suspend-root"
+          ],
+          "help": "coordination root where NEEDS_CONFIRMATION suspends the task and writes a shared-feed blocking notice",
+          "kind": "option",
+          "required": false
         }
       ],
       "documented": true,
       "name": "coord-policy",
       "purpose": "Validate a proposed action plan without touching the desktop.",
-      "risk": "read-only"
+      "risk": "mutating"
     },
     {
       "arguments": [
@@ -7180,6 +7310,75 @@
     {
       "arguments": [
         {
+          "default": false,
+          "dest": "once",
+          "flags": [
+            "--once"
+          ],
+          "help": "run one watch pass and exit",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": 2.0,
+          "dest": "interval",
+          "flags": [
+            "--interval"
+          ],
+          "help": "seconds between feed checks in watch mode",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "dry_run",
+          "flags": [
+            "--dry-run"
+          ],
+          "help": "report what would be woken without routing or writing state",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": 30.0,
+          "dest": "cooldown",
+          "flags": [
+            "--cooldown"
+          ],
+          "help": "seconds after a successful wake before waking the same agent again",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 3,
+          "dest": "max_failures",
+          "flags": [
+            "--max-failures"
+          ],
+          "help": "consecutive wake failures before the agent is marked blocked and failover runs",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "help": "workspace holding runtime/events.jsonl for liveness quota signals",
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-watch",
+      "purpose": "Event-driven unattended wake watcher: watches the shared feed (low-cost mtime/size polling, optional watchdog) and catfish challenges; wakes an ONLINE_IDLE target through the calibrated wake router for user_instruction, announcement or catfish challenges; enforces per-agent cooldown and exponential backoff and blocks an agent after 3 consecutive wake failures, triggering failover.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
           "dest": "lock",
           "flags": [
             "--lock"
@@ -8641,9 +8840,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 131,
-  "digest": "sha256:416593f7cccb9dfed90adceb186fe5826f56db7d104804a72471de62166db134",
-  "documented": 69,
+  "count": 134,
+  "digest": "sha256:c9912e56006f2b28c80b82fecbe6038b58863d797f3bd6ef8e1f7bcc69ba80fb",
+  "documented": 72,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

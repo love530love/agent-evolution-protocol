@@ -9,10 +9,10 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**131**
-- 风险分布：read-only 30、mutating 85、irreversible 16
-- 用途已记录：**69** / 131（未记录 62，只允许减少）
-- 清单摘要：`sha256:416593f7cccb9dfed90adceb186fe5826f56db7d104804a72471de62166db134`
+- 命令总数：**134**
+- 风险分布：read-only 30、mutating 88、irreversible 16
+- 用途已记录：**72** / 134（未记录 62，只允许减少）
+- 清单摘要：`sha256:c9912e56006f2b28c80b82fecbe6038b58863d797f3bd6ef8e1f7bcc69ba80fb`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -97,6 +97,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-dispatch-depth` | read-only | `--agent` | Report how far an agent sits from a human, and whether it may dispatch. |
 | `coord-do` | mutating | `—` | Run one catalogued action and print its envelope. |
 | `coord-evolution` | mutating | `ACTION` | *未记录* |
+| `coord-failover` | mutating | `--agent` | Failover one agent: record its quota or blocked state, release every active claim it holds back to the unclaimed queue, append an immutable audit event with a write-once checkpoint handoff summary, and generate a handoff brief for the next ONLINE_IDLE candidate. |
 | `coord-feed` | mutating | `—` | Read the shared feed merging the conversation journal (user instructions, model replies, announcements, progress) and live rooms into one chronological stream with per-agent unread counts. |
 | `coord-governance` | mutating | `ACTION` | *未记录* |
 | `coord-guided-retry` | mutating | `--attempted-action --error` | *未记录* |
@@ -109,6 +110,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-journal-index` | mutating | `ACTION` | Rebuild and query a workspace-scoped journal SQLite projection. |
 | `coord-legion` | mutating | `ACTION` | *未记录* |
 | `coord-live` | mutating | `ACTION` | Real-time agent messaging over the local mailbox: serve stays online and answers, ask sends and waits for a reply, wait long-polls, who shows live presence, log tails events, room posts/reads a shared group chat with @mentions and per-agent read cursors. |
+| `coord-liveness` | read-only | `—` | Read-only real liveness probe per agent: combines OS process liveness for the heartbeat pid, presence heartbeat freshness, active claims, quota signals and an optional window-title probe; never wakes an agent or writes a file. |
 | `coord-loop-verdict` | mutating | `--event-id` | Recompute one handoff loop verdict from filesystem evidence. |
 | `coord-mcp-lifecycle` | mutating | `ACTION` | Inspect/prune AEP's own MCP lifecycle records, never generic processes. |
 | `coord-mechanism-audit` | read-only | `--metrics-file` | *未记录* |
@@ -116,7 +118,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-nightly-loop` | mutating | `ACTION` | Advance the bounded unattended relay loop by one safe step. |
 | `coord-onboarding` | mutating | `--agent` | *未记录* |
 | `coord-orca` | mutating | `ACTION` | *未记录* |
-| `coord-policy` | read-only | `ACTION --plan --window` | Validate a proposed action plan without touching the desktop. |
+| `coord-policy` | mutating | `ACTION --plan --window` | Validate a proposed action plan without touching the desktop. |
 | `coord-presence` | mutating | `ACTION` | Signal, inspect or reconcile expiring team presence evidence. |
 | `coord-proc-census` | read-only | `—` | Which live processes can AEP prove are its own? |
 | `coord-process-probe` | read-only | `--pid` | *未记录* |
@@ -149,6 +151,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-wake-cancel` | irreversible | `--id --actor --reason` | Cancel only an unconsumed wake request; never retract adapter input. |
 | `coord-wake-dispatch` | irreversible | `--id` | *未记录* |
 | `coord-wake-status` | mutating | `—` | *未记录* |
+| `coord-watch` | mutating | `—` | Event-driven unattended wake watcher: watches the shared feed (low-cost mtime/size polling, optional watchdog) and catfish challenges; wakes an ONLINE_IDLE target through the calibrated wake router for user_instruction, announcement or catfish challenges; enforces per-agent cooldown and exponential backoff and blocks an agent after 3 consecutive wake failures, triggering failover. |
 | `coord-wheel-compare` | read-only | `--lock --wheelhouse --environment --output` | *未记录* |
 | `coord-workspace-index` | mutating | `VIEW` | Read-only shared workspace index; visibility is never acceptance. |
 | `coord-workspace-members` | mutating | `ACTION --workspace-id` | Explicit workspace member claims and durable join notifications. |

@@ -3900,15 +3900,25 @@ def coord_policy(args: argparse.Namespace) -> None:
     def dry(operation: str, arguments: dict) -> dict:
         return {"dry_run": True, "operation": operation}
 
+    on_confirmation = None
+    if args.suspend_root is not None:
+        suspend_root = Path(args.suspend_root).resolve()
+        task_name = args.task or ""
+        on_confirmation = lambda block: policy_executor.suspend_confirmation(
+            suspend_root, block, task=task_name)
+
     executor = policy_executor.PolicyExecutor(
         dry, window=window, max_steps=args.max_steps,
         safety_policy=args.safety_policy, platform=args.platform or None,
-        focus_window=args.focus_window or "")
+        focus_window=args.focus_window or "", managed=bool(args.managed),
+        on_confirmation=on_confirmation)
     result = executor.run(policy_executor.ScriptedPolicy(plan), task=args.task or "")
     result["dry_run"] = True
     result["note"] = "no desktop action was executed; this only exercises the guards"
-    if args.safety_policy:
-        result["safety_policy"] = args.safety_policy
+    if executor.safety_policy:
+        result["safety_policy"] = executor.safety_policy
+    if executor.managed:
+        result["managed"] = True
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
@@ -3937,6 +3947,53 @@ def coord_safety_gate(args: argparse.Namespace) -> int:
         raise ProtocolError(str(exc)) from exc
     print(json.dumps(decision, ensure_ascii=False, indent=2))
     return 0
+
+
+def coord_liveness(args: argparse.Namespace) -> int:
+    """Read-only: real per-agent liveness from process, heartbeat, claim and quota signals."""
+    from agent_evolution_protocol.coordination import liveness_sentinel
+
+    root = coord_root(args)
+    workspace = Path(args.workspace).resolve() if args.workspace else workspace_root(args)
+    agents = [valid_agent(args.agent)] if args.agent else None
+    try:
+        report = liveness_sentinel.probe(root, workspace=workspace, agents=agents)
+    except (OSError, ValueError) as exc:
+        raise ProtocolError(str(exc)) from exc
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def coord_failover(args: argparse.Namespace) -> int:
+    """Release an exhausted or blocked agent's claims, audit, checkpoint and brief the next idle candidate."""
+    from agent_evolution_protocol.coordination import liveness_sentinel
+
+    root = coord_root(args)
+    who = valid_agent(args.agent)
+    workspace = Path(args.workspace).resolve() if args.workspace else workspace_root(args)
+    try:
+        result = liveness_sentinel.failover(
+            root, agent=who, reason=args.reason, workspace=workspace,
+            role=args.role, reset_at=args.reset_at, note=args.note or "")
+    except (OSError, ValueError) as exc:
+        raise ProtocolError(str(exc)) from exc
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def coord_watch(args: argparse.Namespace) -> int:
+    """Run the event-driven wake watcher over the shared feed (single instance; --once for tests)."""
+    from agent_evolution_protocol.coordination import wake_daemon
+
+    root = coord_root(args)
+    workspace = Path(args.workspace).resolve() if args.workspace else workspace_root(args)
+    try:
+        return wake_daemon.run_watch(
+            root, once=bool(args.once), interval=float(args.interval),
+            dry_run=bool(args.dry_run), workspace=str(workspace),
+            cooldown=float(args.cooldown), max_failures=int(args.max_failures))
+    except (OSError, ValueError) as exc:
+        raise ProtocolError(str(exc)) from exc
 
 
 def coord_route(args: argparse.Namespace) -> None:
@@ -5595,6 +5652,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="client OS for the safety gate; defaults to this host")
     policy.add_argument("--focus-window", default="",
                         help="focused window/app name for the safety gate's terminal floor")
+    policy.add_argument("--managed", action="store_true",
+                        help="managed delivery: default safety policy is smart (the recommended policy) when --safety-policy is omitted")
+    policy.add_argument("--suspend-root", type=Path, default=None,
+                        help="coordination root where NEEDS_CONFIRMATION suspends the task and writes a shared-feed blocking notice")
     policy.set_defaults(func=coord_policy)
 
     safety = commands.add_parser(
@@ -5616,6 +5677,56 @@ def build_parser() -> argparse.ArgumentParser:
     safety.add_argument("--label", default="",
                         help="target control label or step title: checked for sensitive/high-risk wording and used for the confirmation question")
     safety.set_defaults(func=coord_safety_gate)
+
+    liveness_cmd = commands.add_parser(
+        "coord-liveness",
+        help="read-only: real per-agent liveness (ONLINE_IDLE, BUSY_GENERATING, QUOTA_EXHAUSTED, OFFLINE_STALE) from process, heartbeat, claim and quota signals",
+        description="Read-only real liveness probe per agent: combines OS process liveness for the heartbeat pid, presence heartbeat freshness, active claims, quota signals and an optional window-title probe; never wakes an agent or writes a file. States: ONLINE_IDLE, BUSY_GENERATING, QUOTA_EXHAUSTED, OFFLINE_STALE.",
+    )
+    liveness_cmd.add_argument("--agent", help="only this agent (default: every discovered agent)")
+    liveness_cmd.add_argument("--workspace", type=Path, default=None,
+                              help="workspace holding runtime/events.jsonl for ledger quota signals")
+    liveness_cmd.add_argument("--json", action="store_true",
+                              help="emit the full JSON report (output is always JSON)")
+    liveness_cmd.set_defaults(func=coord_liveness)
+
+    failover_cmd = commands.add_parser(
+        "coord-failover",
+        help="release a quota-exhausted or blocked agent's claims, append an audit event and checkpoint, and brief the next ONLINE_IDLE candidate",
+        description="Failover one agent: record its quota or blocked state, release every active claim it holds back to the unclaimed queue, append an immutable audit event with a write-once checkpoint handoff summary, and generate a handoff brief for the next ONLINE_IDLE candidate. The brief is a suggestion: the candidate still has to acknowledge and claim.",
+    )
+    failover_cmd.add_argument("--agent", required=True)
+    failover_cmd.add_argument(
+        "--reason",
+        choices=("quota_exhausted", "credit_exhausted", "usage_limit", "time_limit",
+                 "heartbeat_timeout", "wake_failed_3x"),
+        default="quota_exhausted")
+    failover_cmd.add_argument("--workspace", type=Path, default=None,
+                              help="workspace holding runtime/events.jsonl for liveness signals")
+    failover_cmd.add_argument("--role", choices=("commander",), default=None,
+                              help="assert the agent holds the COMMANDER role when no roles file records it")
+    failover_cmd.add_argument("--reset-at", default=None,
+                              help="optional ISO time when the quota resets")
+    failover_cmd.add_argument("--note", default="", help="operator note stored in the audit event")
+    failover_cmd.set_defaults(func=coord_failover)
+
+    watch_cmd = commands.add_parser(
+        "coord-watch",
+        help="event-driven wake watcher: watches shared_feed changes, wakes ONLINE_IDLE agents for high-priority unread events, with cooldown, exponential backoff and failover after 3 failures",
+        description="Event-driven unattended wake watcher: watches the shared feed (low-cost mtime/size polling, optional watchdog) and catfish challenges; wakes an ONLINE_IDLE target through the calibrated wake router for user_instruction, announcement or catfish challenges; enforces per-agent cooldown and exponential backoff and blocks an agent after 3 consecutive wake failures, triggering failover. Single-instance file lock; --once runs one pass.",
+    )
+    watch_cmd.add_argument("--once", action="store_true", help="run one watch pass and exit")
+    watch_cmd.add_argument("--interval", type=float, default=2.0,
+                           help="seconds between feed checks in watch mode")
+    watch_cmd.add_argument("--dry-run", action="store_true",
+                           help="report what would be woken without routing or writing state")
+    watch_cmd.add_argument("--cooldown", type=float, default=30.0,
+                           help="seconds after a successful wake before waking the same agent again")
+    watch_cmd.add_argument("--max-failures", type=int, default=3,
+                           help="consecutive wake failures before the agent is marked blocked and failover runs")
+    watch_cmd.add_argument("--workspace", type=Path, default=None,
+                           help="workspace holding runtime/events.jsonl for liveness quota signals")
+    watch_cmd.set_defaults(func=coord_watch)
 
     route = commands.add_parser("coord-route", help="decide which leg locates the input, from recorded receipts")
     route.add_argument("--observation", required=True, help="a coord-uia observe receipt, as JSON")
