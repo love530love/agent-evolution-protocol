@@ -4146,6 +4146,55 @@ def coord_federate_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def coord_bridge_deliver_cmd(args: argparse.Namespace) -> int:
+    """Preview or apply one gated desktop delivery and print the structured wake receipt."""
+    from agent_evolution_protocol.coordination import desktop_bridge_runner
+
+    root = coord_root(args)
+    if bool(getattr(args, "apply", False)) and bool(getattr(args, "dry_run", False)):
+        raise ProtocolError("--apply and --dry-run are mutually exclusive")
+    apply = bool(getattr(args, "apply", False))
+    try:
+        report = desktop_bridge_runner.run_bridge(
+            root,
+            agent=args.agent,
+            text=args.text,
+            marker=args.marker or "",
+            window=args.window or "",
+            expected_hwnd=args.expected_hwnd,
+            apply=apply,
+            policy=args.policy,
+            settle_seconds=float(args.settle_seconds),
+            approval_id=args.approval_id or "",
+            task=args.task or "",
+        )
+    except (OSError, ValueError) as exc:
+        raise ProtocolError(str(exc)) from exc
+    # Single-line JSON: wake_daemon.structured_wake_evidence reads the last
+    # line of adapter stdout and requires before_probe/after_probe/marker.
+    print(json.dumps(report, ensure_ascii=False))
+    return 0
+
+
+def coord_smoke_demo_cmd(args: argparse.Namespace) -> int:
+    """Run the zero-damage end-to-end smoke demo in a temporary or empty directory."""
+    from agent_evolution_protocol.coordination import smoke_demo
+
+    explicit_root = getattr(args, "coord_root", None)
+    try:
+        report = smoke_demo.run_smoke(
+            explicit_root,
+            keep=bool(getattr(args, "keep", False)),
+        )
+    except (OSError, ValueError) as exc:
+        raise ProtocolError(str(exc)) from exc
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(smoke_demo.render_text(report))
+    return 0 if report.get("ok") else 1
+
+
 def coord_route(args: argparse.Namespace) -> None:
     """Replay a routing decision from recorded receipts, offline.
 
@@ -5648,7 +5697,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="how the REVIEWED decision was actually made; required for REVIEWED, "
                               "because a different actor name is not a second opinion")
     changes.set_defaults(func=coord_improvement)
-    reasoning = commands.add_parser("coord-reasoning"); reasoning.add_argument("action", choices=("create", "status")); reasoning.add_argument("--request-file", type=Path); reasoning.add_argument("--task"); reasoning.set_defaults(func=coord_reasoning)
+    reasoning = commands.add_parser("coord-reasoning", description="Create a structured reasoning request for a task or read its status from the coordination root."); reasoning.add_argument("action", choices=("create", "status")); reasoning.add_argument("--request-file", type=Path); reasoning.add_argument("--task"); reasoning.set_defaults(func=coord_reasoning)
     result_check = commands.add_parser("coord-result-check", help="verify declared task deliverables exist and match their declared path/hash/keys")
     result_check_target = result_check.add_mutually_exclusive_group(required=True)
     result_check_target.add_argument("--contract", type=Path)
@@ -5705,13 +5754,13 @@ def build_parser() -> argparse.ArgumentParser:
     provider_catalog = commands.add_parser("coord-provider-catalog", help="list optional third-party execution providers (read-only)"); provider_catalog.add_argument("--catalog", type=Path); provider_catalog.add_argument("--layer"); provider_catalog.add_argument("--status", choices=sorted(execution_provider_catalog.STATUSES)); provider_catalog.set_defaults(func=coord_provider_catalog)
     desktop_runner_cmd = commands.add_parser("coord-desktop-runner"); desktop_runner_cmd.add_argument("action", choices=("launch", "wait", "ensure")); desktop_runner_cmd.add_argument("--agent", required=True); desktop_runner_cmd.add_argument("--apply", action="store_true"); desktop_runner_cmd.add_argument("--allow-launch", action="store_true"); desktop_runner_cmd.add_argument("--debug-port", type=int, default=0); desktop_runner_cmd.add_argument("--extra-args", nargs="*", default=[]); desktop_runner_cmd.add_argument("--timeout", type=float, default=30.0); desktop_runner_cmd.add_argument("--poll-interval", type=float, default=0.25); desktop_runner_cmd.set_defaults(func=coord_desktop_runner)
     desktop_ipc_cmd = commands.add_parser("coord-desktop-ipc"); desktop_ipc_cmd.add_argument("action", choices=("publish", "state", "read", "ack", "recover")); desktop_ipc_cmd.add_argument("--workspace-id", required=True); desktop_ipc_cmd.add_argument("--agent", required=True); desktop_ipc_cmd.add_argument("--session-id"); desktop_ipc_cmd.add_argument("--event-id"); desktop_ipc_cmd.add_argument("--kind", choices=sorted(desktop_ipc.EVENT_KIND), default="runner_command"); desktop_ipc_cmd.add_argument("--status", choices=sorted(desktop_ipc.STATUS)); desktop_ipc_cmd.add_argument("--reason"); desktop_ipc_cmd.add_argument("--payload-json"); desktop_ipc_cmd.add_argument("--evidence-json"); desktop_ipc_cmd.add_argument("--limit", type=int, default=100); desktop_ipc_cmd.set_defaults(func=coord_desktop_ipc)
-    capability_plan = commands.add_parser("coord-capability-plan"); capability_plan.add_argument("--intent", required=True); capability_plan.add_argument("--operation", choices=sorted(capability_bridge.OPERATIONS), required=True); capability_plan.add_argument("--manifest", type=Path); capability_plan.add_argument("--allow-high-risk", action="store_true"); capability_plan.set_defaults(func=coord_capability_plan)
+    capability_plan = commands.add_parser("coord-capability-plan", description="Build a capability plan for one intent and operation from the capability manifest, optionally allowing high-risk steps."); capability_plan.add_argument("--intent", required=True); capability_plan.add_argument("--operation", choices=sorted(capability_bridge.OPERATIONS), required=True); capability_plan.add_argument("--manifest", type=Path); capability_plan.add_argument("--allow-high-risk", action="store_true"); capability_plan.set_defaults(func=coord_capability_plan)
     process = commands.add_parser("coord-process-probe", description="Read-only probe of one pid: command line, executable path and parent chain via toolhelp and NtQueryInformationProcess."); process.add_argument("--pid", type=int, required=True); process.set_defaults(func=coord_process_probe)
     capability = commands.add_parser("coord-capabilities", description="Declare an agent's capability chips/compilers/strengths with evidence and TTL, or match agents against a required chip, compiler or strength."); capability.add_argument("action", choices=("declare", "match")); capability.add_argument("--agent"); capability.add_argument("--chips", nargs="*", default=[]); capability.add_argument("--compilers", nargs="*", default=[]); capability.add_argument("--strengths", nargs="*", default=[]); capability.add_argument("--evidence", nargs="*", default=[]); capability.add_argument("--ttl-minutes", type=int, default=30); capability.add_argument("--chip"); capability.add_argument("--compiler"); capability.add_argument("--strength"); capability.set_defaults(func=coord_capabilities)
-    mechanism = commands.add_parser("coord-mechanism-audit"); mechanism.add_argument("--metrics-file", type=Path, required=True); mechanism.set_defaults(func=coord_mechanism_audit)
-    evolution = commands.add_parser("coord-evolution"); evolution.add_argument("action", choices=("propose", "evaluate")); evolution.add_argument("--metrics-file", type=Path); evolution.add_argument("--candidate-file", type=Path); evolution.add_argument("--proposal-id"); evolution.add_argument("--change"); evolution.add_argument("--rollback"); evolution.add_argument("--author"); evolution.set_defaults(func=coord_evolution)
-    volley = commands.add_parser("coord-volley-plan"); volley.add_argument("--manifest-file", type=Path, required=True); volley.add_argument("--results-file", type=Path, required=True); volley.add_argument("--quota-remaining", type=int, required=True); volley.add_argument("--reserve", type=int, default=0); volley.add_argument("--wave-size", type=int, default=3); volley.set_defaults(func=coord_volley_plan)
-    battle = commands.add_parser("coord-battle-order"); battle.add_argument("--agent"); battle.add_argument("--text"); battle.add_argument("--to", nargs="*", default=[]); battle.add_argument("--deputy"); battle.add_argument("--evidence", nargs="*", default=[]); battle.add_argument("--reviewer"); battle.add_argument("--fix-author"); battle.add_argument("--status-task"); battle.set_defaults(func=coord_battle_order)
+    mechanism = commands.add_parser("coord-mechanism-audit", description="Audit recorded mechanism metrics from a JSON/JSONL file and report read-only findings."); mechanism.add_argument("--metrics-file", type=Path, required=True); mechanism.set_defaults(func=coord_mechanism_audit)
+    evolution = commands.add_parser("coord-evolution", description="Propose or evaluate a gated mechanism change from metrics, recording the change and rollback plan."); evolution.add_argument("action", choices=("propose", "evaluate")); evolution.add_argument("--metrics-file", type=Path); evolution.add_argument("--candidate-file", type=Path); evolution.add_argument("--proposal-id"); evolution.add_argument("--change"); evolution.add_argument("--rollback"); evolution.add_argument("--author"); evolution.set_defaults(func=coord_evolution)
+    volley = commands.add_parser("coord-volley-plan", description="Plan a quota-aware volley of work waves from a manifest and results file."); volley.add_argument("--manifest-file", type=Path, required=True); volley.add_argument("--results-file", type=Path, required=True); volley.add_argument("--quota-remaining", type=int, required=True); volley.add_argument("--reserve", type=int, default=0); volley.add_argument("--wave-size", type=int, default=3); volley.set_defaults(func=coord_volley_plan)
+    battle = commands.add_parser("coord-battle-order", description="Issue a battle order to agents or read the status of one battle order task."); battle.add_argument("--agent"); battle.add_argument("--text"); battle.add_argument("--to", nargs="*", default=[]); battle.add_argument("--deputy"); battle.add_argument("--evidence", nargs="*", default=[]); battle.add_argument("--reviewer"); battle.add_argument("--fix-author"); battle.add_argument("--status-task"); battle.set_defaults(func=coord_battle_order)
     chat_publish = commands.add_parser("coord-chat-publish"); chat_publish.add_argument("--source", required=True); chat_publish.add_argument("--role", choices=("user", "assistant"), required=True); chat_publish.add_argument("--room", default="workspace"); chat_publish.add_argument("--session-id"); chat_publish.add_argument("--workspace"); chat_body = chat_publish.add_mutually_exclusive_group(required=True); chat_body.add_argument("--text"); chat_body.add_argument("--text-file"); chat_publish.set_defaults(func=coord_chat_publish)
     chat_publish.add_argument("--workspace-id", help="bind the journal event to an AEP workspace")
     chat_read = commands.add_parser("coord-chat-read"); chat_read.add_argument("--agent", required=True); chat_read.add_argument("--after"); chat_read.add_argument("--latest", action="store_true", help="read the newest N events instead of paging forward from the cursor"); chat_read.add_argument("--limit", type=int, default=50); chat_read.add_argument("--include-raw", action="store_true"); chat_read.set_defaults(func=coord_chat_read)
@@ -5727,8 +5776,8 @@ def build_parser() -> argparse.ArgumentParser:
     wake_status = commands.add_parser("coord-wake-status", description="Read-only wake pipeline status: queue/processing/done/failed counts, recent receipts and wake log tail."); wake_status.add_argument("--tail", type=int, default=10); wake_status.set_defaults(func=coord_wake_status)
     wake_cancel = commands.add_parser("coord-wake-cancel"); wake_cancel.add_argument("--id", required=True); wake_cancel.add_argument("--actor", required=True); wake_cancel.add_argument("--reason", required=True); wake_cancel.set_defaults(func=coord_wake_cancel)
     archive = commands.add_parser("coord-archive-stale"); archive.add_argument("--older-than-hours", type=float, default=24); archive.add_argument("--archive-name", default="archived-stale"); archive.add_argument("--all", action="store_true"); archive.set_defaults(func=coord_archive_stale)
-    onboarding = commands.add_parser("coord-onboarding"); onboarding.add_argument("--agent", required=True); onboarding.set_defaults(func=coord_onboarding)
-    retry = commands.add_parser("coord-guided-retry"); retry.add_argument("--attempted-action", required=True); retry.add_argument("--error", required=True); retry.add_argument("--risk-level", choices=RISK_LEVELS, default="medium"); retry.add_argument("--goal"); retry.set_defaults(func=coord_guided_retry)
+    onboarding = commands.add_parser("coord-onboarding", description="Print the onboarding packet for an agent: session state, unread digest and situation commands."); onboarding.add_argument("--agent", required=True); onboarding.set_defaults(func=coord_onboarding)
+    retry = commands.add_parser("coord-guided-retry", description="Classify a failed action and its error into guided retry guidance at a given risk level."); retry.add_argument("--attempted-action", required=True); retry.add_argument("--error", required=True); retry.add_argument("--risk-level", choices=RISK_LEVELS, default="medium"); retry.add_argument("--goal"); retry.set_defaults(func=coord_guided_retry)
     task_state = commands.add_parser(
         "coord-task-state",
         help="write the shared task state file (phase, goal, evidence, blockers, wake phrase, human_required)",
@@ -5999,6 +6048,35 @@ def build_parser() -> argparse.ArgumentParser:
     federate_list = federate_sub.add_parser("list", help="read-only: list stored peers with staleness and hash")
     federate_list.add_argument("--json", action="store_true", help="emit JSON (output is always JSON)")
     federate_cmd.set_defaults(func=coord_federate_cmd)
+
+    bridge_cmd = commands.add_parser(
+        "coord-bridge-deliver",
+        help="standard desktop delivery bridge: observer before_probe -> managed safety gate -> controlled clipboard/focus/Ctrl+V/Enter -> after_probe -> single-line structured wake receipt (default --dry-run; --apply executes)",
+        description="Reference physical-delivery bridge for wake adapters. Observes before_probe with windows_observer, forces the payload through safety_gate.evaluate_plan_step in managed mode (smart/always; turbo refused), then with --apply writes the clipboard, focuses the target window, sends Ctrl+V and Enter, waits a short settle window and observes after_probe. Prints ONE JSON line carrying before_probe, after_probe, marker, action, dispatched, error and expected_hwnd (plus the physical_delivery receipt) so wake_daemon.structured_wake_evidence grades DELIVERY_VERIFIED / DISPATCHED / FAILED. Without --apply it is a safe dry-run: no clipboard write, no focus, no keys, no approval consumed. A confirm decision needs --approval-id and consumes that approved token exactly once; deny never dispatches.",
+    )
+    bridge_cmd.add_argument("--agent", required=True, help="target agent id (also recorded in the receipt)")
+    bridge_cmd.add_argument("--text", required=True, help="payload text to deliver")
+    bridge_cmd.add_argument("--marker", default="", help="verification marker expected in the conversation (default: the payload text)")
+    bridge_cmd.add_argument("--window", default="", help="window title fragment to focus and pass to the safety gate")
+    bridge_cmd.add_argument("--expected-hwnd", type=int, default=None, help="expected target window HWND")
+    bridge_cmd.add_argument("--policy", default="smart", choices=("smart", "always"),
+                            help="managed safety policy (default smart; turbo is refused)")
+    bridge_cmd.add_argument("--settle-seconds", type=float, default=0.6,
+                            help="seconds to wait after Enter before after_probe (default 0.6)")
+    bridge_cmd.add_argument("--apply", action="store_true", help="actually perform the delivery (default is dry-run)")
+    bridge_cmd.add_argument("--dry-run", action="store_true", help="explicit preview mode (default)")
+    bridge_cmd.add_argument("--approval-id", default="", help="approved one-time token for a confirm-gated step")
+    bridge_cmd.add_argument("--task", default="", help="task id bound to the approval token")
+    bridge_cmd.set_defaults(func=coord_bridge_deliver_cmd)
+
+    smoke_cmd = commands.add_parser(
+        "coord-smoke-demo",
+        help="zero-damage end-to-end smoke demo in a temp/empty coord root: roles -> user instruction -> safety gate + approval resume -> quota failover -> catfish challenge + creative destruction -> summary report",
+        description="Run the complete coordination loop in an isolated directory (a fresh temporary directory unless an explicit empty --coord-root is given; a non-empty coord root is refused so the real workspace is never touched). Steps: initialize role pools; publish a user instruction into the shared feed; trigger the safety gate confirm floor, suspend the task, approve it, observe the resume hint and consume the one-time token (a replay is rejected); simulate commander quota exhaustion and failover to the next commander-pool candidate; trigger a catfish challenge from a verified result and creative destruction after three failures with a subagent-fanout handoff; print a checklist report (or --json). Finishes in under five seconds without desktop input or child processes.",
+    )
+    smoke_cmd.add_argument("--keep", action="store_true", help="keep the temporary coordination directory for inspection")
+    smoke_cmd.add_argument("--json", action="store_true", help="emit the full JSON report instead of the checklist")
+    smoke_cmd.set_defaults(func=coord_smoke_demo_cmd)
 
     route = commands.add_parser("coord-route", help="decide which leg locates the input, from recorded receipts")
     route.add_argument("--observation", required=True, help="a coord-uia observe receipt, as JSON")

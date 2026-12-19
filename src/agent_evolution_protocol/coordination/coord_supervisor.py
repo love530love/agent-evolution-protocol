@@ -70,6 +70,8 @@ DEFAULT_HEALTHY_SECONDS = 60.0
 DEFAULT_GRACE_SECONDS = 5.0
 DEFAULT_POLL_SECONDS = 0.5
 EXIT_ALREADY_RUNNING = 3
+LOG_MAX_BYTES = 5 * 1024 * 1024
+LOG_BACKUPS = 3
 
 
 # --------------------------------------------------------------------------- #
@@ -112,6 +114,58 @@ def lock_path(root: str | os.PathLike) -> Path:
 
 def log_path(root: str | os.PathLike, component: str) -> Path:
     return supervisor_dir(root) / LOG_DIR / f"{component}.log"
+
+
+def rotate_log(path: str | os.PathLike, *, max_bytes: int = LOG_MAX_BYTES,
+               backups: int = LOG_BACKUPS) -> bool:
+    """Size-based log rotation using only the standard library.
+
+    When ``path`` reaches ``max_bytes`` it is renamed to ``<stem>.1<ext>`` and
+    older backups shift up (``.1`` -> ``.2`` -> ...); anything beyond
+    ``backups`` copies is deleted. Returns True when a rotation happened.
+    Missing or unreadable files are tolerated (returns False).
+    """
+    target = Path(path)
+    try:
+        size = target.stat().st_size
+    except OSError:
+        return False
+    if max_bytes <= 0 or size < max_bytes:
+        return False
+    if backups <= 0:
+        try:
+            target.unlink()
+        except OSError:
+            return False
+        return True
+    base = target.name
+    if "." in base:
+        stem, _, ext = base.rpartition(".")
+        suffix = "." + ext
+    else:
+        stem, suffix = base, ""
+
+    def backup(index: int) -> Path:
+        return target.with_name(f"{stem}.{index}{suffix}")
+
+    try:
+        backup(backups).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    for index in range(backups - 1, 0, -1):
+        source = backup(index)
+        if source.exists():
+            try:
+                os.replace(source, backup(index + 1))
+            except OSError:
+                return False
+    try:
+        os.replace(target, backup(1))
+    except OSError:
+        return False
+    return True
 
 
 def _read_json(path: Path) -> Any:
@@ -475,6 +529,10 @@ class Supervisor:
     def _start_component(self, name: str, cmd: list[str], now: float) -> None:
         log_file = log_path(self.root, name)
         log_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            rotate_log(log_file)
+        except OSError:
+            pass
         handle = log_file.open("ab")
         kwargs: dict[str, Any] = {
             "cwd": str(self.root.parent),
@@ -765,8 +823,9 @@ def render_status(report: dict) -> str:
 
 __all__ = [
     "SCHEMA", "STATE_SCHEMA", "AUDIT_SCHEMA", "STOP_SCHEMA", "COMPONENTS",
-    "EXIT_ALREADY_RUNNING", "supervisor_dir", "state_path", "audit_path",
-    "stop_path", "lock_path", "log_path", "read_state", "append_audit",
+    "EXIT_ALREADY_RUNNING", "LOG_MAX_BYTES", "LOG_BACKUPS", "supervisor_dir",
+    "state_path", "audit_path", "stop_path", "lock_path", "log_path",
+    "rotate_log", "read_state", "append_audit",
     "read_audit", "stop_requested", "request_stop", "clear_stop",
     "build_commands", "Supervisor", "run_supervisor", "status_report",
     "render_status",

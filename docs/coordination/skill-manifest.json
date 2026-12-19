@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 93,
+    "mutating": 95,
     "read-only": 30
   },
   "commands": [
@@ -966,8 +966,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-battle-order",
+      "purpose": "Issue a battle order to agents or read the status of one battle order task.",
       "risk": "irreversible"
     },
     {
@@ -975,6 +976,127 @@
       "documented": true,
       "name": "coord-bootstrap",
       "purpose": "Create the coordination directory skeleton (messages, acks, sessions, wake queues, task_states, claims) and default session files.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "agent",
+          "flags": [
+            "--agent"
+          ],
+          "help": "target agent id (also recorded in the receipt)",
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "text",
+          "flags": [
+            "--text"
+          ],
+          "help": "payload text to deliver",
+          "kind": "option",
+          "required": true
+        },
+        {
+          "default": "",
+          "dest": "marker",
+          "flags": [
+            "--marker"
+          ],
+          "help": "verification marker expected in the conversation (default: the payload text)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "window",
+          "flags": [
+            "--window"
+          ],
+          "help": "window title fragment to focus and pass to the safety gate",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "expected_hwnd",
+          "flags": [
+            "--expected-hwnd"
+          ],
+          "help": "expected target window HWND",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "choices": [
+            "always",
+            "smart"
+          ],
+          "default": "smart",
+          "dest": "policy",
+          "flags": [
+            "--policy"
+          ],
+          "help": "managed safety policy (default smart; turbo is refused)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 0.6,
+          "dest": "settle_seconds",
+          "flags": [
+            "--settle-seconds"
+          ],
+          "help": "seconds to wait after Enter before after_probe (default 0.6)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "apply",
+          "flags": [
+            "--apply"
+          ],
+          "help": "actually perform the delivery (default is dry-run)",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "dry_run",
+          "flags": [
+            "--dry-run"
+          ],
+          "help": "explicit preview mode (default)",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "approval_id",
+          "flags": [
+            "--approval-id"
+          ],
+          "help": "approved one-time token for a confirm-gated step",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "task",
+          "flags": [
+            "--task"
+          ],
+          "help": "task id bound to the approval token",
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-bridge-deliver",
+      "purpose": "Reference physical-delivery bridge for wake adapters.",
       "risk": "mutating"
     },
     {
@@ -1125,8 +1247,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-capability-plan",
+      "purpose": "Build a capability plan for one intent and operation from the capability manifest, optionally allowing high-risk steps.",
       "risk": "read-only"
     },
     {
@@ -3609,8 +3732,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-evolution",
+      "purpose": "Propose or evaluate a gated mechanism change from metrics, recording the change and rollback plan.",
       "risk": "mutating"
     },
     {
@@ -3913,8 +4037,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-guided-retry",
+      "purpose": "Classify a failed action and its error into guided retry guidance at a given risk level.",
       "risk": "mutating"
     },
     {
@@ -5032,8 +5157,9 @@
           "required": true
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-mechanism-audit",
+      "purpose": "Audit recorded mechanism metrics from a JSON/JSONL file and report read-only findings.",
       "risk": "read-only"
     },
     {
@@ -5161,8 +5287,9 @@
           "required": true
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-onboarding",
+      "purpose": "Print the onboarding packet for an agent: session state, unread digest and situation commands.",
       "risk": "mutating"
     },
     {
@@ -5740,8 +5867,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-reasoning",
+      "purpose": "Create a structured reasoning request for a task or read its status from the coordination root.",
       "risk": "mutating"
     },
     {
@@ -6342,6 +6470,36 @@
       "documented": true,
       "name": "coord-skill-manifest",
       "purpose": "Describe the command surface from the parser that defines it.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "default": false,
+          "dest": "keep",
+          "flags": [
+            "--keep"
+          ],
+          "help": "keep the temporary coordination directory for inspection",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "json",
+          "flags": [
+            "--json"
+          ],
+          "help": "emit the full JSON report instead of the checklist",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-smoke-demo",
+      "purpose": "Run the complete coordination loop in an isolated directory (a fresh temporary directory unless an explicit empty --coord-root is given; a non-empty coord root is refused so the real workspace is never touched).",
       "risk": "mutating"
     },
     {
@@ -7402,8 +7560,9 @@
           "required": false
         }
       ],
-      "documented": false,
+      "documented": true,
       "name": "coord-volley-plan",
+      "purpose": "Plan a quota-aware volley of work waves from a manifest and results file.",
       "risk": "mutating"
     },
     {
@@ -9209,9 +9368,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 139,
-  "digest": "sha256:ad3090a3becc2ce945f3be3e0e9d926eb27e6fa0d50e4aa013d52dd1a77b057f",
-  "documented": 95,
+  "count": 141,
+  "digest": "sha256:729ed0af94a11d3a5cd081e236c223dee550567eb701cafb0432b411abf3e520",
+  "documented": 105,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {
@@ -9253,5 +9412,5 @@
     }
   ],
   "schema": "aep-skill-manifest-v1",
-  "undocumented": 44
+  "undocumented": 36
 }

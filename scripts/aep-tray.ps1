@@ -114,6 +114,102 @@ function Get-HostStatus {
             ok = $fresh; detail = "TASK_REGISTERED - $detail" }
 }
 
+function Get-AepPythonPath {
+  try {
+    $spec = Get-Content -LiteralPath (Join-Path $repoRoot 'runtime' 'python-runtime.json') -Raw | ConvertFrom-Json
+    if ($spec.schema -ne 1 -or $spec.directory -notmatch '^python-[0-9.]+-win-amd64$') { return $null }
+    $python = Join-Path $repoRoot ('.tools/portable-python/' + $spec.directory + '/python.exe')
+    if (Test-Path -LiteralPath $python -PathType Leaf) { return $python }
+  } catch { }
+  return $null
+}
+
+function Invoke-AepCli([string[]]$CliArgs, [int]$TimeoutMs = 8000) {
+  # Run the portable AEP CLI hidden with a hard timeout so a wedged child can
+  # never freeze the tray message loop.  Returns raw stdout or $null.
+  $python = Get-AepPythonPath
+  if (-not $python) { return $null }
+  $stamp = [Guid]::NewGuid().ToString('N')
+  $tempDir = [IO.Path]::GetTempPath()
+  $outFile = Join-Path $tempDir "aep-tray-$stamp.out"
+  $errFile = Join-Path $tempDir "aep-tray-$stamp.err"
+  try {
+    $quoted = @('-I', '-B', '-m', 'agent_evolution_protocol') + $CliArgs |
+      ForEach-Object { '"' + ([string]$_).Replace('"', '\"') + '"' }
+    $proc = Start-Process -FilePath $python -ArgumentList $quoted -WorkingDirectory $repoRoot `
+      -WindowStyle Hidden -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    if (-not $proc.WaitForExit($TimeoutMs)) {
+      try { $proc.Kill() } catch { }
+      return $null
+    }
+    if (-not (Test-Path -LiteralPath $outFile)) { return $null }
+    return (Get-Content -LiteralPath $outFile -Raw -Encoding utf8)
+  } catch {
+    return $null
+  } finally {
+    Remove-Item -LiteralPath $outFile -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $errFile -ErrorAction SilentlyContinue
+  }
+}
+
+function Get-SupervisorStatus {
+  $raw = Invoke-AepCli @('--coord-root', $coordRoot, 'coord-supervisor', 'status', '--json')
+  if (-not $raw) { return $null }
+  try {
+    $report = $raw | ConvertFrom-Json
+    if ($report.schema -ne 'aep-coord-supervisor-v1') { return $null }
+    return $report
+  } catch { return $null }
+}
+
+function Get-CockpitUrl($report) {
+  $url = ''
+  if ($report -and $report.cockpit -and $report.cockpit.url) { $url = [string]$report.cockpit.url }
+  if (-not $url) { $url = 'http://127.0.0.1:8765/' }
+  if (-not $url.EndsWith('/')) { $url = $url + '/' }
+  return $url
+}
+
+function Start-SupervisorProcess {
+  $python = Get-AepPythonPath
+  if (-not $python) { return $null }
+  $quoted = @('-I', '-B', '-m', 'agent_evolution_protocol', '--coord-root', $coordRoot,
+              'coord-supervisor', 'run', '--workspace', $repoRoot) |
+    ForEach-Object { '"' + ([string]$_).Replace('"', '\"') + '"' }
+  return (Start-Process -FilePath $python -ArgumentList $quoted -WorkingDirectory $repoRoot `
+    -WindowStyle Hidden -PassThru)
+}
+
+function Get-SupervisorSummary {
+  $report = Get-SupervisorStatus
+  if ($null -eq $report) {
+    return @{
+      label = 'SUPERVISOR_UNKNOWN'
+      text = $UI.label_supervisor_unknown
+      detail = "$($UI.menu_supervisor_status): $($UI.label_supervisor_unknown) - $($UI.msg_supervisor_unknown)"
+      report = $null
+      cockpit_url = Get-CockpitUrl $null
+    }
+  }
+  $running = [bool]$report.running
+  $parts = @()
+  foreach ($name in @('wake', 'evolution', 'cockpit')) {
+    $alive = $false
+    try { $alive = [bool]$report.components.$name.alive } catch { $alive = $false }
+    $parts += ("{0}={1}" -f $name, $(if ($alive) { 'alive' } else { 'down' }))
+  }
+  $cockpitUrl = Get-CockpitUrl $report
+  $text = if ($running) { $UI.label_supervisor_running } else { $UI.label_supervisor_stopped }
+  $detail = "$($UI.menu_supervisor_status): $text | $($parts -join ', ') | $($UI.cockpit_url_label): $cockpitUrl"
+  return @{
+    label = $(if ($running) { 'SUPERVISOR_RUNNING' } else { 'SUPERVISOR_STOPPED' })
+    text = $text
+    detail = $detail
+    report = $report
+    cockpit_url = $cockpitUrl
+  }
+}
+
 function Invoke-Elevated([string]$script, [string[]]$params) {
   $quoted = '"' + $script.Replace('"', '`"') + '"'
   $argList = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $quoted) + $params
@@ -149,6 +245,56 @@ $stopItem.Add_Click({
 }.GetNewClosure())
 
 $menu.Items.Add('-') | Out-Null
+$supervisorItem = $menu.Items.Add($UI.menu_supervisor_status)
+$supervisorItem.Enabled = $false
+
+$supervisorStartItem = $menu.Items.Add($UI.menu_supervisor_start)
+$supervisorStartItem.Add_Click({
+  try {
+    $proc = Start-SupervisorProcess
+    if ($null -eq $proc) {
+      [System.Windows.Forms.MessageBox]::Show($UI.msg_supervisor_start_failed, $UI.title, 'OK', 'Warning')
+    } else {
+      [System.Windows.Forms.MessageBox]::Show(
+        ($UI.msg_supervisor_started -f $proc.Id), $UI.title, 'OK', 'Information')
+    }
+  } catch {
+    [System.Windows.Forms.MessageBox]::Show(
+      ($UI.msg_supervisor_start_failed + "`n" + $_.Exception.Message), $UI.title, 'OK', 'Warning')
+  }
+  Refresh-Status
+}.GetNewClosure())
+
+$supervisorStopItem = $menu.Items.Add($UI.menu_supervisor_stop)
+$supervisorStopItem.Add_Click({
+  $raw = Invoke-AepCli @('--coord-root', $coordRoot, 'coord-supervisor', 'stop', '--reason', 'tray-stop')
+  if ($raw) {
+    [System.Windows.Forms.MessageBox]::Show(
+      ($UI.msg_supervisor_stop -f 'tray-stop'), $UI.title, 'OK', 'Information')
+  } else {
+    [System.Windows.Forms.MessageBox]::Show(
+      ($UI.msg_supervisor_stop_failed -f $UI.msg_supervisor_unknown), $UI.title, 'OK', 'Warning')
+  }
+  Refresh-Status
+}.GetNewClosure())
+
+$cockpitItem = $menu.Items.Add($UI.menu_open_cockpit)
+$cockpitItem.Add_Click({
+  $sup = Get-SupervisorSummary
+  $enabled = $true
+  try { if ($sup.report -and ($sup.report.cockpit.enabled -eq $false)) { $enabled = $false } } catch { }
+  if (-not $enabled) {
+    [System.Windows.Forms.MessageBox]::Show($UI.msg_cockpit_unavailable, $UI.title, 'OK', 'Information')
+    return
+  }
+  try {
+    Start-Process -FilePath $sup.cockpit_url
+  } catch {
+    [System.Windows.Forms.MessageBox]::Show($UI.msg_cockpit_unavailable, $UI.title, 'OK', 'Warning')
+  }
+}.GetNewClosure())
+
+$menu.Items.Add('-') | Out-Null
 $receiptItem = $menu.Items.Add($UI.menu_receipt)
 $receiptItem.Add_Click({
   $receipt = Join-Path $coordRoot 'runtime' 'aep-service-install.receipt.json'
@@ -174,8 +320,10 @@ $icon.ContextMenuStrip = $menu
 
 function Refresh-Status {
   $s = Get-HostStatus
+  $sup = Get-SupervisorSummary
   $statusItem.Text = "$($UI.menu_status): $($UI.label_prefix) $($s.label)"
-  $icon.Text = "$($UI.title) $($UI.version) - $($s.label)"
+  $supervisorItem.Text = "$($UI.menu_supervisor_status): $($sup.text)"
+  $icon.Text = "$($UI.title) - $($s.label) / $($sup.text)"
   $path = Get-IconPath $s.label
   if ($path -ne $script:lastIconPath) {
     $previous = $icon.Icon
@@ -193,8 +341,22 @@ $timer.Start()
 
 $icon.Add_DoubleClick({
   $s = Get-HostStatus
-  [System.Windows.Forms.MessageBox]::Show(
-    "$($UI.title) $($UI.version)`n$($UI.label_prefix): $($s.label)`n$($s.detail)", $UI.title)
+  $sup = Get-SupervisorSummary
+  $lines = @(
+    "$($UI.title) $($UI.version)",
+    "$($UI.label_prefix): $($s.label)",
+    "$($s.detail)",
+    $sup.detail
+  )
+  if ($sup.cockpit_url) {
+    $lines += "$($UI.cockpit_url_label): $($sup.cockpit_url)"
+  }
+  try {
+    if ($sup.report -and $sup.report.cockpit -and $sup.report.cockpit.token_hint) {
+      $lines += "$($UI.cockpit_token_label): $($sup.report.cockpit.token_hint)"
+    }
+  } catch { }
+  [System.Windows.Forms.MessageBox]::Show(($lines -join "`n"), $UI.title)
 }.GetNewClosure())
 
 # Startup balloon: tell the user the app is in the tray, not gone.

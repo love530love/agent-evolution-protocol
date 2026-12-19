@@ -1,10 +1,12 @@
-# Windows 11 多厂商 Agent 无人值守实战配置指南（v0.7.24）
+# Windows 11 多厂商 Agent 无人值守实战配置指南（v0.7.25）
 
 本指南给出一套从零到可运行的开箱流程：在 Windows 11 上把 **Claude Code / Codex /
 Qoder / 本地模型** 接入同一个协调区（`shared/roles.json`），用一体化守护
 `coord-supervisor` 一键拉起 `coord-watch`（唤醒）、`coord-evolution-loop`
-（进化引擎）与 `coord-cockpit`（本地控制塔），并用 `coord-federate` 只读聚合
-远端算力节点的快照。
+（进化引擎）与 `coord-cockpit`（本地控制塔），用系统托盘 `aep-tray` 一键启停守护并
+打开控制塔，用 `coord-bridge-deliver`（及模板 `templates/wake_bridge_adapter.ps1`）
+完成受管物理投递，用 `coord-smoke-demo` 在隔离目录里零破坏验证整条闭环，并用
+`coord-federate` 只读聚合远端算力节点的快照。
 
 > 约定：下文用 `<COORD>` 表示协调区根目录（存放 `shared/`、`task_states/`、
 > `approvals/`、`claims/` 等），`<W>` 表示业务工作区（含 `runtime/events.jsonl`）。
@@ -144,6 +146,11 @@ aep --coord-root <COORD> coord-migrate --apply --roles-scaffold --commander code
 > `{"dispatched": false, "error": "<原因>", "before_probe": {...}, "after_probe": null, "marker": "..."}`
 > 并返回非零退出码，`coord-watch` 会累计失败次数并按 30s/60s/120s… 退避，3 次后
 > 标记 blocked 并触发 `failover`。
+>
+> **v0.7.25 开箱模板**：`templates/wake_bridge_adapter.ps1` 已实现上述全部契约（读
+> `wake.json` → 调 `aep coord-bridge-deliver --apply` → 打印单行结构化证据）。
+> 复制为 `<COORD>/wake_adapters/<agent>.ps1` 即可直接使用，无需自己拼 ctypes
+> 剪贴板/按键逻辑；需要定制时再改参数或包一层。详见 4.5。
 
 ### 3.2 Claude Code（agent：`claude_code`）
 
@@ -229,7 +236,13 @@ aep --coord-root <COORD> coord-supervisor stop --reason "maintenance"
 - **单实例**：`supervisor/supervisor.lock`（`SingleInstanceLock`）；第二次启动打印
   `{"status": "ALREADY_RUNNING"}` 并以退出码 3 结束，不会拉起第二套子进程。
 - **子进程隔离与日志**：每个子进程在独立进程组启动（Windows `CREATE_NEW_PROCESS_GROUP`），
-  stdout/stderr 追加到 `supervisor/logs/<component>.log`。
+  stdout/stderr 追加到 `supervisor/logs/<component>.log`；v0.7.25 起启用纯标准库
+  **大小轮转**：单文件达到 `5MB`（`LOG_MAX_BYTES`）时，在拉起子进程前把
+  `<component>.log` 轮转为 `<component>.1.log`，旧备份顺延为 `.2.log` / `.3.log`，
+  最多保留 3 份（`LOG_BACKUPS=3`），更旧的自动删除，7×24 运行不会占满磁盘。
+- **托盘联动**：`aep-tray` 读取 `coord-supervisor status --json`，右键菜单可
+  一键启动守护、优雅停止（`coord-supervisor stop`）与打开 Cockpit 页面，
+  详见 4.4。
 - **崩溃自愈与退避**：子进程异常退出写 `supervisor/audit.jsonl`（`component_exited`，
   含 `exit_code`、`uptime_seconds`、`failures`、`backoff_seconds`、`next_restart_at`），
   按 `min(30s, 1s × 2^(failures-1))` 退避后原地拉起；运行时长 ≥ 60s 再退出的子进程
@@ -308,6 +321,84 @@ aep --coord-root <COORD> coord-evolution-loop --watch --apply --threshold 3 --wo
   释放失败者租约、重置任务状态并带 `negative_constraints` 调度新候选者，
   写 `evolution/destructions/<id>.json` 与 `[CREATIVE_DESTRUCTION]` 公告；
 - `evolution/state.json` 记录已处理事件，重复运行不会重复发挑战或重复破坏。
+
+### 4.4 系统托盘联动（`aep-tray`）
+
+双击仓库根目录的 `start-aep-tray.vbs`（或 `start-aep-tray.cmd`）启动托盘；
+`restart-aep-tray.cmd` 只发重启请求、绝不杀进程。托盘每 15 秒读取一次
+`coord-supervisor status --json`（通过便携 Python 隐藏调用、8 秒超时，失败时显示
+`未知` 而不是误报健康）。
+
+右键菜单新增三项：
+
+- **启动守护托管（Supervisor）**：后台隐藏启动 `coord-supervisor run --workspace <仓库>`；
+- **优雅停止守护托管**：调用 `coord-supervisor stop --reason tray-stop`，等价于
+  Ctrl+C / SIGTERM，子进程级联退出并清理 `stop.json`；
+- **打开 Cockpit 控制塔**：直接打开 `status --json` 里的 `cockpit.url`（为空时回退
+  `http://127.0.0.1:8765/`），页面已内嵌本次随机 token，无需手工翻找或输入；
+  双击托盘图标的状态弹窗也会显示三组件 `alive` 摘要、Cockpit URL 与 `token_hint`。
+
+托盘仍只观测 `AEP-CoreHost` 心跳与计划任务（`schtasks.exe /Query`），不操作桌面、
+不发送输入；Supervisor 子进程由守护托管自己拉起与回收。
+
+### 4.5 标准桌面投递桥接（`coord-bridge-deliver` + 适配器模板）
+
+`aep coord-bridge-deliver` 是唤醒适配器的参考实现：**默认 `--dry-run` 安全预览**，
+加 `--apply` 才真正投递。
+
+```powershell
+# 安全预览：只采集 before_probe + 过安全门，不写剪贴板/不聚焦/不按键/不消费审批
+aep --coord-root <COORD> coord-bridge-deliver --agent qoder --text "请读取共享信息流" --marker "AEP-WAKE-1234"
+
+# 正式投递：受控剪贴板写入 -> 聚焦窗口 -> Ctrl+V -> Enter -> 等待 0.6s -> after_probe
+aep --coord-root <COORD> coord-bridge-deliver --agent qoder --text "请读取共享信息流" --marker "AEP-WAKE-1234" --window Qoder --expected-hwnd 123456 --apply
+
+# 安全门要求确认时（如终端窗口/高风险文本），先审批再携带一次性凭证
+aep --coord-root <COORD> coord-bridge-deliver --agent qoder --text "..." --window "Windows Terminal" --task T-1 --approval-id <APPROVAL_ID> --apply
+```
+
+流程与判定：
+
+1. `windows_observer` 采集 `before_probe`；
+2. 强制通过 `safety_gate.evaluate_plan_step`（受管模式，`--policy smart|always`，
+   拒绝 `turbo`）：`deny`（如 `rm -rf /`）永不投递；`confirm`（终端窗口、敏感字段、
+   高风险动词等）需要 `--approval-id` 且 `approvals.consume_token` 一次性消费，
+   缺失/错任务/重放都会被拒并输出 `NEEDS_CONFIRMATION`；
+3. `--apply` 时执行受控输入序列，短暂 settle 后再次采集 `after_probe`；
+4. 输出**单行 JSON**（含 `before_probe`、`after_probe`、`marker`、`action`、
+   `dispatched`、`expected_hwnd` 与 `delivery` 判定），`coord-watch` 用
+   `physical_delivery.build_receipt` 评级为 `DELIVERY_VERIFIED` / `DISPATCHED` / `FAILED`。
+
+开箱模板 `templates/wake_bridge_adapter.ps1`：复制为
+`<COORD>/wake_adapters/<agent>.ps1`（`qoder.ps1` / `claude_code.ps1` / `cursor.ps1` /
+`codex.ps1` 等），自动读 `wake.json` 的 `deliver_text`、以 `AEP-WAKE-<id>` 为 marker
+调用 `coord-bridge-deliver --apply`，把结构化回执原样打印到 stdout；失败时输出
+`dispatched: false` 回执并非零退出。可用 `-DryRun` 先验证链路。
+
+### 4.6 零破坏全链路冒烟演练（`coord-smoke-demo`）
+
+一条命令在隔离目录里跑完整闭环（不碰真实工作区、不操作桌面、无子进程，通常 <1 秒）：
+
+```powershell
+# 默认在系统临时目录运行，结束后自动清理
+aep coord-smoke-demo
+
+# 指定一个不存在或空目录（非空目录会被拒绝），保留产物供检查
+aep --coord-root D:\tmp\aep-smoke coord-smoke-demo
+aep coord-smoke-demo --keep
+aep coord-smoke-demo --json
+```
+
+自动演示 5 个阶段并输出逐项 `[OK]/[FAIL]` 报告：
+
+1. 初始化角色池（`commander` / `executor` / `catfish`）；
+2. 发布一条 `user_instruction` 到共享信息流；
+3. 终端输入触发安全门 `confirm` 楼层 → 挂起审批 → 人工批准 → 解除 blocked 并出现
+   `resume_hint` → 一次性 token 消费成功、重放被拒；
+4. 主攻手 `qoder` 额度耗尽 → `coord-failover` 按指挥官顺位把指挥权交给 `codex`
+   （写 checkpoint、brief 与哈希链审计，随后 liveness 显示 `QUOTA_EXHAUSTED`）；
+5. 已验证结果触发鲶鱼挑战；另一任务连续 3 次失败触发创造性破坏，
+   `handoff.subagent_fanout.required == true`。
 
 ---
 
@@ -409,6 +500,15 @@ aep --coord-root <COORD> coord-federate list --json
       `coord-supervisor stop` 后所有子进程退出、`state.json` 为 `stopped`、`stop.json` 已清除
 - [ ] 联邦演练：远端导出 `coord-cockpit --state-only` → 本地 `coord-federate pull` →
       `coord-federate list` 含 `source_sha256`；Cockpit 页面「联邦节点」面板可见该节点
+- [ ] 托盘演练：右键菜单显示 Supervisor 状态（运行中/未运行）；一键启动/优雅停止可用；
+      一键打开 Cockpit 页面无需手工输入 token；双击图标显示三组件 `alive` 与 URL
+- [ ] 日志轮转演练：把某个 `supervisor/logs/<component>.log` 写到 ≥5MB 后重启该组件，
+      旧内容进入 `.1.log`，新日志从空文件开始；连续轮转最多保留 `.1`–`.3`
+- [ ] 桥接演练：`coord-bridge-deliver` 默认 dry-run 不产生任何输入；`--apply` 后输出单行
+      结构化回执且 `coord-watch` 能判 `DELIVERY_VERIFIED`；`rm -rf /` 被 `SAFETY_DENY`；
+      终端窗口需 `--approval-id` 且同一 token 重放被拒
+- [ ] 冒烟演练：`aep coord-smoke-demo` 5/5 `[OK]`、耗时 <5 秒；对非空 `--coord-root`
+      直接拒绝且不修改其中文件
 
 ---
 
@@ -431,6 +531,13 @@ aep --coord-root <COORD> coord-federate list --json
 | `coord-supervisor status` 显示 `running: false` 但状态文件是 `running` | 记录的 supervisor pid 已不在（被强杀/机器重启） | 重新启动 `coord-supervisor`；旧 `state.json` 只用于展示，不影响新实例 |
 | `coord-federate pull` 报 schema 不支持 | 源不是 `coord-cockpit --state-only` 导出的 `aep-cockpit-state-v1` | 让远端重新导出只读快照；本命令不做格式猜测 |
 | Cockpit 联邦面板为空或 `STALE` | 还没拉取，或快照超过 6 小时未更新 | `coord-federate pull` 重新拉取；`coord-federate list` 看 `snapshot_at` |
+| 托盘显示 `守护托管: 未知` | 尚未启动过 Supervisor、便携 Python 缺失，或状态读取超时 | 确认 `.tools/portable-python/<目录>/python.exe` 存在；命令行跑 `coord-supervisor status --json` 验证；托盘读取超时为 8 秒，不会卡死 |
+| 托盘「打开 Cockpit」打不开 | Supervisor 未运行或启动时用了 `--no-cockpit` | 先启动守护托管；`coord-supervisor status --json` 看 `cockpit.enabled` 与 `cockpit.url` |
+| `supervisor/logs/` 出现 `.1.log`–`.3.log` | 单文件达到 5MB 触发大小轮转（正常行为） | 无需处理；最多占用约 20MB/组件，若需保留更久请外接日志采集 |
+| `coord-bridge-deliver` 返回 `NEEDS_CONFIRMATION` | 安全门 `confirm`（终端窗口/高风险/敏感文本），且未提供或已用尽审批 token | 按提示用 `coord-approvals approve` 批准后传 `--task` 与 `--approval-id`；token 一次性，重放会被拒 |
+| `coord-bridge-deliver` 返回 `SAFETY_DENY:*` | 文本命中硬拒绝规则（如 `rm -rf`）或超过 2000 字符 | 不要绕过安全门；拆小或改写为安全步骤 |
+| `coord-bridge-deliver` 报 `CLIPBOARD_FAILED`/`FOCUS_FAILED` | 剪贴板被占用、目标窗口标题不匹配、权限级别不同或前台锁 | 检查 `--window`/`--expected-hwnd`；确保与目标窗口同级完整性；先 `doctor --windows-probe` |
+| `coord-smoke-demo` 拒绝运行 | `--coord-root` 指向非空目录（保护真实工作区） | 换一个不存在或空目录，或省略 `--coord-root` 使用临时目录 |
 
 ---
 
@@ -447,3 +554,8 @@ aep --coord-root <COORD> coord-federate list --json
    `evolution/archive/` 中可追溯。
 5. **不要把真实凭据写进 `roles.json` 或交接简报**：角色表只放候选池与角色声明；
    简报会过滤路径与 shell 命令标记，但不应把密钥塞进失败原因或 `negative_constraints`。
+6. **投递桥接受管**：`coord-bridge-deliver` 拒绝 `turbo` 策略；`deny` 不可用审批豁免；
+   `confirm` 只消费与 task/step/operation/rule 匹配的一次性凭证。默认 `--dry-run`
+   不会写剪贴板、不会聚焦窗口、不会按键。
+7. **冒烟演练零破坏**：`coord-smoke-demo` 默认只在系统临时目录运行并清理；显式
+   `--coord-root` 仅接受不存在或空目录，绝不写入真实协调区。
