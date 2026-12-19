@@ -24,7 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from agent_evolution_protocol.coordination import desktop_providers, vision_grounding
+from agent_evolution_protocol.coordination import desktop_providers, safety_gate, vision_grounding
 
 COORDINATE_SCALE = vision_grounding.COORDINATE_SCALE
 
@@ -141,14 +141,20 @@ class PolicyExecutor:
 
     def __init__(self, execute: Callable[[str, dict], dict], *, window: vision_grounding.Region,
                  verify: Callable[[Step], bool] | None = None, max_steps: int = 15,
-                 allowed: set[str] | None = None):
+                 allowed: set[str] | None = None, safety_policy: str | None = None,
+                 platform: str | None = None, focus_window: str = ""):
         if max_steps < 1:
             raise ValueError("max_steps must be positive")
+        if safety_policy is not None and safety_policy not in safety_gate.ASK_POLICIES:
+            raise ValueError(f"unknown safety policy {safety_policy!r}")
         self.execute = execute
         self.window = window
         self.verify = verify
         self.max_steps = max_steps
         self.allowed = set(allowed) if allowed is not None else set(desktop_providers.OPERATIONS)
+        self.safety_policy = safety_policy
+        self.platform = platform
+        self.focus_window = focus_window
         self.steps: list[Step] = []
 
     def run(self, policy: Any, *, task: str = "") -> dict[str, Any]:
@@ -184,6 +190,20 @@ class PolicyExecutor:
                 break
             step = Step(index=index, action=instruction["action"], operation=operation,
                         arguments=instruction["arguments"])
+            if self.safety_policy is not None:
+                decision = safety_gate.evaluate_plan_step(
+                    operation, instruction["arguments"], policy=self.safety_policy,
+                    platform=self.platform, window=self.focus_window)
+                if decision is not None and decision["action"] != safety_gate.ALLOW:
+                    if decision["action"] == safety_gate.DENY:
+                        step.note = f"safety gate denied: {decision['reason']}"
+                        stopped = f"SAFETY_DENY:{decision['reason']}"
+                    else:
+                        step.note = (f"safety gate needs confirmation: {decision['reason']} "
+                                     f"({decision['prompt']['question']})")
+                        stopped = f"NEEDS_CONFIRMATION:{decision['reason']}"
+                    self.steps.append(step)
+                    break
             try:
                 step.result = self.execute(operation, instruction["arguments"]) or {}
             except Exception as exc:  # noqa: BLE001 - a driver failure is a step failure

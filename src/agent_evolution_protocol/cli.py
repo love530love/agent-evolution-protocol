@@ -3900,11 +3900,43 @@ def coord_policy(args: argparse.Namespace) -> None:
     def dry(operation: str, arguments: dict) -> dict:
         return {"dry_run": True, "operation": operation}
 
-    executor = policy_executor.PolicyExecutor(dry, window=window, max_steps=args.max_steps)
+    executor = policy_executor.PolicyExecutor(
+        dry, window=window, max_steps=args.max_steps,
+        safety_policy=args.safety_policy, platform=args.platform or None,
+        focus_window=args.focus_window or "")
     result = executor.run(policy_executor.ScriptedPolicy(plan), task=args.task or "")
     result["dry_run"] = True
     result["note"] = "no desktop action was executed; this only exercises the guards"
+    if args.safety_policy:
+        result["safety_policy"] = args.safety_policy
     print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def coord_safety_gate(args: argparse.Namespace) -> int:
+    """Decide allow, confirm or deny for one proposed desktop input before it happens.
+
+    Read-only: evaluates the safety gate's rule tables and prints the decision;
+    it never types, clicks or executes.  A denied input is a hard stop, a
+    confirmation carries the generated question and allow label, and the input
+    text is never echoed into the decision.
+    """
+    from agent_evolution_protocol.coordination import safety_gate
+
+    if args.text is not None:
+        text = args.text
+    else:
+        try:
+            text = Path(args.text_file).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ProtocolError(f"cannot read --text-file: {exc}") from exc
+    try:
+        decision = safety_gate.evaluate(
+            args.kind, text, policy=args.policy, platform=args.platform or None,
+            window=args.window or None, label=args.label or None)
+    except ValueError as exc:
+        raise ProtocolError(str(exc)) from exc
+    print(json.dumps(decision, ensure_ascii=False, indent=2))
+    return 0
 
 
 def coord_route(args: argparse.Namespace) -> None:
@@ -5557,7 +5589,33 @@ def build_parser() -> argparse.ArgumentParser:
     policy.add_argument("--window", required=True, help="WIDTHxHEIGHT the coordinates refer to")
     policy.add_argument("--task", default="")
     policy.add_argument("--max-steps", type=int, default=15)
+    policy.add_argument("--safety-policy", choices=("always", "smart", "turbo"), default=None,
+                        help="also run the safety gate on typed text and key chords (deny stops, confirm stops for a person)")
+    policy.add_argument("--platform", choices=("windows", "macos", "linux"), default=None,
+                        help="client OS for the safety gate; defaults to this host")
+    policy.add_argument("--focus-window", default="",
+                        help="focused window/app name for the safety gate's terminal floor")
     policy.set_defaults(func=coord_policy)
+
+    safety = commands.add_parser(
+        "coord-safety-gate",
+        help="read-only: decide allow/confirm/deny for proposed desktop shell text, typed text, keys or an action label",
+        description="Decide allow, confirm or deny for one proposed desktop input before it happens: dangerous shell text and Windows destructive/encoded commands are denied, confirmation floors (terminal input, sensitive fields, secret text, high-risk verbs, close/delete shortcuts, multiline typing) always ask, and turbo never waives a floor.",
+    )
+    safety.add_argument("--kind", choices=("shell", "text", "keys", "action"), default="shell",
+                        help="what the value is: a command line, typed text, a key chord, or an action label")
+    safety_body = safety.add_mutually_exclusive_group(required=True)
+    safety_body.add_argument("--text", help="the proposed input to judge")
+    safety_body.add_argument("--text-file", help="file holding the proposed input (UTF-8)")
+    safety.add_argument("--policy", choices=("always", "smart", "turbo"), default="smart",
+                        help="ask policy: always asks for everything, smart asks on risky steps, turbo waives only soft rules")
+    safety.add_argument("--platform", choices=("windows", "macos", "linux"), default=None,
+                        help="client OS; defaults to this host")
+    safety.add_argument("--window", default="",
+                        help="focused window or app name; a terminal window is an unwaivable confirmation floor")
+    safety.add_argument("--label", default="",
+                        help="target control label or step title: checked for sensitive/high-risk wording and used for the confirmation question")
+    safety.set_defaults(func=coord_safety_gate)
 
     route = commands.add_parser("coord-route", help="decide which leg locates the input, from recorded receipts")
     route.add_argument("--observation", required=True, help="a coord-uia observe receipt, as JSON")

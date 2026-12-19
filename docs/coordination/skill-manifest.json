@@ -2,7 +2,7 @@
   "by_risk": {
     "irreversible": 16,
     "mutating": 85,
-    "read-only": 29
+    "read-only": 30
   },
   "commands": [
     {
@@ -4990,6 +4990,44 @@
           ],
           "kind": "option",
           "required": false
+        },
+        {
+          "choices": [
+            "always",
+            "smart",
+            "turbo"
+          ],
+          "dest": "safety_policy",
+          "flags": [
+            "--safety-policy"
+          ],
+          "help": "also run the safety gate on typed text and key chords (deny stops, confirm stops for a person)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "choices": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "dest": "platform",
+          "flags": [
+            "--platform"
+          ],
+          "help": "client OS for the safety gate; defaults to this host",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "focus_window",
+          "flags": [
+            "--focus-window"
+          ],
+          "help": "focused window/app name for the safety gate's terminal floor",
+          "kind": "option",
+          "required": false
         }
       ],
       "documented": true,
@@ -5608,6 +5646,97 @@
       "documented": true,
       "name": "coord-runtime",
       "purpose": "Read-only proof of interpreter self-sufficiency; never installs or writes.",
+      "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
+          "choices": [
+            "action",
+            "keys",
+            "shell",
+            "text"
+          ],
+          "default": "shell",
+          "dest": "kind",
+          "flags": [
+            "--kind"
+          ],
+          "help": "what the value is: a command line, typed text, a key chord, or an action label",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "text",
+          "flags": [
+            "--text"
+          ],
+          "help": "the proposed input to judge",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "text_file",
+          "flags": [
+            "--text-file"
+          ],
+          "help": "file holding the proposed input (UTF-8)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "choices": [
+            "always",
+            "smart",
+            "turbo"
+          ],
+          "default": "smart",
+          "dest": "policy",
+          "flags": [
+            "--policy"
+          ],
+          "help": "ask policy: always asks for everything, smart asks on risky steps, turbo waives only soft rules",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "choices": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "dest": "platform",
+          "flags": [
+            "--platform"
+          ],
+          "help": "client OS; defaults to this host",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "window",
+          "flags": [
+            "--window"
+          ],
+          "help": "focused window or app name; a terminal window is an unwaivable confirmation floor",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "label",
+          "flags": [
+            "--label"
+          ],
+          "help": "target control label or step title: checked for sensitive/high-risk wording and used for the confirmation question",
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-safety-gate",
+      "purpose": "Decide allow, confirm or deny for one proposed desktop input before it happens: dangerous shell text and Windows destructive/encoded commands are denied, confirmation floors (terminal input, sensitive fields, secret text, high-risk verbs, close/delete shortcuts, multiline typing) always ask, and turbo never waives a floor.",
       "risk": "read-only"
     },
     {
@@ -8512,9 +8641,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 130,
-  "digest": "sha256:7e77754c8fc65243bab1ed0d1f3997f47e44c3b5c2f1d94f15281a3755c7c38b",
-  "documented": 68,
+  "count": 131,
+  "digest": "sha256:416593f7cccb9dfed90adceb186fe5826f56db7d104804a72471de62166db134",
+  "documented": 69,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

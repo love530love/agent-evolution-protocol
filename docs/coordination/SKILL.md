@@ -9,10 +9,10 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**130**
-- 风险分布：read-only 29、mutating 85、irreversible 16
-- 用途已记录：**68** / 130（未记录 62，只允许减少）
-- 清单摘要：`sha256:7e77754c8fc65243bab1ed0d1f3997f47e44c3b5c2f1d94f15281a3755c7c38b`
+- 命令总数：**131**
+- 风险分布：read-only 30、mutating 85、irreversible 16
+- 用途已记录：**69** / 131（未记录 62，只允许减少）
+- 清单摘要：`sha256:416593f7cccb9dfed90adceb186fe5826f56db7d104804a72471de62166db134`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -129,6 +129,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-result-check` | read-only | `—` | Verify that declared deliverables exist and match their declared identity. |
 | `coord-route` | read-only | `--observation --window` | Replay a routing decision from recorded receipts, offline. |
 | `coord-runtime` | read-only | `—` | Read-only proof of interpreter self-sufficiency; never installs or writes. |
+| `coord-safety-gate` | read-only | `—` | Decide allow, confirm or deny for one proposed desktop input before it happens: dangerous shell text and Windows destructive/encoded commands are denied, confirmation floors (terminal input, sensitive fields, secret text, high-risk verbs, close/delete shortcuts, multiline typing) always ask, and turbo never waives a floor. |
 | `coord-send` | irreversible | `--from --to --topic --kind` | *未记录* |
 | `coord-session-readiness` | mutating | `—` | Read-only original-session anchor readiness; not a delivery or ACK claim. |
 | `coord-session-set` | mutating | `--agent` | *未记录* |
