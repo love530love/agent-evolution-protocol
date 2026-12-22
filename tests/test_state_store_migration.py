@@ -335,5 +335,23 @@ class TestConversationJournalMigration(_MigrationCase):
         self.assertEqual(list(root.rglob("*.tmp")), [])
 
 
+class TestCliAtomicWriteByteExact(_MigrationCase):
+    def test_atomic_write_is_byte_exact_on_windows(self) -> None:
+        # Original atomic_write wrote raw bytes; text mode on Windows would
+        # translate \n to \r\n and change file hashes across platforms.
+        target = self.tmp / "raw" / "lf.txt"
+        cli.atomic_write(target, b"line1\nline2\n")
+        self.assertEqual(target.read_bytes(), b"line1\nline2\n")
+
+    def test_atomic_write_keeps_crlf_and_non_utf8_bytes(self) -> None:
+        crlf = self.tmp / "raw" / "crlf.txt"
+        cli.atomic_write(crlf, b"a\r\nb\r\n")
+        self.assertEqual(crlf.read_bytes(), b"a\r\nb\r\n")
+        binary = self.tmp / "raw" / "bin.dat"
+        cli.atomic_write(binary, b"\xff\xfe\x00raw")
+        self.assertEqual(binary.read_bytes(), b"\xff\xfe\x00raw")
+        self.assertEqual(list(self.tmp.rglob("*.tmp")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

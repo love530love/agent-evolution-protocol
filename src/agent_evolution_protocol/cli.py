@@ -26,7 +26,7 @@ from uuid import uuid4
 from agent_evolution_protocol import __version__
 from agent_evolution_protocol.coordination import state_store
 from agent_evolution_protocol.coordination.foundation.errors import StorageError
-from agent_evolution_protocol.coordination.foundation.io import write_text_atomic
+from agent_evolution_protocol.coordination.foundation.io import write_bytes_atomic
 from agent_evolution_protocol.coordination.cluster_kernel import ClusterKernel
 from agent_evolution_protocol.isotime import parse_iso, parse_iso_or_none
 from agent_evolution_protocol.coordination.conversation_journal import append_event as append_chat_event, read_events as read_chat_events, cursor_for as chat_cursor_for, acknowledge as acknowledge_chat
@@ -204,10 +204,11 @@ def _transient_write_error(exc: BaseException) -> bool:
 
 
 def atomic_write(path: Path, payload: bytes) -> None:
-    text = payload.decode("utf-8")
+    # Byte-exact like the original implementation: no newline translation
+    # (text mode on Windows would turn \n into \r\n and break hashes).
     for attempt in range(4):
         try:
-            write_text_atomic(path, text)
+            write_bytes_atomic(path, payload)
             return
         except StorageError as exc:
             if attempt == 3 or not _transient_write_error(exc):
