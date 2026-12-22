@@ -7,10 +7,12 @@ Covers the three layers sharing one validator: entry fail-fast in
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -22,6 +24,7 @@ from agent_evolution_protocol.coordination.subagent_evidence import (
     ROLES, SCHEMA_VERSION, compute_evidence_sha256, evidence_root_for,
     run_dir, write_manifest,
 )
+from agent_evolution_protocol.federation import locking
 
 T0 = "2026-12-21T10:00:00Z"
 T1 = "2026-12-21T10:05:00Z"
@@ -29,6 +32,28 @@ T1 = "2026-12-21T10:05:00Z"
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _lock_busy(path, *, timeout: float = 0.15) -> bool:
+    """True when a sibling thread cannot take ``path`` right now.
+
+    ``workspace_lock`` is re-entrant for the owning thread but exclusive
+    across threads and processes, so a short-timeout probe from another
+    thread is behavioural proof that the calling thread currently holds it.
+    """
+    outcome: dict[str, bool] = {}
+
+    def probe() -> None:
+        try:
+            with locking.workspace_lock(path, timeout=timeout):
+                outcome["busy"] = False
+        except locking.LockTimeout:
+            outcome["busy"] = True
+
+    worker = threading.Thread(target=probe, daemon=True)
+    worker.start()
+    worker.join(5.0)
+    return outcome.get("busy", True)
 
 
 class _GateCase(unittest.TestCase):
@@ -419,11 +444,15 @@ class TestAtomicityAndLockOrder(_GateCase):
     def test_process_gate_does_not_acquire_forbidden_locks(self):
         refs = self._three_roles()
         self._record(mode="compat", evidence_ref=self._evidence_ref(refs))
-        observed: list[tuple[str, ...]] = []
+        lock_path = evolution_loop._lock_path(self.root)
+        observed: list[tuple[tuple[str, ...], bool]] = []
         original = evolution_loop._evaluate_evidence_gate
 
         def spy(*args, **kwargs):
-            observed.append(state_store.held_domains())
+            # The gate itself takes no state_store lock (no L0/L2/L3); the
+            # enclosing process() transaction holds evolution/.lock (L1).
+            observed.append((state_store.held_domains(),
+                             _lock_busy(lock_path)))
             return original(*args, **kwargs)
 
         with mock.patch.object(evolution_loop, "_evaluate_evidence_gate",
@@ -431,10 +460,9 @@ class TestAtomicityAndLockOrder(_GateCase):
             report = evolution_loop.process(
                 self.root, apply=True, evidence_mode="enforced")
         self.assertTrue(observed)
-        for held in observed:
-            # process() holds L1 via direct workspace_lock; the gate takes no
-            # new lock, so only top-level or allowed L1/L1->L3 may appear.
-            self.assertIn(held, ((), ("evolution",), ("evolution", "state")))
+        for domains, busy in observed:
+            self.assertEqual(domains, ())
+            self.assertTrue(busy)
         self.assertEqual(state_store.current_levels(), ())
         self.assertEqual(report["actions"][0]["status"], "CHALLENGE_CREATED")
 
@@ -461,6 +489,121 @@ class TestRequiredRolesCannotBeNarrowed(_GateCase):
         self.assertEqual(gate["status"], "MISSING")
         self.assertNotEqual(gate["status"], "VALID")
         self.assertEqual(self._challenges(), [])
+
+
+class TestLockProofAndAtomicCommit(_GateCase):
+    """Direct evidence for ChatGPT's three merge conditions on TASK-002.
+
+    1. ``process()`` really acquires ``evolution/.lock`` and holds it while
+       the gate is evaluated and while the state is committed.
+    2. Gate conclusion and ``processed_events`` land in ONE ``save_state``.
+    3. A lock failure or a failed atomic replace leaves no half-committed
+       state and no leaked lock reservation / temp file.
+    """
+
+    def test_process_holds_evolution_lock_for_gate_eval_and_single_save(self):
+        refs = self._three_roles()
+        event = self._record(mode="compat", evidence_ref=self._evidence_ref(refs))
+        lock_path = evolution_loop._lock_path(self.root)
+        real_lock = locking.workspace_lock
+        real_gate = evolution_loop._evaluate_evidence_gate
+        real_save = evolution_loop.save_state
+        transitions: list[tuple[str, str]] = []
+        gate_checks: list[bool] = []
+        saves: list[dict] = []
+
+        class SpyLock:
+            def __init__(self, path, *, timeout=None):
+                self._path = Path(path)
+                self._inner = real_lock(path, timeout=timeout)
+
+            def __enter__(self):
+                transitions.append(("enter", str(self._path)))
+                return self._inner.__enter__()
+
+            def __exit__(self, *exc_info):
+                transitions.append(("exit", str(self._path)))
+                return self._inner.__exit__(*exc_info)
+
+        def spy_gate(*args, **kwargs):
+            gate_checks.append(_lock_busy(lock_path))
+            return real_gate(*args, **kwargs)
+
+        def spy_save(root, state):
+            saves.append({
+                "lock_busy": _lock_busy(lock_path),
+                "processed": list(state.get("processed_events", [])),
+                "gates": copy.deepcopy(state.get("evidence_gates", {})),
+            })
+            return real_save(root, state)
+
+        with mock.patch.object(evolution_loop, "workspace_lock", SpyLock), \
+                mock.patch.object(evolution_loop, "_evaluate_evidence_gate",
+                                  spy_gate), \
+                mock.patch.object(evolution_loop, "save_state", spy_save):
+            report = evolution_loop.process(
+                self.root, apply=True, evidence_mode="enforced",
+                now="2026-12-23T02:00:00+00:00")
+
+        # Acquired exactly once around the whole transaction, then released.
+        self.assertEqual(transitions, [("enter", str(lock_path)),
+                                       ("exit", str(lock_path))])
+        # Gate evaluated once, inside the critical section.
+        self.assertEqual(gate_checks, [True])
+        # Exactly one save_state, still under the lock, carrying BOTH the
+        # gate conclusion and processed_events.
+        self.assertEqual(len(saves), 1)
+        commit = saves[0]
+        self.assertTrue(commit["lock_busy"])
+        self.assertIn(event["id"], commit["processed"])
+        gate = commit["gates"][event["id"]]
+        self.assertEqual(gate["status"], "VALID")
+        self.assertEqual(gate["reason_code"], "EVIDENCE_VALID")
+        self.assertEqual(gate["manifest_sha256"],
+                         refs["implementer"]["manifest_sha256"])
+        self.assertEqual(report["actions"][0]["status"], "CHALLENGE_CREATED")
+        self.assertEqual(state_store.current_levels(), ())
+        self.assertFalse(_lock_busy(lock_path))
+
+    def test_lock_acquisition_failure_leaves_no_partial_state(self):
+        refs = self._three_roles()
+        self._record(mode="compat", evidence_ref=self._evidence_ref(refs))
+        lock_path = evolution_loop._lock_path(self.root)
+
+        class BusyLock:
+            def __init__(self, path, *, timeout=None):
+                self.path = Path(path)
+
+            def __enter__(self):
+                raise locking.LockTimeout(f"simulated busy: {self.path}")
+
+            def __exit__(self, *exc_info):
+                return False
+
+        with mock.patch.object(evolution_loop, "workspace_lock", BusyLock):
+            with self.assertRaises(locking.LockTimeout):
+                evolution_loop.process(
+                    self.root, apply=True, evidence_mode="enforced")
+        self.assertFalse(evolution_loop.state_path(self.root).exists())
+        self.assertEqual(self._challenges(), [])
+        # No leaked reservation: the real lock is immediately acquirable.
+        self.assertFalse(_lock_busy(lock_path))
+        with locking.workspace_lock(lock_path, timeout=0.5):
+            pass
+
+    def test_failed_atomic_replace_keeps_previous_state_and_no_temp_file(self):
+        state_file = evolution_loop.state_path(self.root)
+        base_state = {"schema": evolution_loop.STATE_SCHEMA,
+                      "processed_events": ["evt-1"], "tasks": {}}
+        evolution_loop.save_state(self.root, base_state)
+        before = state_file.read_bytes()
+        updated = dict(base_state, processed_events=["evt-1", "evt-2"])
+        with mock.patch("os.replace",
+                        side_effect=OSError("simulated replace failure")):
+            with self.assertRaises(OSError):
+                evolution_loop.save_state(self.root, updated)
+        self.assertEqual(state_file.read_bytes(), before)
+        self.assertEqual(list(state_file.parent.glob("state.json.*.tmp")), [])
 
 
 if __name__ == "__main__":
