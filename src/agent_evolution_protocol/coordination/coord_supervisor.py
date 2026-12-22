@@ -47,7 +47,7 @@ import time
 from typing import Any, Callable
 from uuid import uuid4
 
-from . import wake_daemon
+from . import state_store, wake_daemon
 
 SCHEMA = "aep-coord-supervisor-v1"
 STATE_SCHEMA = "aep-coord-supervisor-state-v1"
@@ -483,7 +483,8 @@ class Supervisor:
     # ---- state helpers --------------------------------------------------- #
     def _save_state(self) -> None:
         self._state["updated_at"] = _iso(self._clock())
-        _atomic_write(state_path(self.root), self._state)
+        state_store.write_json_state(state_path(self.root), self._state,
+                                     root=self.root, domain="state")
 
     def _audit(self, event: str, **fields: Any) -> None:
         append_audit(self.root, {"event": event, **fields}, now=self._clock())

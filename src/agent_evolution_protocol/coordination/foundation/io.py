@@ -123,6 +123,34 @@ def write_text_atomic(
                 pass
 
 
+def write_bytes_atomic(
+    path: Path | str,
+    data: bytes,
+    *,
+    fsync: bool = True,
+) -> None:
+    """Write *data* bytes to *path* atomically, byte-exact (no newline translation)."""
+    dest = Path(path)
+    tmp = None
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f"{dest.name}.{uuid4().hex}.tmp")
+        with tmp.open("xb") as handle:
+            handle.write(data)
+            handle.flush()
+            if fsync:
+                os.fsync(handle.fileno())
+        os.replace(tmp, dest)
+    except OSError as exc:
+        raise StorageError(f"failed to write {dest}: {exc}") from exc
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def read_text(path: Path | str, *, encoding: str = "utf-8",
              default: str | None = None) -> str | None:
     """Read *path* as text, returning *default* on any error."""

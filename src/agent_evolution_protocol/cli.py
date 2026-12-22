@@ -24,6 +24,9 @@ from typing import Any
 from uuid import uuid4
 
 from agent_evolution_protocol import __version__
+from agent_evolution_protocol.coordination import state_store
+from agent_evolution_protocol.coordination.foundation.errors import StorageError
+from agent_evolution_protocol.coordination.foundation.io import write_bytes_atomic
 from agent_evolution_protocol.coordination.cluster_kernel import ClusterKernel
 from agent_evolution_protocol.isotime import parse_iso, parse_iso_or_none
 from agent_evolution_protocol.coordination.conversation_journal import append_event as append_chat_event, read_events as read_chat_events, cursor_for as chat_cursor_for, acknowledge as acknowledge_chat
@@ -187,14 +190,30 @@ def infer_target_agent(text: str, self_agent: str = "", candidates=AGENTS) -> st
     return ""
 
 
+def _transient_write_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, PermissionError):
+            return True
+        if getattr(current, "winerror", None) in (5, 32, 33):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def atomic_write(path: Path, payload: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("wb") as handle:
-        handle.write(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    # Byte-exact like the original implementation: no newline translation
+    # (text mode on Windows would turn \n into \r\n and break hashes).
+    for attempt in range(4):
+        try:
+            write_bytes_atomic(path, payload)
+            return
+        except StorageError as exc:
+            if attempt == 3 or not _transient_write_error(exc):
+                raise
+            time.sleep(0.05 * (2 ** attempt))
 
 
 def atomic_write_json(path: Path, data: dict) -> None:
@@ -2122,12 +2141,6 @@ def coord_task_state(args: argparse.Namespace) -> None:
     if args.phase not in TASK_PHASES:
         raise ProtocolError("phase must be one of: " + ", ".join(TASK_PHASES))
     claim_file = coord_file(root, "claims", task_name, "owner.json")
-    if claim_file.exists():
-        claim_owner = read_json(claim_file).get("agent")
-        if claim_owner != who:
-            raise ProtocolError(f"TASK_CLAIM_CONFLICT: {task_name} is claimed by {claim_owner}")
-    elif coord_file(root, "claims", task_name).exists():
-        raise ProtocolError(f"TASK_CLAIM_PENDING: {task_name} claim is incomplete")
     state = {
         "task": task_name,
         "owner": who,
@@ -2141,7 +2154,15 @@ def coord_task_state(args: argparse.Namespace) -> None:
         "human_required": bool(args.human_required),
         "stale_after_hours": args.stale_after_hours,
     }
-    atomic_write_json(coord_file(root, "task_states", f"{task_name}.json"), state)
+    with state_store.state_lock(root, "state"):
+        if claim_file.exists():
+            claim_owner = read_json(claim_file).get("agent")
+            if claim_owner != who:
+                raise ProtocolError(f"TASK_CLAIM_CONFLICT: {task_name} is claimed by {claim_owner}")
+        elif coord_file(root, "claims", task_name).exists():
+            raise ProtocolError(f"TASK_CLAIM_PENDING: {task_name} claim is incomplete")
+        state_store.write_json_state(coord_file(root, "task_states", f"{task_name}.json"), state,
+                                     root=root, domain="state")
     print(json.dumps(state, ensure_ascii=False, indent=2))
 
 
