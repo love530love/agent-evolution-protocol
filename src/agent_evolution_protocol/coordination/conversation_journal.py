@@ -94,20 +94,12 @@ def acknowledge(coord_root: Path, *, agent: str, through: str) -> dict:
     root = archive_root(coord_root)
     if not (root / "events" / f"{through}.json").is_file():
         raise ValueError("unknown event ID")
-    current = cursor_for(coord_root, agent)
-    if current and through < current:
-        raise ValueError("cursor cannot move backwards")
     path = root / "cursors" / f"{agent}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"agent": agent, "through": through, "acknowledged_at": datetime.now(timezone.utc).isoformat()}
-    temporary = path.with_name(path.name + "." + uuid4().hex + ".tmp")
-    try:
-        with temporary.open("x", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    from . import state_store
+    with state_store.state_lock(coord_root, "state"):
+        current = cursor_for(coord_root, agent)
+        if current and through < current:
+            raise ValueError("cursor cannot move backwards")
+        payload = {"agent": agent, "through": through, "acknowledged_at": datetime.now(timezone.utc).isoformat()}
+        state_store.write_json_state(path, payload, root=coord_root, domain="state")
     return payload

@@ -584,7 +584,11 @@ def load_state(root: Path) -> dict:
 
 
 def save_state(root: Path, state: dict) -> None:
-    write_json(state_path(root), state)
+    try:
+        from . import state_store
+    except ImportError:  # direct source-file loader used by legacy tests
+        from agent_evolution_protocol.coordination import state_store
+    state_store.write_json_state(state_path(root), state, root=root, domain="state")
 
 
 def high_priority_events(root: Path, agent: str, *, state_row: dict | None = None) -> list[dict]:
