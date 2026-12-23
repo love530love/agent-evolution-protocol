@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 95,
+    "mutating": 96,
     "read-only": 30
   },
   "commands": [
@@ -2595,6 +2595,97 @@
     {
       "arguments": [
         {
+          "dest": "task",
+          "flags": [
+            "--task"
+          ],
+          "help": "task id whose round receives the override ruling",
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "round_id",
+          "flags": [
+            "--round-id"
+          ],
+          "help": "target round id (default: the task's current round; a mismatch is rejected)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "actor",
+          "flags": [
+            "--actor"
+          ],
+          "help": "human or commander recording the override",
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "reason",
+          "flags": [
+            "--reason"
+          ],
+          "help": "reason for the override ruling",
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "rule",
+          "flags": [
+            "--rule"
+          ],
+          "help": "rule or policy label, e.g. HUMAN_EXCEPTION",
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "before",
+          "flags": [
+            "--before"
+          ],
+          "help": "state before the ruling",
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "after",
+          "flags": [
+            "--after"
+          ],
+          "help": "state after the ruling (HUMAN_EXCEPTION; cannot be VERIFIED/VALID/CONVERGED_DONE)",
+          "kind": "option",
+          "required": true
+        },
+        {
+          "default": false,
+          "dest": "continue_auto_evolution",
+          "flags": [
+            "--continue-auto-evolution"
+          ],
+          "help": "explicitly continue automatic evolution after the ruling (requires --authorization-source)",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "dest": "authorization_source",
+          "flags": [
+            "--authorization-source"
+          ],
+          "help": "authorization source when --continue-auto-evolution is enabled",
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-convergence-override",
+      "purpose": "Record a human override ruling (actor/reason/rule/before/after) against a convergence round.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
           "default": "",
           "dest": "agent",
           "flags": [
@@ -3798,6 +3889,33 @@
             "--workspace"
           ],
           "help": "workspace holding runtime/events.jsonl for liveness",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "force_round",
+          "flags": [
+            "--force-round"
+          ],
+          "help": "open a brand-new convergence round for TASK (requires --force-actor and --force-reason; old round evidence is preserved)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "force_actor",
+          "flags": [
+            "--force-actor"
+          ],
+          "help": "actor requesting --force-round (required with --force-round)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "force_reason",
+          "flags": [
+            "--force-reason"
+          ],
+          "help": "human authorization reason for --force-round (required with --force-round)",
           "kind": "option",
           "required": false
         }
@@ -9368,9 +9486,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 141,
-  "digest": "sha256:729ed0af94a11d3a5cd081e236c223dee550567eb701cafb0432b411abf3e520",
-  "documented": 105,
+  "count": 142,
+  "digest": "sha256:f6728364c85d7d0a0d50a958fd9c17a47d15b995f854164ddb7cc39e538d8c72",
+  "documented": 106,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

@@ -61,11 +61,22 @@ def _ledger(root: Path) -> Path:
 
 def _write_once(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("x", encoding="utf-8") as handle:
-        json.dump(payload, handle, ensure_ascii=True, sort_keys=True)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+    created = False
+    try:
+        handle = path.open("x", encoding="utf-8")
+        created = True
+        with handle:
+            json.dump(payload, handle, ensure_ascii=True, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        if created:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def _events(root: Path) -> list[dict]:
@@ -321,10 +332,11 @@ def slacking(root: Path, *, expected: list[str] | None = None, window_hours: flo
     }
 
 
-def challenge(root: Path, *, agent: str, reason: str, alternative: str,
-              predicted_signature: str, cheapest_test: str, stop_condition: str,
-              evidence: list[str] | None = None, task: str = "") -> dict:
-    """Turn a coasting finding into a bounded, falsifiable catfish challenge."""
+def build_challenge(*, agent: str, reason: str, alternative: str,
+                    predicted_signature: str, cheapest_test: str,
+                    stop_condition: str, evidence: list[str] | None = None,
+                    task: str = "", round_id: str = "") -> dict:
+    """Build a catfish challenge payload in memory (no filesystem write)."""
     _id(agent, SAFE_NAME, "agent")
     for label, value in (("reason", reason), ("alternative", alternative),
                          ("predicted_signature", predicted_signature),
@@ -333,6 +345,8 @@ def challenge(root: Path, *, agent: str, reason: str, alternative: str,
             raise ValueError(f"{label} is required")
     if task:
         _id(task, SAFE_TASK, "task")
+    if round_id:
+        _id(round_id, SAFE_TASK, "round_id")
     now = datetime.now(timezone.utc)
     payload = {
         "id": now.strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:8],
@@ -344,9 +358,31 @@ def challenge(root: Path, *, agent: str, reason: str, alternative: str,
         "kind": "catfish_challenge",
         "note": "The target answers with a cheap experiment, not with courtesy. Silence counts as a failed prediction.",
     }
+    if round_id:
+        payload["round_id"] = round_id
+    return payload
+
+
+def write_challenge(root: Path, payload: dict) -> Path:
+    """Persist a challenge payload produced by :func:`build_challenge`."""
     target = Path(root) / "legion" / "challenges"
     target.mkdir(parents=True, exist_ok=True)
-    _write_once(target / f"{payload['id']}.json", payload)
+    path = target / f"{payload['id']}.json"
+    _write_once(path, payload)
+    return path
+
+
+def challenge(root: Path, *, agent: str, reason: str, alternative: str,
+              predicted_signature: str, cheapest_test: str, stop_condition: str,
+              evidence: list[str] | None = None, task: str = "",
+              round_id: str = "") -> dict:
+    """Turn a coasting finding into a bounded, falsifiable catfish challenge."""
+    payload = build_challenge(
+        agent=agent, reason=reason, alternative=alternative,
+        predicted_signature=predicted_signature, cheapest_test=cheapest_test,
+        stop_condition=stop_condition, evidence=evidence, task=task,
+        round_id=round_id)
+    write_challenge(root, payload)
     return payload
 
 

@@ -4071,10 +4071,23 @@ def coord_approvals(args: argparse.Namespace) -> int:
 
 def coord_evolution_loop(args: argparse.Namespace) -> int:
     """Run one read-only evaluation pass or an explicit apply/watch evolution loop pass."""
-    from agent_evolution_protocol.coordination import evolution_loop
+    from agent_evolution_protocol.coordination import convergence_gate, evolution_loop
 
     root = coord_root(args)
     workspace = Path(args.workspace).resolve() if args.workspace else workspace_root(args)
+    force_task = str(getattr(args, "force_round", None) or "").strip()
+    if force_task:
+        actor = str(getattr(args, "force_actor", None) or "").strip()
+        reason = str(getattr(args, "force_reason", None) or "").strip()
+        if not actor or not reason:
+            raise ProtocolError("--force-round requires --force-actor and --force-reason")
+        try:
+            payload = evolution_loop.force_round(
+                root, force_task, actor=actor, reason=reason)
+        except (convergence_gate.ConvergenceGateError, OSError, ValueError) as exc:
+            raise ProtocolError(str(exc)) from exc
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
     try:
         return evolution_loop.run_loop(
             root, apply=bool(args.apply), once=not bool(args.watch),
@@ -4082,6 +4095,30 @@ def coord_evolution_loop(args: argparse.Namespace) -> int:
             workspace=str(workspace))
     except (OSError, ValueError) as exc:
         raise ProtocolError(str(exc)) from exc
+
+
+def coord_convergence_override(args: argparse.Namespace) -> int:
+    """Record an audit-only human override ruling for a convergence round."""
+    from agent_evolution_protocol.coordination import convergence_gate, evolution_loop
+
+    root = coord_root(args)
+    try:
+        payload = evolution_loop.record_override(
+            root,
+            task=args.task,
+            round_id=getattr(args, "round_id", None),
+            actor=args.actor,
+            reason=args.reason,
+            rule=args.rule,
+            before=args.before,
+            after=args.after,
+            continue_auto_evolution=bool(getattr(args, "continue_auto_evolution", False)),
+            authorization_source=getattr(args, "authorization_source", None),
+        )
+    except (convergence_gate.ConvergenceGateError, OSError, ValueError) as exc:
+        raise ProtocolError(str(exc)) from exc
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
 
 
 def coord_cockpit(args: argparse.Namespace) -> int:
@@ -6017,7 +6054,26 @@ def build_parser() -> argparse.ArgumentParser:
     evolution_cmd.add_argument("--apply", action="store_true", help="write challenges/destructions/announcements (default: read-only evaluation)")
     evolution_cmd.add_argument("--threshold", type=int, default=3, help="consecutive failures before creative destruction (default 3)")
     evolution_cmd.add_argument("--workspace", type=Path, default=None, help="workspace holding runtime/events.jsonl for liveness")
+    evolution_cmd.add_argument("--force-round", default=None, metavar="TASK", help="open a brand-new convergence round for TASK (requires --force-actor and --force-reason; old round evidence is preserved)")
+    evolution_cmd.add_argument("--force-actor", default=None, help="actor requesting --force-round (required with --force-round)")
+    evolution_cmd.add_argument("--force-reason", default=None, help="human authorization reason for --force-round (required with --force-round)")
     evolution_cmd.set_defaults(func=coord_evolution_loop)
+
+    override_cmd = commands.add_parser(
+        "coord-convergence-override",
+        help="record an audit-only human override ruling for a convergence round (never forges VERIFIED or CONVERGED_DONE)",
+        description="Record a human override ruling (actor/reason/rule/before/after) against a convergence round. Audit-only: it never modifies original evidence, machine verification results or the round status; use coord-evolution-loop --force-round to open a fresh round instead. continue_auto_evolution defaults to false and requires --authorization-source when enabled.",
+    )
+    override_cmd.add_argument("--task", required=True, help="task id whose round receives the override ruling")
+    override_cmd.add_argument("--round-id", default=None, help="target round id (default: the task's current round; a mismatch is rejected)")
+    override_cmd.add_argument("--actor", required=True, help="human or commander recording the override")
+    override_cmd.add_argument("--reason", required=True, help="reason for the override ruling")
+    override_cmd.add_argument("--rule", required=True, help="rule or policy label, e.g. HUMAN_EXCEPTION")
+    override_cmd.add_argument("--before", required=True, help="state before the ruling")
+    override_cmd.add_argument("--after", required=True, help="state after the ruling (HUMAN_EXCEPTION; cannot be VERIFIED/VALID/CONVERGED_DONE)")
+    override_cmd.add_argument("--continue-auto-evolution", action="store_true", help="explicitly continue automatic evolution after the ruling (requires --authorization-source)")
+    override_cmd.add_argument("--authorization-source", default=None, help="authorization source when --continue-auto-evolution is enabled")
+    override_cmd.set_defaults(func=coord_convergence_override)
 
     cockpit_cmd = commands.add_parser(
         "coord-cockpit",
