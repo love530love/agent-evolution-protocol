@@ -332,6 +332,8 @@ def execute(a):
                 raise ValueError(f"TASK_CLAIM_CONFLICT: {name} is claimed by {claim_owner}")
         elif claim_folder.exists():
             raise ValueError(f"TASK_CLAIM_PENDING: {name} claim is incomplete")
+        from agent_evolution_protocol.coordination import state_store
+
         state = dict(
             task=name,
             owner=who,
@@ -345,7 +347,18 @@ def execute(a):
             human_required=bool(a.human_required),
             stale_after_hours=a.stale_after_hours,
         )
-        write(ROOT / "task_states" / (name + ".json"), state)
+        # TASK-005: converge the legacy bridge task_states write onto the
+        # unified L3 state lock + atomic write + Windows retry path.
+        with state_store.state_lock(ROOT, "state"):
+            if claim_file.exists():
+                claim_owner = read(claim_file).get("agent")
+                if claim_owner != who:
+                    raise ValueError(f"TASK_CLAIM_CONFLICT: {name} is claimed by {claim_owner}")
+            elif claim_folder.exists():
+                raise ValueError(f"TASK_CLAIM_PENDING: {name} claim is incomplete")
+            state_store.write_json_state(
+                state_store.task_state_path(ROOT, name), state,
+                root=ROOT, domain="state")
         clear_wake_pending(who, name)
         mirror(dict(room="flaggems-sglang", actor=who, kind="task-state", text=json.dumps(state, ensure_ascii=False), source="legacy-bridge", task=name))
         print(json.dumps(state, ensure_ascii=False, indent=2))

@@ -1209,24 +1209,27 @@ def _archive_snapshot(root: Path, task: str, destruction_id: str, *, failed_agen
 
 def _update_task_state_for_destruction(root: Path, task: str, *, destruction_id: str,
                                        constraints: list[str], moment: str) -> None:
-    path = root / "task_states" / f"{task}.json"
-    existing = _read_task_state(root, task)
-    updated = {
-        **existing,
-        "task": task,
-        "phase": "ready",
-        "owner": "",
-        "at": moment,
-        "goal": str(existing.get("goal") or task),
-        "evidence": list(existing.get("evidence") or []),
-        "blocked_reason": f"CREATIVE_DESTRUCTION:{destruction_id}",
-        "negative_constraints": list(constraints),
-        "destruction_id": destruction_id,
-        "next_action": "new candidate reconstructs from scratch; honor negative_constraints",
-        "human_required": False,
-        "stale_after_hours": existing.get("stale_after_hours", 12),
-    }
-    _atomic_write(path, updated)
+    from . import state_store
+
+    def _mutate(existing: object) -> object:
+        state = existing if isinstance(existing, dict) else {}
+        return {
+            **state,
+            "task": task,
+            "phase": "ready",
+            "owner": "",
+            "at": moment,
+            "goal": str(state.get("goal") or task),
+            "evidence": list(state.get("evidence") or []),
+            "blocked_reason": f"CREATIVE_DESTRUCTION:{destruction_id}",
+            "negative_constraints": list(constraints),
+            "destruction_id": destruction_id,
+            "next_action": "new candidate reconstructs from scratch; honor negative_constraints",
+            "human_required": False,
+            "stale_after_hours": state.get("stale_after_hours", 12),
+        }
+
+    state_store.update_task_state(root, task, _mutate)
 
 
 def _trigger_destruction(root: Path, task: str, task_state: dict, failures: list[dict], *,
