@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from types import SimpleNamespace
 from typing import Any, Iterable, Mapping
 
@@ -70,6 +71,12 @@ FORBIDDEN_REVIEWER_KEYS = frozenset({
     "leader_conclusion", "leader_summary", "executor_self_assessment",
     "process_log", "discussion_feed", "catfish_opinion", "verdict",
 })
+# Governance directories that must never be handed to a blind reviewer as
+# "source material" (side-channel leak through coordination/checkpoints/feed).
+FORBIDDEN_GOVERNANCE_DIRS = frozenset({
+    "coordination", "approvals", "evolution", "task_states",
+    "private_conversations", "messages", "presence", "evidence", ".aep",
+})
 
 
 class BlindCouncilError(ValueError):
@@ -103,6 +110,48 @@ def _utc_now() -> str:
 
 def _hash_list(items: Iterable[Any]) -> str:
     return sha256_json(list(items))
+
+
+def _scan_forbidden(obj: Any, forbidden: frozenset[str], *, path: str = "") -> str:
+    """Recursively detect forbidden keys or path references (AT06/AT07)."""
+    if isinstance(obj, Mapping):
+        for key, value in obj.items():
+            name = str(key).strip().lower()
+            here = f"{path}.{name}" if path else name
+            if name in forbidden:
+                return here
+            hit = _scan_forbidden(value, forbidden, path=here)
+            if hit:
+                return hit
+    elif isinstance(obj, (list, tuple, set)):
+        for index, value in enumerate(obj):
+            hit = _scan_forbidden(value, forbidden, path=f"{path}[{index}]")
+            if hit:
+                return hit
+    elif isinstance(obj, str):
+        lowered = obj.lower().replace("\\", "/")
+        tokens = set(re.findall(r"[a-z0-9_.-]+", lowered))
+        if tokens & forbidden:
+            return path or "<string>"
+        for part in FORBIDDEN_GOVERNANCE_DIRS:
+            if re.search(rf"(?:^|/){re.escape(part)}(?:/|$)", lowered):
+                return path or "<string>"
+    return ""
+
+
+def assert_allowed_read_path(path: str | os.PathLike, *, root: str | os.PathLike | None = None) -> Path:
+    """Reject governance directories, traversal and out-of-root paths."""
+    candidate = Path(path)
+    parts = [p.lower() for p in candidate.parts]
+    if ".." in parts or any(p in FORBIDDEN_GOVERNANCE_DIRS for p in parts):
+        raise BlindCouncilError("GOVERNANCE_PATH_FORBIDDEN:" + str(path))
+    if root is not None:
+        base = Path(root).resolve()
+        resolved = (base / candidate).resolve() if not candidate.is_absolute() else candidate.resolve()
+        if not resolved.is_relative_to(base):
+            raise BlindCouncilError("PATH_OUTSIDE_ROOT:" + str(path))
+        return candidate
+    return candidate
 
 
 def validate_researcher_facts(facts: Iterable[Mapping[str, Any]] | None) -> list[dict]:
@@ -139,7 +188,7 @@ def source_snapshot(*, requirements: str,
         raise BlindCouncilError("EMPTY_REQUIREMENTS")
     files: list[dict[str, str]] = []
     for raw in source_files or ():
-        path = Path(raw)
+        path = assert_allowed_read_path(raw)
         if not path.is_file():
             raise BlindCouncilError(f"SOURCE_FILE_MISSING:{path.name}")
         files.append({"path": path.name, "sha256": sha256_file(path)})
@@ -167,7 +216,7 @@ def artifact_snapshot(*, artifact_files: Iterable[str | os.PathLike] | None = No
     """Hash-bind the final artifact and its verification materials."""
     files: list[dict[str, str]] = []
     for raw in artifact_files or ():
-        path = Path(raw)
+        path = assert_allowed_read_path(raw)
         if not path.is_file():
             raise BlindCouncilError(f"ARTIFACT_FILE_MISSING:{path.name}")
         files.append({"path": path.name, "sha256": sha256_file(path)})
@@ -175,9 +224,9 @@ def artifact_snapshot(*, artifact_files: Iterable[str | os.PathLike] | None = No
     for item in verification_materials or ():
         if not isinstance(item, Mapping):
             raise BlindCouncilError("VERIFICATION_MATERIAL_NOT_MAPPING")
-        forbidden = FORBIDDEN_REVIEWER_KEYS.intersection(str(k).lower() for k in item)
-        if forbidden:
-            raise BlindCouncilError("REVIEWER_INPUT_LEAK:" + ",".join(sorted(forbidden)))
+        hit = _scan_forbidden(item, FORBIDDEN_REVIEWER_KEYS)
+        if hit:
+            raise BlindCouncilError("REVIEWER_INPUT_LEAK:" + hit)
         materials.append(dict(item))
     digest = str(artifact_hash or "").strip() or sha256_json(files)
     if not files and not str(artifact_hash or "").strip():
@@ -288,10 +337,11 @@ def assert_independence(envelopes: Mapping[str, Mapping[str, Any]]) -> dict[str,
     reviewer = envelopes.get("reviewer")
     if reviewer is not None:
         payload = reviewer["input_payload"]
-        leaked = FORBIDDEN_REVIEWER_KEYS.intersection(payload)
-        if leaked:
-            raise BlindCouncilError("REVIEWER_INPUT_LEAK:" + ",".join(sorted(leaked)))
-        if "advisor_a_report" in reviewer or "advisor_b_report" in reviewer:
+        hit = _scan_forbidden(payload, FORBIDDEN_REVIEWER_KEYS)
+        if hit:
+            raise BlindCouncilError("REVIEWER_INPUT_LEAK:" + hit)
+        if ("advisor_a_report" in reviewer or "advisor_b_report" in reviewer
+                or "leader_summary" in reviewer):
             raise BlindCouncilError("REVIEWER_INPUT_LEAK")
     model_providers = [e.get("model_provider", "") for e in (a, b, reviewer) if e is not None]
     non_empty = [p for p in model_providers if p]
@@ -555,6 +605,64 @@ def final_verdict(*, advisor_submissions: Mapping[str, Mapping[str, Any]],
     }
 
 
+def build_reviewer_input(envelope: Mapping[str, Any],
+                         artifact: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Explicit whitelist projection for the blind reviewer (ChatGPT §2.1).
+
+    Constructs a fresh object instead of deleting fields from a shared dict;
+    nested values are scanned for forbidden keys and governance paths.
+    """
+    if envelope.get("role") != "reviewer":
+        raise BlindCouncilError("NOT_REVIEWER_ENVELOPE")
+    source = envelope.get("input_payload") or {}
+    art = artifact or {}
+    projection: dict[str, Any] = {
+        "review_id": envelope.get("review_id", ""),
+        "requirements": source.get("requirements", ""),
+        "acceptance_constraints": list(source.get("acceptance_constraints") or []),
+        "artifact_hash": art.get("artifact_hash", envelope.get("artifact_hash", "")),
+        "artifact_files": list(art.get("artifact_files", source.get("artifact_files") or [])),
+        "verification_materials": list(
+            art.get("verification_materials", source.get("verification_materials") or [])),
+        "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+    }
+    hit = _scan_forbidden(projection, FORBIDDEN_REVIEWER_KEYS)
+    if hit:
+        raise BlindCouncilError("REVIEWER_INPUT_LEAK:" + hit)
+    return projection
+
+
+def finalize_verdict(root: str | os.PathLike, review_id: str, *,
+                     advisor_submissions: Mapping[str, Mapping[str, Any]],
+                     reviewer_submission: Mapping[str, Any] | None,
+                     source_hash: str, artifact_hash: str,
+                     artifact_files: Iterable[str | os.PathLike],
+                     fence_ok: bool = True, leader_summary: str = "") -> dict[str, Any]:
+    """Recompute artifact_hash and persist the verdict in one state_lock section.
+
+    Closes the "check-then-persist" TOCTOU window (Google AI Mode review point 4)
+    without introducing a second lock or a new state machine.
+    """
+    from . import state_store
+    files: list[dict[str, str]] = []
+    with state_store.state_lock(root, domain="state"):
+        for raw in artifact_files or ():
+            path = assert_allowed_read_path(raw, root=root)
+            if not path.is_file():
+                raise BlindCouncilError(f"ARTIFACT_FILE_MISSING:{path.name}")
+            files.append({"path": path.name, "sha256": sha256_file(path)})
+        current = sha256_json(files)
+        verdict = final_verdict(
+            advisor_submissions=advisor_submissions,
+            reviewer_submission=reviewer_submission,
+            source_hash=source_hash, artifact_hash=artifact_hash,
+            current_artifact_hash=current, fence_ok=fence_ok,
+            leader_summary=leader_summary)
+        verdict["artifact_files"] = files
+        write_record(root, review_id, verdict)
+        return verdict
+
+
 def write_record(root: str | os.PathLike, review_id: str, payload: Mapping[str, Any],
                  *, domain: str = "state") -> dict[str, Any]:
     """Optional record-only persistence through the existing state lock."""
@@ -655,6 +763,7 @@ __all__ = [
     "sha256_bytes", "sha256_json", "sha256_file", "validate_researcher_facts",
     "source_snapshot", "artifact_snapshot", "build_envelope", "build_envelopes",
     "assert_independence", "submit_review", "divergence_matrix",
-    "verify_artifact_hash", "final_verdict", "write_record",
+    "verify_artifact_hash", "final_verdict", "build_reviewer_input",
+    "finalize_verdict", "assert_allowed_read_path", "write_record",
     "build_parser", "handle",
 ]

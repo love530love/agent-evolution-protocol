@@ -24,6 +24,7 @@ from typing import Any
 SCHEMA = "aep-role-write-guard-v1"
 DIAGNOSTIC_CODE = "ROLE_READ_ONLY_VIOLATION"
 LEADER_FENCE_CODE = "LEADER_WRITE_REQUIRES_FENCE"
+FENCE_REQUIRED_CODE = "FENCE_REQUIRED_FOR_WRITE"
 
 FLOW_ROLES = ("leader", "researcher", "advisor_a", "advisor_b", "reviewer")
 READ_ONLY_FLOW_ROLES = frozenset({"researcher", "advisor_a", "advisor_b", "reviewer"})
@@ -119,21 +120,23 @@ def check_role_write(role: Any, operation: Any, *, single_writer_mode: bool = Fa
         else:
             result["reason"] = "read_only_operation_allowed"
         return result
-    if normalized == "leader":
-        if op in READ_OPERATIONS or op in LEADER_COORDINATION_OPERATIONS:
-            result["reason"] = "leader_coordination_allowed"
-            return result
-        fence_token = getattr(fence, "fencing_token", None)
-        if fence_token is None and isinstance(arguments, dict):
-            fence_token = arguments.get("fencing_token")
-        if fence_token is None or int(fence_token) <= 0:
-            result["allowed"] = False
-            result["diagnostic_code"] = LEADER_FENCE_CODE
-            result["reason"] = "leader_cannot_bypass_executor_fence"
-        else:
-            result["reason"] = "leader_write_fenced"
+    if op in READ_OPERATIONS or op in LEADER_COORDINATION_OPERATIONS:
+        result["reason"] = "leader_coordination_allowed" if normalized == "leader" else "coordination_allowed"
         return result
-    result["reason"] = "existing_execution_path_governs"
+    fence_token = getattr(fence, "fencing_token", None)
+    if fence_token is None and isinstance(arguments, dict):
+        fence_token = arguments.get("fencing_token")
+    try:
+        valid_fence = fence_token is not None and int(fence_token) > 0
+    except (TypeError, ValueError):
+        valid_fence = False
+    if not valid_fence:
+        result["allowed"] = False
+        result["diagnostic_code"] = LEADER_FENCE_CODE if normalized == "leader" else FENCE_REQUIRED_CODE
+        result["reason"] = ("leader_cannot_bypass_executor_fence" if normalized == "leader"
+                            else "write_requires_valid_fence")
+        return result
+    result["reason"] = "leader_write_fenced" if normalized == "leader" else "execution_fenced"
     return result
 
 
@@ -168,7 +171,7 @@ def flow_role_template(*, single_writer_mode: bool = True,
 
 
 __all__ = [
-    "SCHEMA", "DIAGNOSTIC_CODE", "LEADER_FENCE_CODE", "FLOW_ROLES",
+    "SCHEMA", "DIAGNOSTIC_CODE", "LEADER_FENCE_CODE", "FENCE_REQUIRED_CODE", "FLOW_ROLES",
     "READ_ONLY_FLOW_ROLES", "FLOW_ROLE_ALIASES", "READ_OPERATIONS",
     "LEADER_COORDINATION_OPERATIONS", "normalize_role", "is_write_like",
     "single_writer_enabled", "check_role_write", "flow_role_template",

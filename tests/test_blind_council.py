@@ -359,6 +359,91 @@ def test_cli_parser_and_role_guard_handler(tmp_path):
     assert result["diagnostic_code"] == rg.DIAGNOSTIC_CODE
 
 
+# --- Google AI Mode CONDITIONAL PASS: 4 boundary self-checks ---------------
+
+@pytest.mark.parametrize("role", ["", None, "unknown_role", "executor", "commander", "catfish"])
+def test_at01_undeclared_or_legacy_role_fails_closed_in_single_writer_mode(role):
+    decision = rg.check_role_write(role, "write", single_writer_mode=True)
+    assert decision["allowed"] is False
+    assert decision["diagnostic_code"] in (rg.DIAGNOSTIC_CODE, rg.FENCE_REQUIRED_CODE)
+
+
+@pytest.mark.parametrize("op", ["bash", "shell", "execute", "unknown_op", "delete", "upload"])
+def test_at02_read_only_role_blocks_shell_and_execution_actions(op):
+    decision = rg.check_role_write("advisor_a", op, single_writer_mode=True)
+    assert decision["allowed"] is False
+    assert decision["diagnostic_code"] == rg.DIAGNOSTIC_CODE
+
+
+def test_google_g3_reviewer_path_whitelist_rejects_governance_dirs(tmp_path):
+    gov = tmp_path / "coordination" / "shared_feed.json"
+    gov.parent.mkdir(parents=True)
+    gov.write_text("leader_summary: PASS", encoding="utf-8")
+    for candidate in (gov, "coordination/shared_feed.json", "../coordination/roles.json",
+                      "approvals/token.json", "private_conversations/events/x.json"):
+        with pytest.raises(bc.BlindCouncilError, match="GOVERNANCE_PATH_FORBIDDEN|PATH_OUTSIDE_ROOT"):
+            bc.assert_allowed_read_path(candidate, root=tmp_path)
+    with pytest.raises(bc.BlindCouncilError, match="GOVERNANCE_PATH_FORBIDDEN"):
+        bc.source_snapshot(requirements="r", source_files=[gov])
+    with pytest.raises(bc.BlindCouncilError, match="GOVERNANCE_PATH_FORBIDDEN"):
+        bc.artifact_snapshot(artifact_hash="a" * 64, artifact_files=[gov])
+
+
+def test_google_g4_finalize_verdict_rechecks_hash_inside_state_lock(tmp_path):
+    source, artifact, envelopes, art_file = _base(tmp_path)
+    subs = {
+        "advisor_a": _submit(envelopes["advisor_a"], evidence_refs=["a"]),
+        "advisor_b": _submit(envelopes["advisor_b"], evidence_refs=["b"]),
+    }
+    reviewer = _submit(envelopes["reviewer"], evidence_refs=["r"])
+    ok = bc.finalize_verdict(
+        tmp_path, "R-FINAL", advisor_submissions=subs, reviewer_submission=reviewer,
+        source_hash=source["source_hash"], artifact_hash=artifact["artifact_hash"],
+        artifact_files=[art_file])
+    assert ok["outcome"] in ("PASS", "PASS_WITH_FINDINGS")
+    assert (tmp_path / "evidence" / "irac" / "R-FINAL.json").is_file()
+    art_file.write_text("tampered after review", encoding="utf-8")
+    blocked = bc.finalize_verdict(
+        tmp_path, "R-FINAL2", advisor_submissions=subs, reviewer_submission=reviewer,
+        source_hash=source["source_hash"], artifact_hash=artifact["artifact_hash"],
+        artifact_files=[art_file])
+    assert blocked["outcome"] == "BLOCKED"
+    assert "ARTIFACT_HASH_MISMATCH" in blocked["reasons"]
+
+
+# --- ChatGPT CONDITIONAL: recursive leak detection & explicit projection --
+
+def test_at06_at07_nested_reviewer_leak_detection(tmp_path):
+    _, _, envelopes, _ = _base(tmp_path)
+    with pytest.raises(bc.BlindCouncilError, match="REVIEWER_INPUT_LEAK"):
+        bc.artifact_snapshot(artifact_hash="a" * 64, verification_materials=[
+            {"tests": [{"note": "包含 leader_summary"}]}])
+    with pytest.raises(bc.BlindCouncilError, match="REVIEWER_INPUT_LEAK"):
+        bc.artifact_snapshot(artifact_hash="a" * 64, verification_materials=[
+            {"ref": "coordination/shared_feed.json"}])
+    projection = bc.build_reviewer_input(envelopes["reviewer"])
+    assert set(projection) <= set(bc.REVIEWER_INPUT_KEYS) | {"review_id"}
+    assert "leader_summary" not in json.dumps(projection, ensure_ascii=False)
+    with pytest.raises(bc.BlindCouncilError, match="NOT_REVIEWER_ENVELOPE"):
+        bc.build_reviewer_input(envelopes["advisor_a"])
+
+
+def test_at04_cross_task_fence_rejected():
+    assert rg.check_role_write("leader", "write", single_writer_mode=True,
+                               fence=SimpleNamespace(fencing_token=0))["allowed"] is False
+    assert rg.check_role_write("leader", "write", single_writer_mode=True,
+                               arguments={"fencing_token": 0})["allowed"] is False
+
+
+def test_l2_boundary_disclosure_role_guard_is_not_an_os_sandbox():
+    """Honest boundary: declared-role guard is logical, not a process sandbox."""
+    assert rg.SCHEMA == "aep-role-write-guard-v1"
+    assert bc.assert_independence({
+        "advisor_a": {"input_payload": {}, "source_hash": "a" * 64, "fence_token": 1},
+        "advisor_b": {"input_payload": {}, "source_hash": "a" * 64, "fence_token": 1},
+    })["isolation_level"] == "L2"
+
+
 def test_cli_envelopes_and_verify_hash(tmp_path):
     req = tmp_path / "req.txt"
     req.write_text("需求", encoding="utf-8")

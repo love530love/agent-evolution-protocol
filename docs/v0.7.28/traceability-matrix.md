@@ -28,9 +28,16 @@
 | TASK-011b | Google+ChatGPT | Leader 绕过 Executor | `LEADER_WRITE_REQUIRES_FENCE` | `role_write_guard.check_role_write` | `test_leader_cannot_bypass_executor_fence` |
 | TASK-012 | Google | 盲盒 + 分歧矩阵 + 记录模式 | `L2` / `state_lock` 落盘 | `blind_council` / `coord-blind-council` | `test_record_only_persistence_uses_existing_state_lock`, `test_cli_envelopes_and_verify_hash` |
 | TASK-013 | Google | manifest 棘轮与 CI | `in_sync=true` | `docs/coordination/skill-manifest.json` | `tests/test_skill_manifest.py` |
+| Google ① | Google 复核 | 匿名/旧称角色在单写者模式写操作 | `ROLE_READ_ONLY_VIOLATION` / `FENCE_REQUIRED_FOR_WRITE` | `role_write_guard.check_role_write` | `test_at01_undeclared_or_legacy_role_fails_closed_in_single_writer_mode` |
+| Google ② | Google 复核 | 只读角色调用 shell/执行类动作 | `ROLE_READ_ONLY_VIOLATION` | `is_write_like` + `PolicyExecutor` | `test_at02_read_only_role_blocks_shell_and_execution_actions` |
+| Google ③ | Google 复核 | Reviewer 读取 `coordination/` 治理路径 | `GOVERNANCE_PATH_FORBIDDEN` | `assert_allowed_read_path` | `test_google_g3_reviewer_path_whitelist_rejects_governance_dirs` |
+| Google ④ | Google 复核 | 锁外校验后落盘前 TOCTOU | 锁内复算 + 原子落盘 | `finalize_verdict` | `test_google_g4_finalize_verdict_rechecks_hash_inside_state_lock` |
+| AT06/AT07 | ChatGPT 复核 | 嵌套字段/引用含顾问或 leader 结论 | `REVIEWER_INPUT_LEAK` | `_scan_forbidden` / `build_reviewer_input` | `test_at06_at07_nested_reviewer_leak_detection` |
+| AT04 | ChatGPT 复核 | 无有效 fence 或 token=0 | `LEADER_WRITE_REQUIRES_FENCE` / `FENCE_REQUIRED_FOR_WRITE` | `role_write_guard` | `test_at04_cross_task_fence_rejected` |
 
 ## 已知边界（不夸大）
 
 - 隔离级别为 **L2（独立输入包、独立输出对象）**，不是 L3 独立进程/容器/只读文件系统沙盒；不得把 L1/L2 描述为系统级安全沙盒。
 - 不自动选择模型、不做动态权重、不计成本预算；`model_provider` 与 `independence_degraded` 仅作审计证据。
 - 实机多厂商 QoderCLI/Copilot 对抗性演练属于发布后 B 阶段验证范围，本版以确定性单测 + 现有 v0.7.27 实机底座覆盖，不把单测冒充为实机验收。
+- **进程级绕过（AT02/AT03/AT10）不在 L2 范围内**：声明式角色门禁无法阻止不遵守协议的进程直接 `open()` / `os.replace()` 或绕过 `state_lock` 改文件；`state_lock` 只协调遵守该锁协议的参与者。双方 AI 复核结论均为 `CONDITIONAL`，以上条件闭合后按只读评审层可用，不宣称 OS 级安全边界完全验收通过。

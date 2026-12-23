@@ -48,3 +48,22 @@
 7. `leader_summary` 独立保存，永不覆盖原始 submission；`original_submissions_preserved=true`（F10）。
 
 详见 `docs/v0.7.28/traceability-matrix.md`。
+
+## 5. 双方复核条件闭合（CONDITIONAL → 条件闭合）
+
+两位外部 AI 对本实现的复核均为 `CONDITIONAL`（非 BLOCK，亦未直接给 PASS）。按条件逐条闭合：
+
+| 来源 | 条件 | 闭合实现 | 测试 |
+|---|---|---|---|
+| Google ① | 匿名/未声明或旧称角色在单写者模式下必须 fail-closed | `check_role_write` 在 `single_writer_mode=true` 下对空/未知角色拒绝；任何写操作无有效 fence 一律拒绝（`LEADER_WRITE_REQUIRES_FENCE` / `FENCE_REQUIRED_FOR_WRITE`） | `test_at01_undeclared_or_legacy_role_fails_closed_in_single_writer_mode`, `test_at04_cross_task_fence_rejected` |
+| Google ② | shell/执行类动作同样拒绝 | `is_write_like` 对非白名单操作 fail-closed；`policy_executor` 在 `bash` 名称层先拒绝，且只读角色任何非读操作触发 `ROLE_READ_ONLY_VIOLATION` | `test_at02_read_only_role_blocks_shell_and_execution_actions` |
+| Google ③ | Reviewer 路径白名单拒绝 `coordination/` 治理目录 | `assert_allowed_read_path` 拒绝 `coordination` / `approvals` / `evolution` / `task_states` / `private_conversations` / `messages` / `presence` / `evidence` / `.aep` 与 `..` 穿越、越界路径 | `test_google_g3_reviewer_path_whitelist_rejects_governance_dirs` |
+| Google ④ | 二次 `artifact_hash` 在 `state_lock` 临界区内复算并原子落盘 | `finalize_verdict` 在 `with state_store.state_lock(root, domain="state")` 内复算当前哈希、调用 `final_verdict` 并 `write_record` | `test_google_g4_finalize_verdict_rechecks_hash_inside_state_lock` |
+| ChatGPT 2.1 | 显式白名单投影 + 递归泄漏检查 | `build_reviewer_input` 显式构造新对象；`_scan_forbidden` 递归扫描嵌套 dict/list/字符串中的禁用键与治理路径 | `test_at06_at07_nested_reviewer_leak_detection` |
+
+## 6. 仍须如实披露的边界（不冒充 OS 级沙盒）
+
+- **AT02/AT03/AT10 进程级绕过**：`role_write_guard` 是声明式逻辑门禁，依赖调用方经 `PolicyExecutor` / `safety_gate.evaluate_role_write` 传入真实角色身份；它**不能**阻止一个不遵守协议的进程直接 `open()` / `os.replace()` 写文件，也不能阻止外部进程绕过 `state_lock` 修改成品。`state_lock` 只协调遵守该锁协议的参与者。这属于 L2 逻辑隔离，不是 L3 系统级沙盒。
+- **AT04/AT05 身份真实性**：`fence_token` 校验基于受控端传入的 `ExecutionFenceContext`；若上层身份冒用或跨任务传递有效 fence，需由既有 ledger/fence 权威层拦截（v0.7.28 不新增身份认证机制）。
+- **数据来源可追溯**：递归键扫描与路径白名单降低泄漏风险，但不能替代对 Reviewer 全部输入字节级来源的独立审计；人工/上层复核仍必要。
+- 因此本版结论为 **条件闭合，按只读评审层可用**，不宣称「OS 级安全边界完全验收通过」。
