@@ -26,13 +26,22 @@ def archive_root(coord_root: Path) -> Path:
 
 def append_event(coord_root: Path, *, room: str, actor: str, source: str, kind: str,
                  text: str, session_id: str = "", cwd: str = "", raw_hook: dict | None = None,
-                 workspace_id: str | None = None) -> dict:
+                 workspace_id: str | None = None, event_id: str | None = None) -> dict:
     if workspace_id is not None:
         validate_workspace_id(workspace_id)
     root = archive_root(coord_root)
     events = root / "events"
     events.mkdir(parents=True, exist_ok=True)
-    event_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:12]
+    if event_id is not None:
+        if not SAFE_EVENT.fullmatch(event_id):
+            raise ValueError("invalid event_id")
+        existing = events / f"{event_id}.json"
+        if existing.is_file():
+            # Explicit event ids are idempotent: a retried commit reuses the
+            # already appended announcement instead of duplicating it.
+            return json.loads(existing.read_text(encoding="utf-8"))
+    else:
+        event_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex[:12]
     event = {
         "id": event_id, "recorded_at": datetime.now(timezone.utc).isoformat(),
         "room": room, "actor": actor, "source": source, "kind": kind,

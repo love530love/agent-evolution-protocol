@@ -9,10 +9,10 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**141**
-- 风险分布：read-only 30、mutating 95、irreversible 16
-- 用途已记录：**105** / 141（未记录 36，只允许减少）
-- 清单摘要：`sha256:729ed0af94a11d3a5cd081e236c223dee550567eb701cafb0432b411abf3e520`
+- 命令总数：**142**
+- 风险分布：read-only 30、mutating 96、irreversible 16
+- 用途已记录：**106** / 142（未记录 36，只允许减少）
+- 清单摘要：`sha256:f6728364c85d7d0a0d50a958fd9c17a47d15b995f854164ddb7cc39e538d8c72`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -83,6 +83,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-cockpit` | mutating | `—` | Serve a zero-dependency local cockpit on 127. |
 | `coord-codex-rollout` | mutating | `ACTION` | Read a Codex Desktop thread result from its local rollout, read-only. |
 | `coord-commander` | irreversible | `ACTION` | Queue directives, run the unattended loop, and prove every transition. |
+| `coord-convergence-override` | mutating | `--task --actor --reason --rule --before --after` | Record a human override ruling (actor/reason/rule/before/after) against a convergence round. |
 | `coord-delivery-audit` | read-only | `—` | Read-only evidence ladder for all locally recorded deliveries. |
 | `coord-delivery-readiness` | mutating | `--agent` | Read-only delivery preflight: can this agent receive a message right now? |
 | `coord-delivery-status` | read-only | `--to --id` | Report observed mailbox state; never infer model receipt from file presence. |

@@ -158,6 +158,23 @@ def _norm(value: object) -> str:
     return str(value or "").strip().upper()
 
 
+def _token_claims(value: object, targets: frozenset[str]) -> str:
+    """Return the forged status token claimed by ``value`` (or ``""``).
+
+    Exact matches and token-delimited spellings such as ``"status=VERIFIED"``
+    or ``"VERIFIED / HUMAN_EXCEPTION"`` are both detected.
+    """
+    norm = _norm(value)
+    if not norm:
+        return ""
+    if norm in targets:
+        return norm
+    for token in re.split(r"[^A-Z0-9_]+", norm):
+        if token and token in targets:
+            return token
+    return ""
+
+
 def _flag(value: object) -> bool:
     """Strict-ish boolean coercion: the string ``"false"`` is False.
 
@@ -713,17 +730,33 @@ def validate_override(override: Mapping[str, Any], *,
         raise OverrideRejected("override.timestamp is required",
                                reason_code="MISSING_TIMESTAMP")
 
-    after_norm = _norm(after)
-    if after_norm in _FORGED_VERIFICATION_TARGETS:
+    forged_verification = _token_claims(after, _FORGED_VERIFICATION_TARGETS)
+    if forged_verification:
         raise OverrideRejected(
             "override cannot forge machine verification status "
-            f"{after_norm}; record a HUMAN_EXCEPTION instead",
+            f"{forged_verification}; record a HUMAN_EXCEPTION instead",
             reason_code="OVERRIDE_CANNOT_FORGE_VERIFICATION")
-    if after_norm in _FORGED_CONVERGENCE_TARGETS:
+    forged_convergence = _token_claims(after, _FORGED_CONVERGENCE_TARGETS)
+    if forged_convergence:
         raise OverrideRejected(
             "override cannot forge the terminal convergence state "
-            f"{after_norm}; open a new round with --force-round instead",
+            f"{forged_convergence}; open a new round with --force-round instead",
             reason_code="OVERRIDE_CANNOT_FORGE_CONVERGENCE")
+    for field, value in (("rule", rule), ("before", before)):
+        forged_verification = _token_claims(value, _FORGED_VERIFICATION_TARGETS)
+        if forged_verification:
+            raise OverrideRejected(
+                "override cannot claim a machine verification status in "
+                f"{field} ({forged_verification}); record a HUMAN_EXCEPTION "
+                "instead",
+                reason_code="OVERRIDE_CANNOT_FORGE_VERIFICATION")
+        forged_convergence = _token_claims(value, _FORGED_CONVERGENCE_TARGETS)
+        if forged_convergence:
+            raise OverrideRejected(
+                "override cannot claim the terminal convergence state in "
+                f"{field} ({forged_convergence}); open a new round with "
+                "--force-round instead",
+                reason_code="OVERRIDE_CANNOT_FORGE_CONVERGENCE")
 
     flag = override.get("continue_auto_evolution", False)
     if not isinstance(flag, bool):

@@ -23,6 +23,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import copy
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,8 +35,9 @@ from uuid import uuid4
 
 from ..federation.locking import workspace_lock
 from . import (
-    conversation_journal, legion_ledger, liveness_sentinel, role_contract,
-    roles_scaffold, shared_feed, subagent_evidence,
+    agent_identity, convergence_gate, conversation_journal, legion_ledger,
+    liveness_sentinel, role_contract, roles_scaffold, shared_feed,
+    subagent_evidence,
 )
 from .foundation.errors import AEPError
 
@@ -45,8 +47,12 @@ STATE_SCHEMA = "aep-evolution-state-v1"
 ARCHIVE_SCHEMA = "aep-evolution-archive-v1"
 DESTRUCTION_SCHEMA = "aep-evolution-destruction-v1"
 EVIDENCE_GATE_SCHEMA = "aep-evidence-gate-v1"
+CONVERGENCE_GATE_SCHEMA = convergence_gate.SCHEMA_VERSION
+ROUND_RECORD_SCHEMA = "aep-convergence-round-v1"
+CHALLENGE_RESULT_SCHEMA = "aep-challenge-result-v1"
 CHALLENGE_ACTION = "CATFISH_CHALLENGE"
 DESTRUCTION_ACTION = "CREATIVE_DESTRUCTION"
+CONVERGENCE_GATE_ACTION = "CONVERGENCE_GATE"
 
 #: Evidence gate mode default for existing callers.  Opt-in ``enforced`` is
 #: selected explicitly via ``evidence_mode``/``mode`` or the evolution state
@@ -69,7 +75,19 @@ STATE_NAME = "state.json"
 LOCK_NAME = ".lock"
 ARCHIVE_DIR = "archive"
 DESTRUCTION_DIR = "destructions"
+AUDIT_DIR = "audit"
 MAX_PROCESSED = 500
+
+# Convergence round retention bounds (TASK-003B).  Overflow is appended to
+# ``evolution/audit/rounds.jsonl`` before being trimmed from state so the
+# audit chain is never silently dropped.
+MAX_ROUND_HISTORY = 100
+MAX_ROUND_OVERRIDES = 200
+MAX_ROUND_HISTORY_RECORDS = 100
+MAX_CHALLENGE_RESULTS = 2000
+MAX_ROUND_AUDIT = 1000
+MAX_STALE_ROUND_EVENTS = 500
+_CONVERGED_PHASES = frozenset({"done", "completed", "complete"})
 
 _AGENT = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _TASK = re.compile(r"^[A-Z0-9][A-Z0-9_-]{0,63}$")
@@ -784,7 +802,12 @@ def record_agent_result(root: str | os.PathLike, *, task_id: str, agent: str,
                         subagent_runs: list[dict] | None = None,
                         evidence_root: str | None = None,
                         evidence_mode: str | None = None,
-                        mode: str | None = None) -> dict:
+                        mode: str | None = None,
+                        challenge_id: str | None = None,
+                        round_id: str | None = None,
+                        run_id: str | None = None,
+                        attempt_id: str | None = None,
+                        challenge_blocking: bool | None = None) -> dict:
     """Append a structured ``agent_result`` journal event for the loop.
 
     ``verified=True`` claims a verified result; the evidence gate decides
@@ -850,6 +873,20 @@ def record_agent_result(root: str | os.PathLike, *, task_id: str, agent: str,
         hook["subagent_runs"] = _json_safe(subagent_runs)
     if evidence_root is not None or evidence_ref is not None or subagent_runs is not None:
         hook["evidence_root"] = gate.get("evidence_root")
+    # TASK-003B association fields: a challenge response names the challenge
+    # it answers (plus optional round/run/attempt identity).  These are only
+    # correlation hints; projection still re-validates the persisted challenge
+    # definition, the current round and the evidence gate.
+    if challenge_id is not None:
+        hook["challenge_id"] = str(challenge_id).strip()
+    if round_id is not None:
+        hook["round_id"] = str(round_id).strip()
+    if run_id is not None:
+        hook["run_id"] = str(run_id).strip()
+    if attempt_id is not None:
+        hook["attempt_id"] = str(attempt_id).strip()
+    if challenge_blocking is not None:
+        hook["challenge_blocking"] = bool(challenge_blocking)
     text = str(summary or "").strip() or (
         f"[agent-result] task={task} agent={who} outcome={verdict}")
     return conversation_journal.append_event(
@@ -1068,6 +1105,25 @@ def evaluate(root: str | os.PathLike, *, threshold: int = DEFAULT_FAILURE_THRESH
                                    mode=effective_mode)
         pending.append({"event_id": event.get("id"), "task": task, "agent": who,
                         "outcome": outcome, "verified": verified})
+        hook = _event_hook(event)
+        rounds = state.get("rounds")
+        round_record = rounds.get(task) if isinstance(rounds, dict) else None
+        if hook.get("round_id") or hook.get("challenge_id"):
+            effective_round = round_record if isinstance(round_record, dict) else {
+                "task_id": task,
+                "round_id": convergence_gate.next_round_id(
+                    task, _existing_round_ids(state, task)),
+            }
+            stale_reason, _stale_round = _stale_round_reason(
+                base, state, effective_round, hook)
+            if stale_reason:
+                actions.append({
+                    "type": CONVERGENCE_GATE_ACTION, "task": task,
+                    "round_id": effective_round.get("round_id"),
+                    "status": "STALE_ROUND_EVENT",
+                    "reason_code": stale_reason,
+                })
+                continue
         if outcome == "failed":
             row["consecutive_failures"] = int(row.get("consecutive_failures") or 0) + 1
             if row["consecutive_failures"] >= int(threshold):
@@ -1083,12 +1139,36 @@ def evaluate(root: str | os.PathLike, *, threshold: int = DEFAULT_FAILURE_THRESH
                 row["consecutive_failures"] = 0
         elif outcome == "verified" and verified:
             row["consecutive_failures"] = 0
-            target = _pick_catfish(base, exclude=[who] if who else [], override=catfish_pool)
-            actions.append({
-                "type": CHALLENGE_ACTION, "task": task, "source_agent": who,
-                "target": target or None,
-                "status": "DRY_RUN" if target else "NO_CATFISH_CANDIDATE",
-            })
+            blocked_reason = ""
+            if isinstance(round_record, dict):
+                if str(round_record.get("status") or "").upper() \
+                        == convergence_gate.CONVERGED_DONE:
+                    blocked_reason = "ROUND_ALREADY_CONVERGED"
+                elif round_record.get("auto_evolution") is False:
+                    blocked_reason = "AUTO_EVOLUTION_DISABLED"
+                else:
+                    verdict = convergence_gate.evaluate_convergence(
+                        _convergence_snapshot(base, state, task, round_record))
+                    if verdict.get("status") == convergence_gate.CONVERGED_DONE:
+                        blocked_reason = "ROUND_ALREADY_CONVERGED"
+                    elif verdict.get("auto_evolution") is False:
+                        blocked_reason = str(
+                            verdict.get("reason_code") or "AUTO_EVOLUTION_DISABLED")
+            if blocked_reason:
+                actions.append({
+                    "type": CONVERGENCE_GATE_ACTION, "task": task,
+                    "round_id": (round_record or {}).get("round_id"),
+                    "status": "DERIVATION_BLOCKED",
+                    "reason_code": blocked_reason,
+                })
+            else:
+                target = _pick_catfish(base, exclude=[who] if who else [],
+                                       override=catfish_pool)
+                actions.append({
+                    "type": CHALLENGE_ACTION, "task": task, "source_agent": who,
+                    "target": target or None,
+                    "status": "DRY_RUN" if target else "NO_CATFISH_CANDIDATE",
+                })
     return {
         "schema": EVAL_SCHEMA,
         "at": _moment(now),
@@ -1250,8 +1330,712 @@ def _trigger_destruction(root: Path, task: str, task_state: dict, failures: list
     return action
 
 
+# --------------------------------------------------------------------------- #
+# convergence rounds + challenge_result projection (TASK-003B)
+# --------------------------------------------------------------------------- #
+def _flag(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value) if value is not None else False
+
+
+def _audit_path(base: Path) -> Path:
+    return _evolution_root(base) / AUDIT_DIR / "rounds.jsonl"
+
+
+def _archive_records(base: Path, kind: str, records: list) -> None:
+    """Append trimmed audit records to the append-only audit archive."""
+    if not records:
+        return
+    path = _audit_path(base)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(
+                {"kind": kind, "archived_at": _moment(),
+                 "record": _json_safe(record)},
+                ensure_ascii=False) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _flush_archives(base: Path, archives: list[tuple[str, list]]) -> None:
+    """Append trimmed audit records for a round-state commit."""
+    for kind, records in archives:
+        _archive_records(base, kind, records)
+
+
+def _archive_checkpoint(base: Path) -> tuple[bool, int]:
+    path = _audit_path(base)
+    try:
+        return True, path.stat().st_size
+    except OSError:
+        return False, 0
+
+
+def _restore_archive(base: Path, checkpoint: tuple[bool, int]) -> None:
+    """Best-effort rollback of the audit archive to ``checkpoint``."""
+    existed, size = checkpoint
+    path = _audit_path(base)
+    try:
+        if not existed:
+            if path.exists():
+                path.unlink()
+            return
+        if path.exists():
+            with path.open("r+b") as handle:
+                handle.truncate(size)
+                handle.flush()
+                os.fsync(handle.fileno())
+    except OSError:
+        pass
+
+
+def _challenge_feed_event_id(challenge_id: str) -> str:
+    """Deterministic feed event id derived from a challenge id (idempotent)."""
+    text = str(challenge_id or "").strip()
+    if not text:
+        return ""
+    prefix = text.rsplit("-", 1)[0]
+    suffix = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+    candidate = f"{prefix}-{suffix}"
+    if conversation_journal.SAFE_EVENT.fullmatch(candidate):
+        return candidate
+    return ""
+
+
+def _commit_round_state(base: Path, state: dict,
+                        archives: list[tuple[str, list]], moment: str,
+                        pending_writes: list[dict]) -> None:
+    """Commit round state together with archive rows, challenge files and feed.
+
+    Archive rows, challenge files and their deterministic feed announcements
+    are written before ``save_state`` and rolled back if the commit fails, so
+    a failed transaction leaves no orphan files or duplicate archive rows.
+    """
+    state["updated_at"] = moment
+    checkpoint = _archive_checkpoint(base)
+    created_files: list[Path] = []
+    try:
+        _flush_archives(base, archives)
+        for item in pending_writes:
+            challenge_path = (base / "legion" / "challenges"
+                              / f"{item['payload']['id']}.json")
+            challenge_existed = challenge_path.exists()
+            legion_ledger.write_challenge(base, item["payload"])
+            if not challenge_existed:
+                created_files.append(challenge_path)
+            feed_id = str(item.get("feed_event_id") or "")
+            feed_path = (conversation_journal.archive_root(base) / "events"
+                         / f"{feed_id}.json") if feed_id else None
+            feed_existed = bool(feed_path is not None and feed_path.exists())
+            feed_event = conversation_journal.append_event(
+                base, room=shared_feed.SHARED_ROOM, actor="system",
+                source="system", kind="message", text=item["text"],
+                raw_hook=item["raw_hook"], event_id=feed_id or None)
+            if feed_path is not None and not feed_existed:
+                created_files.append(feed_path)
+            action = item.get("action")
+            if isinstance(action, dict):
+                action["feed_event_id"] = feed_event["id"]
+        save_state(base, state)
+    except BaseException:
+        _restore_archive(base, checkpoint)
+        for path in reversed(created_files):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _existing_round_ids(state: Mapping, task: str) -> list[str]:
+    ids: list[str] = []
+
+    def add(value: object) -> None:
+        text = str(value or "").strip()
+        if text and text not in ids:
+            ids.append(text)
+
+    rounds = state.get("rounds")
+    record = rounds.get(task) if isinstance(rounds, Mapping) else None
+    if isinstance(record, Mapping):
+        add(record.get("round_id"))
+        for item in record.get("history") or []:
+            add(item)
+    history_map = state.get("round_history")
+    if isinstance(history_map, Mapping):
+        for old in history_map.get(task) or []:
+            if isinstance(old, Mapping):
+                add(old.get("round_id"))
+                for item in old.get("history") or []:
+                    add(item)
+    challenge_rounds = state.get("challenge_rounds")
+    if isinstance(challenge_rounds, Mapping):
+        for entry in challenge_rounds.values():
+            if isinstance(entry, Mapping) and entry.get("task_id") == task:
+                add(entry.get("round_id"))
+    return ids
+
+
+def _ensure_round(state: dict, task: str, moment: str) -> dict:
+    """Lazily create ``rounds[task]``; never overwrites an existing round."""
+    rounds = state.get("rounds")
+    if not isinstance(rounds, dict):
+        rounds = {}
+        state["rounds"] = rounds
+    record = rounds.get(task)
+    if not isinstance(record, dict) or not str(record.get("round_id") or "").strip():
+        existing = _existing_round_ids(state, task)
+        record = {
+            "schema": ROUND_RECORD_SCHEMA,
+            "task_id": task,
+            "round_id": convergence_gate.next_round_id(task, existing),
+            "status": "OPEN",
+            "history": [],
+            "overrides": [],
+            "auto_evolution": True,
+            "challenge_ids": [],
+            "created_at": moment,
+            "updated_at": moment,
+        }
+        rounds[task] = record
+        return record
+    record.setdefault("schema", ROUND_RECORD_SCHEMA)
+    record.setdefault("task_id", task)
+    if not isinstance(record.get("history"), list):
+        record["history"] = []
+    if not isinstance(record.get("overrides"), list):
+        record["overrides"] = []
+    if not isinstance(record.get("challenge_ids"), list):
+        record["challenge_ids"] = []
+    record.setdefault("auto_evolution", True)
+    record.setdefault("created_at", moment)
+    record.setdefault("updated_at", moment)
+    return record
+
+
+def _append_round_audit(state: dict, entry: dict) -> None:
+    audit = state.get("round_audit")
+    if not isinstance(audit, list):
+        audit = []
+        state["round_audit"] = audit
+    audit.append(entry)
+
+
+def _record_stale_event(state: dict, *, task: str, event_id: str,
+                        event_round: str, current_round: str,
+                        challenge_id: str, reason_code: str,
+                        moment: str) -> None:
+    stale = state.get("stale_round_events")
+    if not isinstance(stale, list):
+        stale = []
+        state["stale_round_events"] = stale
+    entry = {
+        "event_id": event_id,
+        "task_id": task,
+        "round_id": event_round or None,
+        "current_round_id": current_round or None,
+        "challenge_id": challenge_id or None,
+        "reason_code": reason_code,
+        "at": moment,
+    }
+    stale.append(entry)
+    _append_round_audit(state, {"kind": "stale_round_event", **entry})
+
+
+_CHALLENGE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+
+
+def _read_challenge(base: Path, challenge_id: str) -> dict | None:
+    if not challenge_id or not _CHALLENGE_ID.fullmatch(challenge_id):
+        return None
+    data = _read_json(base / "legion" / "challenges" / f"{challenge_id}.json")
+    return data if isinstance(data, dict) else None
+
+
+def _challenge_round_for(base: Path, state: Mapping, challenge_id: str,
+                         payload: Mapping | None = None) -> str:
+    # The loop's own issue registry is authoritative; the challenge file is
+    # only a fallback for diagnostics (a tampered file must not move a
+    # challenge into another round).
+    mapping = state.get("challenge_rounds")
+    entry = mapping.get(challenge_id) if isinstance(mapping, Mapping) else None
+    if isinstance(entry, Mapping):
+        raw = str(entry.get("round_id") or "").strip()
+        if raw:
+            return raw
+    if isinstance(payload, Mapping):
+        raw = str(payload.get("round_id") or "").strip()
+        if raw:
+            return raw
+    if payload is None:
+        loaded = _read_challenge(base, challenge_id)
+        if isinstance(loaded, Mapping):
+            return str(loaded.get("round_id") or "").strip()
+    return ""
+
+
+def _effective_identity(root: Path, name: str) -> bool:
+    """True only for a well-formed agent identity known to the collaboration.
+
+    Identities are exact values (no prefix/alias matching, see
+    :mod:`agent_identity`).  When a roles scaffold exists, a name must be
+    listed there (roles/agents/pools); the legacy bridge roster is only a
+    fallback for roots without any scaffold, so unknown legacy names cannot
+    be used to fake an independent third party.
+    """
+    if not name or not _AGENT.fullmatch(name):
+        return False
+    if not roles_scaffold.roles_path(root).is_file():
+        # No scaffold at all: the legacy bridge roster remains the fallback.
+        return name in agent_identity.LEGACY_BRIDGE_AGENTS
+    roles = roles_scaffold.read_roles(root)
+    known: set[str] = set()
+    for key in ("roles", "agents"):
+        mapping = roles.get(key)
+        if isinstance(mapping, Mapping):
+            known.update(str(item).strip().lower() for item in mapping)
+    for pool in (roles.get("pools") or {}).values():
+        if isinstance(pool, list):
+            known.update(str(item).strip().lower() for item in pool
+                         if str(item).strip())
+    # A scaffold exists (even if empty or malformed): fail closed instead of
+    # falling back to legacy roster names such as ``autoclaw``.
+    return name in known
+
+
+def _event_run_attempt(hook: Mapping) -> tuple[str, str]:
+    run_id = str(hook.get("run_id") or "").strip()
+    attempt_id = str(hook.get("attempt_id") or "").strip()
+    ref = hook.get("evidence_ref")
+    if isinstance(ref, Mapping):
+        if not run_id:
+            run_id = str(ref.get("run_id") or "").strip()
+            if not run_id:
+                roles = ref.get("roles")
+                if isinstance(roles, Mapping):
+                    impl = roles.get("implementer")
+                    if isinstance(impl, Mapping):
+                        run_id = str(impl.get("run_id") or "").strip()
+                    elif isinstance(impl, str):
+                        run_id = impl.strip()
+                if not run_id:
+                    primary = ref.get("primary")
+                    if isinstance(primary, Mapping):
+                        run_id = str(primary.get("run_id") or "").strip()
+        if not attempt_id:
+            attempt_id = str(ref.get("attempt_id") or "").strip()
+    return run_id, attempt_id
+
+
+def _project_challenge_result(base: Path, state: dict, *, event: dict,
+                              event_id: str, task: str, who: str,
+                              hook: Mapping, gate_record: Mapping,
+                              moment: str) -> tuple[dict | None, bool]:
+    """Project an explicit persisted ``challenge_result`` (VERIFIED).
+
+    Authoritative chain (ChatGPT TASK-003B ruling): a validated agent_result
+    event carrying ``challenge_id`` -> TASK-002 Evidence Gate VALID (already
+    persisted in ``state["evidence_gates"][event_id]`` in this same
+    transaction) -> challenge file / task / round / identity / heterogeneity
+    validation -> one persisted record keyed by ``challenge_id``.
+
+    Returns ``(record, stale)`` where ``stale`` is True only when the
+    challenge belongs to an older round (audit-only stale event recorded);
+    the caller must then stop convergence evaluation and derivation.
+
+    Rejections and duplicates are audit-only and never touch the current
+    round's convergence inputs.
+    """
+    challenge_id = str(hook.get("challenge_id") or "").strip()
+    if not challenge_id:
+        return None, False
+    audit = {
+        "kind": "challenge_result",
+        "challenge_id": challenge_id,
+        "task_id": task,
+        "event_id": event_id,
+        "at": moment,
+    }
+
+    def reject(reason_code: str, **extra) -> None:
+        _append_round_audit(state, {**audit, "status": "REJECTED",
+                                    "reason_code": reason_code, **extra})
+
+    persisted = (state.get("evidence_gates") or {}).get(event_id)
+    gate = persisted if isinstance(persisted, Mapping) else gate_record
+    if not (isinstance(gate, Mapping)
+            and str(gate.get("status") or "").upper() == "VALID"
+            and convergence_gate.evidence_gate_trusted(gate)):
+        reject("EVIDENCE_GATE_NOT_VALID",
+               evidence_status=str((gate or {}).get("status") or "UNKNOWN"))
+        return None, False
+
+    payload = _read_challenge(base, challenge_id)
+    if payload is None:
+        reject("CHALLENGE_NOT_FOUND")
+        return None, False
+    registry = state.get("challenge_rounds")
+    entry = registry.get(challenge_id) if isinstance(registry, Mapping) else None
+    if not isinstance(entry, Mapping):
+        # Only challenges issued by this loop (recorded in the same
+        # transaction as the challenge file) may become VERIFIED results;
+        # a hand-written or orphan challenge file is rejected.
+        reject("CHALLENGE_NOT_ISSUED_BY_LOOP")
+        return None, False
+    if str(payload.get("kind") or "catfish_challenge") != "catfish_challenge":
+        reject("INVALID_CHALLENGE")
+        return None, False
+    entry_task = str(entry.get("task_id") or "").strip().upper()
+    entry_round = str(entry.get("round_id") or "").strip()
+    entry_challenger = str(entry.get("challenger") or "").strip().lower()
+    challenge_task = str(payload.get("task") or "").strip().upper()
+    if challenge_task != task or entry_task != task:
+        reject("CHALLENGE_TASK_MISMATCH", challenge_task=challenge_task or None)
+        return None, False
+
+    round_record = _ensure_round(state, task, moment)
+    current_round = str(round_record.get("round_id") or "").strip()
+    if not entry_round:
+        reject("CHALLENGE_ROUND_UNKNOWN")
+        return None, False
+    file_round = str(payload.get("round_id") or "").strip()
+    if file_round and file_round != entry_round:
+        reject("CHALLENGE_DEFINITION_MISMATCH",
+               registry_round_id=entry_round, challenge_round_id=file_round)
+        return None, False
+    challenge_round = entry_round
+    if challenge_round != current_round:
+        # Late response for an older round: old-round audit history only,
+        # never a current-round convergence input.
+        _record_stale_event(state, task=task, event_id=event_id,
+                            event_round=challenge_round,
+                            current_round=current_round,
+                            challenge_id=challenge_id,
+                            reason_code="CHALLENGE_ROUND_MISMATCH",
+                            moment=moment)
+        return None, True
+
+    challenger = str(payload.get("target") or "").strip().lower()
+    if entry_challenger and challenger != entry_challenger:
+        reject("CHALLENGE_DEFINITION_MISMATCH",
+               registry_challenger=entry_challenger, challenge_target=challenger)
+        return None, False
+    actor = str(event.get("actor") or "").strip().lower()
+    responder = str(who or "").strip().lower()
+    if actor and responder and actor != responder:
+        reject("RESPONDER_IDENTITY_MISMATCH",
+               event_actor=actor, hook_agent=responder)
+        return None, False
+    if not _effective_identity(base, challenger):
+        reject("CHALLENGER_NOT_VALID", challenger=challenger or None)
+        return None, False
+    if not _effective_identity(base, responder):
+        reject("INVALID_RESPONDER", responder=responder or None)
+        return None, False
+    if agent_identity.is_same(challenger, responder):
+        reject("CHALLENGE_NOT_HETEROGENEOUS",
+               challenger=challenger, responder=responder)
+        return None, False
+
+    results = state.get("challenge_results")
+    if not isinstance(results, dict):
+        results = {}
+        state["challenge_results"] = results
+    existing = results.get(challenge_id)
+    if isinstance(existing, Mapping):
+        _append_round_audit(state, {**audit, "status": "DUPLICATE",
+                                    "reason_code": "DUPLICATE_CHALLENGE_RESULT",
+                                    "verified_at": existing.get("verified_at")})
+        return dict(existing), False
+
+    run_id, attempt_id = _event_run_attempt(hook)
+    blocking = (_flag(hook.get("challenge_blocking"))
+                or _flag(payload.get("blocking")))
+    record = {
+        "schema": CHALLENGE_RESULT_SCHEMA,
+        "challenge_id": challenge_id,
+        "task_id": task,
+        "round_id": challenge_round,
+        "challenger": challenger,
+        "responder": responder,
+        "event_id": event_id,
+        "run_id": run_id,
+        "attempt_id": attempt_id,
+        "evidence_gate": "VALID",
+        "evidence_status": str(gate.get("status") or "VALID").upper(),
+        "manifest_sha256": gate.get("manifest_sha256"),
+        "heterogeneous": True,
+        "blocking": bool(blocking),
+        "status": convergence_gate.CHALLENGE_VERIFIED,
+        "audit_tag": gate.get("audit_tag"),
+        "legacy_exempt": False,
+        "verified_at": moment,
+    }
+    results[challenge_id] = record
+    _append_round_audit(state, {**audit, "status": "PROJECTED",
+                                "reason_code": "CHALLENGE_VERIFIED",
+                                "round_id": challenge_round,
+                                "challenger": challenger,
+                                "responder": responder})
+    return record, False
+
+
+def _round_challenge_results(state: Mapping, task: str,
+                             round_id: str) -> list[dict]:
+    results = state.get("challenge_results")
+    if not isinstance(results, Mapping):
+        return []
+    rows = [dict(record) for record in results.values()
+            if isinstance(record, Mapping)
+            and str(record.get("task_id") or "") == task
+            and str(record.get("round_id") or "") == round_id]
+    rows.sort(key=lambda item: (str(item.get("verified_at") or ""),
+                                str(item.get("challenge_id") or "")))
+    return rows
+
+
+def _challenge_snapshot(records: list[dict]) -> dict | None:
+    """Aggregate the round's challenge_result set for the convergence gate.
+
+    Convergence consumes the whole current-round set (deduplicated by
+    ``challenge_id`` key); any blocking verified result blocks convergence.
+    """
+    valid = [row for row in records
+             if str(row.get("status") or "").upper()
+             == convergence_gate.CHALLENGE_VERIFIED
+             and str(row.get("evidence_gate") or "").upper() == "VALID"
+             and not _flag(row.get("legacy_exempt"))
+             and str(row.get("audit_tag") or "") != LEGACY_AUDIT_TAG]
+    if not valid:
+        return None
+    blocking = [row for row in valid if _flag(row.get("blocking"))]
+    if blocking:
+        chosen = blocking[-1]
+    else:
+        eligible = [row for row in valid if _flag(row.get("heterogeneous"))]
+        chosen = eligible[-1] if eligible else valid[-1]
+    return {
+        "challenge_id": chosen.get("challenge_id"),
+        "round_id": chosen.get("round_id"),
+        "status": chosen.get("status"),
+        "heterogeneous": bool(_flag(chosen.get("heterogeneous"))),
+        "blocking": bool(_flag(chosen.get("blocking"))),
+        "audit_tag": chosen.get("audit_tag"),
+        "legacy_exempt": bool(_flag(chosen.get("legacy_exempt"))),
+        "verified_at": chosen.get("verified_at"),
+    }
+
+
+def _convergence_snapshot(base: Path, state: Mapping, task: str,
+                          round_record: Mapping) -> dict:
+    task_state = _read_task_state(base, task)
+    phase = str(task_state.get("phase") or "").strip().lower()
+    target_met = (task_state.get("target_met") is True
+                  or phase in _CONVERGED_PHASES)
+    blockers: list[str] = []
+    raw_blockers = task_state.get("blockers")
+    if isinstance(raw_blockers, list):
+        blockers.extend(str(item).strip() for item in raw_blockers
+                        if str(item).strip())
+    blocked_reason = str(task_state.get("blocked_reason") or "").strip()
+    if blocked_reason:
+        blockers.append(blocked_reason)
+    round_id = str(round_record.get("round_id") or "").strip()
+    records = _round_challenge_results(state, task, round_id)
+    return {
+        "task_id": task,
+        "round_id": round_id,
+        "status": round_record.get("status"),
+        "target_met": bool(target_met),
+        "latest_challenge": _challenge_snapshot(records),
+        "blockers": blockers,
+        "independence_violation": task_state.get("independence_violation") is True,
+    }
+
+
+def _evaluate_round(base: Path, state: dict, task: str, round_record: dict,
+                    moment: str, *, apply: bool) -> tuple[dict | None, dict]:
+    """Evaluate convergence inside the transaction; action only on transition."""
+    snapshot = _convergence_snapshot(base, state, task, round_record)
+    result = convergence_gate.evaluate_convergence(snapshot)
+    round_id = str(round_record.get("round_id") or "").strip()
+    status = str(round_record.get("status") or "OPEN").upper()
+    if result["status"] == convergence_gate.CONVERGED_DONE:
+        if status == convergence_gate.CONVERGED_DONE:
+            return None, result  # sticky: already converged, late events never reopen
+        round_record["status"] = convergence_gate.CONVERGED_DONE
+        round_record["auto_evolution"] = False
+        round_record["converged_at"] = moment
+        round_record["convergence_reason"] = result["reason_code"]
+        round_record["updated_at"] = moment
+        _append_round_audit(state, {
+            "kind": "convergence_transition",
+            "task_id": task,
+            "round_id": round_id,
+            "from": status,
+            "to": convergence_gate.CONVERGED_DONE,
+            "reason_code": result["reason_code"],
+            "at": moment,
+        })
+        return {
+            "type": CONVERGENCE_GATE_ACTION,
+            "task": task,
+            "round_id": round_id,
+            "status": convergence_gate.CONVERGED_DONE,
+            "reason_code": result["reason_code"],
+            "convergence": result,
+            "applied": bool(apply),
+        }, result
+    if result["status"] == convergence_gate.NEEDS_CHALLENGE:
+        if status != convergence_gate.NEEDS_CHALLENGE:
+            round_record["status"] = convergence_gate.NEEDS_CHALLENGE
+            round_record["updated_at"] = moment
+        round_record["last_convergence_reason"] = result["reason_code"]
+    return None, result
+
+
+def _stale_round_reason(base: Path, state: Mapping, round_record: Mapping,
+                        hook: Mapping) -> tuple[str, str]:
+    current = str(round_record.get("round_id") or "").strip()
+    event_round = str(hook.get("round_id") or "").strip()
+    challenge_id = str(hook.get("challenge_id") or "").strip()
+    if challenge_id:
+        # Only the loop's own issue registry decides round staleness; an
+        # unregistered / tampered challenge is rejected by projection instead.
+        registry = state.get("challenge_rounds")
+        entry = registry.get(challenge_id) if isinstance(registry, Mapping) else None
+        if isinstance(entry, Mapping):
+            entry_task = str(entry.get("task_id") or "").strip().upper()
+            round_task = str(round_record.get("task_id") or "").strip().upper()
+            if not (entry_task and round_task and entry_task != round_task):
+                challenge_round = str(entry.get("round_id") or "").strip()
+                if challenge_round and current and challenge_round != current:
+                    # Even when the event claims the current round id, a
+                    # challenge issued for an older round is stale.
+                    return "STALE_ROUND_EVENT", challenge_round
+    if event_round and current and event_round != current:
+        return "STALE_ROUND_EVENT", event_round
+    return "", ""
+
+
+def _derivation_decision(round_record: Mapping, event: Mapping,
+                         gate_record: Mapping, hook: Mapping) -> dict:
+    event_round = str(hook.get("round_id") or "").strip()
+    trusted_gate = (gate_record
+                    if convergence_gate.evidence_gate_trusted(gate_record)
+                    else None)
+    return convergence_gate.should_derive_challenge(
+        round_record,
+        {"round_id": event_round or None,
+         "verified": True,
+         "evidence_gate": trusted_gate,
+         # TASK-002 compat boundary: legacy compat events may still derive a
+         # challenge (existing behaviour), but can never become a VERIFIED
+         # challenge_result or satisfy convergence (projection enforces it).
+         "legacy_unverified": False},
+        current_round_id=str(round_record.get("round_id") or ""),
+    )
+
+
+def _bound_round_state(state: dict) -> list[tuple[str, list]]:
+    """Apply retention bounds and return overflow for post-commit archiving."""
+    archives: list[tuple[str, list]] = []
+
+    def bound(items: object, limit: int, kind: str) -> list:
+        if not isinstance(items, list):
+            return []
+        limit = max(1, int(limit))
+        if len(items) <= limit:
+            return list(items)
+        overflow = items[: len(items) - limit]
+        kept = items[len(items) - limit:]
+        if overflow:
+            archives.append((kind, overflow))
+        return list(kept)
+
+    rounds = state.get("rounds")
+    current_rounds: set[tuple[str, str]] = set()
+    if isinstance(rounds, dict):
+        for task, record in rounds.items():
+            if not isinstance(record, dict):
+                continue
+            if record.get("round_id"):
+                current_rounds.add((str(task), str(record["round_id"])))
+            record["history"] = bound(
+                record.get("history"), MAX_ROUND_HISTORY, "round_history")
+            record["overrides"] = bound(
+                record.get("overrides"), MAX_ROUND_OVERRIDES, "round_overrides")
+            record["challenge_ids"] = bound(
+                record.get("challenge_ids"), MAX_CHALLENGE_RESULTS,
+                "round_challenge_ids")
+    history_map = state.get("round_history")
+    if isinstance(history_map, dict):
+        for task, rows in list(history_map.items()):
+            if isinstance(rows, list):
+                history_map[task] = bound(
+                    rows, MAX_ROUND_HISTORY_RECORDS, "round_history_records")
+    results = state.get("challenge_results")
+    if isinstance(results, dict) and len(results) > MAX_CHALLENGE_RESULTS:
+        # Current-round and blocking results are never evicted: dropping a
+        # blocking result could otherwise flip a blocked round to converged.
+        protected = {
+            key for key, record in results.items()
+            if isinstance(record, Mapping) and (
+                (str(record.get("task_id") or ""),
+                 str(record.get("round_id") or "")) in current_rounds
+                or _flag(record.get("blocking")))
+        }
+        removable = sorted(
+            (key for key in results if key not in protected),
+            key=lambda key: (
+                str((results[key] or {}).get("verified_at") or "")
+                if isinstance(results[key], Mapping) else "",
+                str(key),
+            ),
+        )
+        overflow_count = max(0, len(results) - MAX_CHALLENGE_RESULTS)
+        overflow_keys = removable[:overflow_count]
+        overflow = [results.pop(key) for key in overflow_keys]
+        if overflow:
+            archives.append(("challenge_results", overflow))
+    registry = state.get("challenge_rounds")
+    if isinstance(registry, dict) and len(registry) > MAX_CHALLENGE_RESULTS:
+        protected_ids = {
+            cid for cid, entry in registry.items()
+            if isinstance(entry, Mapping) and (
+                (str(entry.get("task_id") or ""),
+                 str(entry.get("round_id") or "")) in current_rounds)
+        }
+        removable = sorted(
+            (cid for cid in registry if cid not in protected_ids),
+            key=lambda cid: (
+                str((registry[cid] or {}).get("created_at") or "")
+                if isinstance(registry[cid], Mapping) else "",
+                str(cid),
+            ),
+        )
+        overflow_count = max(0, len(registry) - MAX_CHALLENGE_RESULTS)
+        overflow = [registry.pop(cid) for cid in removable[:overflow_count]]
+        if overflow:
+            archives.append(("challenge_rounds", overflow))
+    for key, limit, kind in (("round_audit", MAX_ROUND_AUDIT, "round_audit"),
+                             ("stale_round_events", MAX_STALE_ROUND_EVENTS,
+                              "stale_round_events")):
+        if isinstance(state.get(key), list):
+            state[key] = bound(state[key], limit, kind)
+    return archives
+
+
 def _issue_challenge(root: Path, task: str, event: dict, *, apply: bool, moment: str,
-                     catfish_pool, exclude: Iterable[str] = ()) -> dict:
+                     catfish_pool, exclude: Iterable[str] = (),
+                     round_id: str = "", state: dict | None = None,
+                     pending: list | None = None) -> dict:
     source_agent = _event_agent(event)
     hook = _event_hook(event)
     evidence = [str(item) for item in (hook.get("evidence") or []) if str(item).strip()]
@@ -1266,8 +2050,8 @@ def _issue_challenge(root: Path, task: str, event: dict, *, apply: bool, moment:
     }
     if not apply or not target:
         return action
-    payload = legion_ledger.challenge(
-        root, agent=target,
+    payload = legion_ledger.build_challenge(
+        agent=target,
         reason=f"verified result on {task} needs an independent falsification attempt",
         alternative="an alternative explanation or a cheaper counter-example",
         predicted_signature=f"task={task} result is reproducible from its evidence",
@@ -1275,31 +2059,65 @@ def _issue_challenge(root: Path, task: str, event: dict, *, apply: bool, moment:
         stop_condition="the catfish answers with a cheap experiment or counter-evidence",
         evidence=evidence or [f"agent_result:{event.get('id')}"],
         task=task,
+        round_id=round_id,
     )
+    if state is not None and round_id:
+        challenge_rounds = state.get("challenge_rounds")
+        if not isinstance(challenge_rounds, dict):
+            challenge_rounds = {}
+            state["challenge_rounds"] = challenge_rounds
+        challenge_rounds[payload["id"]] = {
+            "challenge_id": payload["id"],
+            "task_id": task,
+            "round_id": round_id,
+            "challenger": target,
+            "event_id": event.get("id"),
+            "created_at": moment,
+        }
     text = (
         f"[CATFISH_CHALLENGE] task={task} source_agent={source_agent or '-'} "
         f"target={target} challenge_id={payload['id']} "
         f"cheapest_test={payload['cheapest_test']}"
     )
-    feed_event = conversation_journal.append_event(
-        root, room=shared_feed.SHARED_ROOM, actor="system", source="system",
-        kind="message", text=text,
-        raw_hook={"origin": "evolution-loop", "type": CHALLENGE_ACTION,
-                  "challenge_id": payload["id"], "task": task,
-                  "source_agent": source_agent, "target": target,
-                  "source_event": event.get("id"),
-                  # A falsification challenge is a high-difficulty dispatch:
-                  # the receiver should fan out subagents inside its own
-                  # session (implementer / verifier / self_critic) and submit
-                  # only the converged counter-evidence to the shared bus.
-                  "subagent_fanout": role_contract.subagent_fanout_spec(True)},
-    )
+    feed_hook = {
+        "origin": "evolution-loop", "type": CHALLENGE_ACTION,
+        "challenge_id": payload["id"], "task": task,
+        "source_agent": source_agent, "target": target,
+        "source_event": event.get("id"),
+        # A falsification challenge is a high-difficulty dispatch:
+        # the receiver should fan out subagents inside its own
+        # session (implementer / verifier / self_critic) and submit
+        # only the converged counter-evidence to the shared bus.
+        "subagent_fanout": role_contract.subagent_fanout_spec(True),
+    }
+    feed_id = _challenge_feed_event_id(payload["id"])
     action.update({
         "challenge_id": payload["id"],
         "challenge_file": f"legion/challenges/{payload['id']}.json",
-        "feed_event_id": feed_event["id"],
     })
+    if feed_id:
+        action["feed_event_id"] = feed_id
+    item = {"payload": payload, "text": text, "raw_hook": feed_hook,
+            "feed_event_id": feed_id, "action": action}
+    if pending is not None:
+        # Deferred: the file and the feed announcement are written by the
+        # transaction helper so a failed save leaves no orphan challenge.
+        pending.append(item)
+        return action
+    _write_challenge_side_effects(root, item)
     return action
+
+
+def _write_challenge_side_effects(root: Path, item: dict) -> None:
+    """Write a challenge file and append its feed announcement."""
+    legion_ledger.write_challenge(root, item["payload"])
+    feed_event = conversation_journal.append_event(
+        root, room=shared_feed.SHARED_ROOM, actor="system", source="system",
+        kind="message", text=item["text"], raw_hook=item["raw_hook"],
+        event_id=item.get("feed_event_id") or None)
+    action = item.get("action")
+    if isinstance(action, dict):
+        action["feed_event_id"] = feed_event["id"]
 
 
 def process(root: str | os.PathLike, *, apply: bool = False,
@@ -1323,6 +2141,7 @@ def process(root: str | os.PathLike, *, apply: bool = False,
     if threshold < 1:
         raise ValueError("threshold must be at least 1")
     explicit_mode = _explicit_evidence_mode(evidence_mode, mode)
+    pending_writes: list[dict] = []
 
     def run(state: dict) -> tuple[list[dict], list[str]]:
         effective_mode = _resolve_evidence_mode(explicit_mode, None, state)
@@ -1339,6 +2158,12 @@ def process(root: str | os.PathLike, *, apply: bool = False,
         if not isinstance(supervisor, list):
             supervisor = []
             state["supervisor_review"] = supervisor
+        if not isinstance(state.get("rounds"), dict):
+            state["rounds"] = {}
+        if not isinstance(state.get("challenge_results"), dict):
+            state["challenge_results"] = {}
+        if not isinstance(state.get("challenge_rounds"), dict):
+            state["challenge_rounds"] = {}
         actions: list[dict] = []
         handled: list[str] = []
         for event in events:
@@ -1352,12 +2177,51 @@ def process(root: str | os.PathLike, *, apply: bool = False,
                 if apply:
                     handled.append(event_id)
                 continue
+            hook = _event_hook(event)
+            # Round staleness applies to every outcome (verified or failed) and
+            # is decided before any task row, evidence gate or supervisor
+            # review write: a late event for an older round must only write
+            # old-round audit history, never touch the current round.
+            round_record = None
+            if hook.get("round_id") or hook.get("challenge_id"):
+                rounds = state.get("rounds")
+                current = rounds.get(task) if isinstance(rounds, dict) else None
+                if isinstance(current, dict) and str(current.get("round_id") or "").strip():
+                    effective_round = current
+                else:
+                    effective_round = {
+                        "task_id": task,
+                        "round_id": convergence_gate.next_round_id(
+                            task, _existing_round_ids(state, task)),
+                    }
+                stale_reason, stale_round = _stale_round_reason(
+                    base, state, effective_round, hook)
+                if stale_reason:
+                    _record_stale_event(
+                        state, task=task, event_id=event_id,
+                        event_round=stale_round,
+                        current_round=str(effective_round.get("round_id") or ""),
+                        challenge_id=str(hook.get("challenge_id") or ""),
+                        reason_code=stale_reason, moment=moment)
+                    actions.append({
+                        "type": CONVERGENCE_GATE_ACTION,
+                        "task": task,
+                        "agent": who,
+                        "event_id": event_id,
+                        "round_id": effective_round.get("round_id"),
+                        "status": "STALE_ROUND_EVENT",
+                        "reason_code": stale_reason,
+                        "applied": bool(apply),
+                    })
+                    if apply:
+                        handled.append(event_id)
+                    continue
+                round_record = _ensure_round(state, task, moment)
             row = tasks.setdefault(task, {"consecutive_failures": 0, "failures": [],
                                           "challenge_ids": [], "destructions": []})
             row.setdefault("failures", [])
             row.setdefault("challenge_ids", [])
             row.setdefault("destructions", [])
-            hook = _event_hook(event)
             gate = _evaluate_evidence_gate(
                 base, task=task, mode=effective_mode, moment=moment,
                 evidence_ref=hook.get("evidence_ref"),
@@ -1381,6 +2245,16 @@ def process(root: str | os.PathLike, *, apply: bool = False,
                     "at": moment,
                 })
             if outcome == "failed":
+                if hook.get("challenge_id"):
+                    _append_round_audit(state, {
+                        "kind": "challenge_result",
+                        "challenge_id": str(hook.get("challenge_id")),
+                        "task_id": task,
+                        "event_id": event_id,
+                        "status": "REJECTED",
+                        "reason_code": "EVENT_NOT_VERIFIED",
+                        "at": moment,
+                    })
                 record = {
                     "agent": who,
                     "reason": str(hook.get("reason") or event.get("text") or "")[:300],
@@ -1412,16 +2286,99 @@ def process(root: str | os.PathLike, *, apply: bool = False,
             elif outcome == "verified":
                 if _event_verified(event, base=base, state=state,
                                    mode=effective_mode):
-                    row["consecutive_failures"] = 0
-                    action = _issue_challenge(base, task, event, apply=apply, moment=moment,
-                                              catfish_pool=catfish_pool,
-                                              exclude=[who] if who else [])
-                    actions.append(action)
-                    if apply and action.get("challenge_id"):
-                        row["challenge_ids"].append(action["challenge_id"])
+                    if round_record is None:
+                        round_record = _ensure_round(state, task, moment)
+                    # Order matters (Google TASK-003A ruling): the gate
+                    # conclusion for this event is already persisted in
+                    # ``gates[event_id]`` above; only then may the
+                    # challenge_result projection and convergence gate run.
+                    _, projection_stale = _project_challenge_result(
+                        base, state, event=event, event_id=event_id,
+                        task=task, who=who, hook=hook,
+                        gate_record=gates[event_id], moment=moment)
+                    if projection_stale:
+                        actions.append({
+                            "type": CONVERGENCE_GATE_ACTION,
+                            "task": task,
+                            "agent": who,
+                            "event_id": event_id,
+                            "round_id": round_record.get("round_id"),
+                            "status": "STALE_ROUND_EVENT",
+                            "reason_code": "STALE_ROUND_EVENT",
+                            "applied": bool(apply),
+                        })
+                    else:
+                        row["consecutive_failures"] = 0
+                        convergence_action, convergence_result = _evaluate_round(
+                            base, state, task, round_record, moment, apply=apply)
+                        if convergence_action is not None:
+                            actions.append(convergence_action)
+                        elif (convergence_result.get("status")
+                              == convergence_gate.NEEDS_CHALLENGE
+                              and convergence_result.get("auto_evolution") is False):
+                            actions.append({
+                                "type": CONVERGENCE_GATE_ACTION,
+                                "task": task,
+                                "agent": who,
+                                "event_id": event_id,
+                                "round_id": round_record.get("round_id"),
+                                "status": "DERIVATION_BLOCKED",
+                                "reason_code": convergence_result["reason_code"],
+                                "mode": effective_mode,
+                                "applied": bool(apply),
+                            })
+                        else:
+                            decision = _derivation_decision(
+                                round_record, event, gate_record, hook)
+                            if decision["derive"] and round_record.get("auto_evolution") is False:
+                                actions.append({
+                                    "type": CONVERGENCE_GATE_ACTION,
+                                    "task": task,
+                                    "agent": who,
+                                    "event_id": event_id,
+                                    "round_id": round_record.get("round_id"),
+                                    "status": "DERIVATION_BLOCKED",
+                                    "reason_code": "AUTO_EVOLUTION_DISABLED",
+                                    "mode": effective_mode,
+                                    "applied": bool(apply),
+                                })
+                            elif decision["derive"]:
+                                action = _issue_challenge(
+                                    base, task, event, apply=apply, moment=moment,
+                                    catfish_pool=catfish_pool,
+                                    exclude=[who] if who else [],
+                                    round_id=str(round_record.get("round_id") or ""),
+                                    state=state, pending=pending_writes)
+                                actions.append(action)
+                                if apply and action.get("challenge_id"):
+                                    row["challenge_ids"].append(action["challenge_id"])
+                                    round_record["challenge_ids"].append(
+                                        action["challenge_id"])
+                            else:
+                                actions.append({
+                                    "type": CONVERGENCE_GATE_ACTION,
+                                    "task": task,
+                                    "agent": who,
+                                    "event_id": event_id,
+                                    "round_id": round_record.get("round_id"),
+                                    "status": "DERIVATION_BLOCKED",
+                                    "reason_code": decision["reason_code"],
+                                    "mode": effective_mode,
+                                    "applied": bool(apply),
+                                })
                 else:
                     row["evidence_status"] = gate["status"]
                     row["evidence_reason_code"] = gate["reason_code"]
+                    if hook.get("challenge_id"):
+                        _append_round_audit(state, {
+                            "kind": "challenge_result",
+                            "challenge_id": str(hook.get("challenge_id")),
+                            "task_id": task,
+                            "event_id": event_id,
+                            "status": "REJECTED",
+                            "reason_code": "EVIDENCE_GATE_NOT_VALID",
+                            "at": moment,
+                        })
                     actions.append({
                         "type": "EVIDENCE_GATE",
                         "task": task,
@@ -1440,7 +2397,8 @@ def process(root: str | os.PathLike, *, apply: bool = False,
     if not apply:
         state = load_state(base)
         effective_mode = _resolve_evidence_mode(explicit_mode, None, state)
-        actions, _ = run(copy.deepcopy(state))
+        projected = copy.deepcopy(state)
+        actions, _ = run(projected)
         return {
             "schema": SCHEMA,
             "at": moment,
@@ -1453,6 +2411,8 @@ def process(root: str | os.PathLike, *, apply: bool = False,
             "actions": actions,
             "state_path": str(state_path(base)),
             "tasks": state.get("tasks", {}),
+            "rounds": projected.get("rounds", {}),
+            "challenge_results": projected.get("challenge_results", {}),
             "note": "read-only evaluation; pass apply=True (CLI --apply) to act",
         }
 
@@ -1483,8 +2443,8 @@ def process(root: str | os.PathLike, *, apply: bool = False,
                     seen_reviews.add(key)
                 bounded.append(item)
             state["supervisor_review"] = list(reversed(bounded))[-MAX_PROCESSED:]
-        state["updated_at"] = moment
-        save_state(base, state)
+        archives = _bound_round_state(state)
+        _commit_round_state(base, state, archives, moment, pending_writes)
     return {
         "schema": SCHEMA,
         "at": moment,
@@ -1497,6 +2457,190 @@ def process(root: str | os.PathLike, *, apply: bool = False,
         "actions": actions,
         "state_path": str(state_path(base)),
         "tasks": state.get("tasks", {}),
+        "rounds": state.get("rounds", {}),
+        "challenge_results": state.get("challenge_results", {}),
+    }
+
+
+def force_round(root: str | os.PathLike, task: str, *, actor: str,
+                reason: str, now: object = None) -> dict:
+    """Open a brand-new convergence round for ``task`` (``--force-round``).
+
+    Creates a fresh round id, records ``previous_round_id`` and the human
+    actor/reason, keeps ``inherits_verified=False`` and preserves the old
+    round record (including its evidence and overrides) under
+    ``state["round_history"][task]``; old-round evidence is never rewritten.
+    """
+    base = Path(root)
+    task_id = _task(task)
+    actor_text = str(actor or "").strip()
+    reason_text = str(reason or "").strip()
+    if not actor_text or not reason_text:
+        raise ValueError("--force-round requires both --force-actor and --force-reason")
+    moment = _moment(now)
+    with workspace_lock(_lock_path(base), timeout=30.0):
+        state = load_state(base)
+        rounds = state.get("rounds")
+        if not isinstance(rounds, dict):
+            rounds = {}
+            state["rounds"] = rounds
+        current = rounds.get(task_id)
+        existing_ids = _existing_round_ids(state, task_id)
+        old_snapshot: dict | None = None
+        if not isinstance(current, dict) or not str(current.get("round_id") or "").strip():
+            # No round has been opened yet: --force-round simply opens the
+            # first clean round (no predecessor, no inherited evidence).
+            new_record = {
+                "schema": ROUND_RECORD_SCHEMA,
+                "kind": "force_round",
+                "task_id": task_id,
+                "round_id": convergence_gate.next_round_id(task_id, existing_ids),
+                "previous_round_id": None,
+                "round_index": 1,
+                "status": "OPEN",
+                "created_at": moment,
+                "updated_at": moment,
+                "actor": actor_text,
+                "reason": reason_text,
+                "inherits_verified": False,
+                "auto_evolution": True,
+                "history": [],
+                "overrides": [],
+                "challenge_ids": [],
+            }
+        else:
+            new_record = convergence_gate.force_round(
+                current, actor=actor_text, reason=reason_text, now=moment,
+                existing_round_ids=existing_ids)
+            new_record.update({
+                "schema": ROUND_RECORD_SCHEMA,
+                "kind": "force_round",
+                "overrides": [],
+                "challenge_ids": [],
+                "updated_at": moment,
+            })
+            old_snapshot = json.loads(json.dumps(current))
+        if old_snapshot is not None:
+            history_map = state.get("round_history")
+            if not isinstance(history_map, dict):
+                history_map = {}
+                state["round_history"] = history_map
+            rows = history_map.get(task_id)
+            if not isinstance(rows, list):
+                rows = []
+                history_map[task_id] = rows
+            rows.append(old_snapshot)
+        rounds[task_id] = new_record
+        _append_round_audit(state, {
+            "kind": "force_round",
+            "task_id": task_id,
+            "round_id": new_record["round_id"],
+            "previous_round_id": new_record.get("previous_round_id"),
+            "actor": actor_text,
+            "reason": reason_text,
+            "inherits_verified": False,
+            "at": moment,
+        })
+        archives = _bound_round_state(state)
+        _commit_round_state(base, state, archives, moment, [])
+    return {
+        "schema": SCHEMA,
+        "kind": "force_round",
+        "task_id": task_id,
+        "round_id": new_record["round_id"],
+        "previous_round_id": new_record.get("previous_round_id"),
+        "round_index": new_record.get("round_index"),
+        "status": new_record.get("status"),
+        "inherits_verified": False,
+        "auto_evolution": new_record.get("auto_evolution"),
+        "history": list(new_record.get("history") or []),
+        "actor": actor_text,
+        "reason": reason_text,
+        "at": moment,
+        "round": new_record,
+        "state_path": str(state_path(base)),
+    }
+
+
+def record_override(root: str | os.PathLike, *, task: str,
+                    round_id: str | None = None, actor: str, reason: str,
+                    rule: str, before: str, after: str,
+                    continue_auto_evolution: bool = False,
+                    authorization_source: str | None = None,
+                    now: object = None) -> dict:
+    """Record an audit-only human override ruling against a round.
+
+    The round status and original evidence are never modified; the ruling is
+    appended to the round's bounded ``overrides`` audit trail (overflow is
+    archived).  Forging VERIFIED/VALID/CONVERGED_DONE is rejected by the
+    policy module; a mismatch between ``round_id`` and the current round is
+    rejected fail-closed.
+    """
+    base = Path(root)
+    task_id = _task(task)
+    moment = _moment(now)
+    with workspace_lock(_lock_path(base), timeout=30.0):
+        state = load_state(base)
+        rounds = state.get("rounds")
+        if not isinstance(rounds, dict):
+            rounds = {}
+            state["rounds"] = rounds
+        record = rounds.get(task_id)
+        if not isinstance(record, dict) or not str(record.get("round_id") or "").strip():
+            raise convergence_gate.OverrideRejected(
+                f"no convergence round exists for {task_id}",
+                reason_code="ROUND_NOT_FOUND")
+        current_round = str(record.get("round_id") or "").strip()
+        requested_round = str(round_id or "").strip()
+        if requested_round and requested_round != current_round:
+            raise convergence_gate.OverrideRejected(
+                f"round mismatch: target {requested_round} is not the current "
+                f"round {current_round}",
+                reason_code="ROUND_MISMATCH")
+        override_input = {
+            "actor": actor,
+            "reason": reason,
+            "rule": rule,
+            "before": before,
+            "after": after,
+            "continue_auto_evolution": bool(continue_auto_evolution),
+            "authorization_source": authorization_source,
+            "target_task_id": task_id,
+            "target_round_id": current_round,
+            "timestamp": moment,
+        }
+        updated = convergence_gate.apply_override(record, override_input, now=moment)
+        updated["schema"] = ROUND_RECORD_SCHEMA
+        updated["task_id"] = task_id
+        updated["updated_at"] = moment
+        rounds[task_id] = updated
+        override_record = (updated["overrides"][-1]
+                           if updated.get("overrides") else None)
+        _append_round_audit(state, {
+            "kind": "override",
+            "task_id": task_id,
+            "round_id": current_round,
+            "override_id": (override_record or {}).get("override_id"),
+            "actor": (override_record or {}).get("actor"),
+            "reason": (override_record or {}).get("reason"),
+            "rule": (override_record or {}).get("rule"),
+            "before": (override_record or {}).get("before"),
+            "after": (override_record or {}).get("after"),
+            "continue_auto_evolution": updated.get("auto_evolution"),
+            "at": moment,
+        })
+        archives = _bound_round_state(state)
+        _commit_round_state(base, state, archives, moment, [])
+    return {
+        "schema": SCHEMA,
+        "kind": "override",
+        "task_id": task_id,
+        "round_id": current_round,
+        "round_status": updated.get("status"),
+        "auto_evolution": updated.get("auto_evolution"),
+        "override": override_record,
+        "overrides": list(updated.get("overrides") or []),
+        "state_path": str(state_path(base)),
     }
 
 
@@ -1532,9 +2676,12 @@ def run_loop(root: str | os.PathLike, *, apply: bool = False, once: bool = True,
 
 __all__ = [
     "SCHEMA", "EVAL_SCHEMA", "STATE_SCHEMA", "ARCHIVE_SCHEMA", "DESTRUCTION_SCHEMA",
-    "EVIDENCE_GATE_SCHEMA", "CHALLENGE_ACTION", "DESTRUCTION_ACTION",
+    "EVIDENCE_GATE_SCHEMA", "CONVERGENCE_GATE_SCHEMA", "ROUND_RECORD_SCHEMA",
+    "CHALLENGE_RESULT_SCHEMA", "CHALLENGE_ACTION", "DESTRUCTION_ACTION",
+    "CONVERGENCE_GATE_ACTION",
     "DEFAULT_EVIDENCE_MODE", "EVIDENCE_MODES", "LEGACY_AUDIT_TAG",
     "EvidenceGateRejected", "DEFAULT_FAILURE_THRESHOLD",
     "state_path", "load_state", "save_state", "set_evidence_mode",
-    "record_agent_result", "evaluate", "process", "run_loop",
+    "record_agent_result", "evaluate", "process", "force_round",
+    "record_override", "run_loop",
 ]
