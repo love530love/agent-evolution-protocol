@@ -67,6 +67,9 @@ READ_ONLY_COMMANDS = frozenset({
     # read-only board over the ledger, live presence and mailbox counts; the
     # takeover commands it prints are for the caller to run, never executed
     "coord-situation",
+    # TASK-004: reads recovery records and classifies timeouts; never writes
+    # state, never terminates processes and never verifies artifacts
+    "coord-timeout-recovery",
 })
 
 #: Commands whose effect leaves this machine or destroys local state, so no

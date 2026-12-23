@@ -9,10 +9,10 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**142**
-- 风险分布：read-only 30、mutating 96、irreversible 16
-- 用途已记录：**106** / 142（未记录 36，只允许减少）
-- 清单摘要：`sha256:f6728364c85d7d0a0d50a958fd9c17a47d15b995f854164ddb7cc39e538d8c72`
+- 命令总数：**143**
+- 风险分布：read-only 31、mutating 96、irreversible 16
+- 用途已记录：**107** / 143（未记录 36，只允许减少）
+- 清单摘要：`sha256:f363cfeb8c781fea94e142623802c4fb2ecd1e6ec6fbf4f369ce3b92b1856c79`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -148,6 +148,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-supervisor` | mutating | `—` | One-process watchdog for the unattended three-piece stack. |
 | `coord-target-cooldown` | read-only | `--agent` | Why is the scheduler not sending to this agent? |
 | `coord-task-state` | mutating | `--agent --task --phase --goal` | Write task_states/<TASK>. |
+| `coord-timeout-recovery` | read-only | `—` | Read-only Timeout Artifact Recovery surface (TASK-004): classify a timeout by its owning layer (DELIVERY_TIMEOUT / AGENT_EXECUTION_TIMEOUT / ARTIFACT_RECONCILIATION_TIMEOUT), list persisted recovery records under coordination/recovery/, or show one attempt's record. |
 | `coord-trajectory` | mutating | `ACTION` | Record, check and replay a run without letting the replay re-fire it. |
 | `coord-transcript` | irreversible | `ACTION` | Shared conversation bus so every agent can perceive every other session. |
 | `coord-triage` | mutating | `--agent` | Read-only: everything waiting on one agent, merged across every root. |
