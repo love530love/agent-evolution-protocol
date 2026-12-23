@@ -123,8 +123,12 @@ def _actor(value: object) -> str:
 
 
 def _task_name(value: object) -> str:
+    from . import state_store
+
     text = str(value or "").strip().upper()
-    return text if _TASK.fullmatch(text) else ""
+    if not _TASK.fullmatch(text) or text in state_store._RESERVED_TASK_NAMES:
+        return ""
+    return text
 
 
 def _approval_path(root: Path, approval_id: str) -> Path:
@@ -299,52 +303,74 @@ def _update_task_state(root: Path, request: dict, *, decision: str, actor: str,
     task = _task_name(request.get("task"))
     if not task:
         return False, "", ""
-    path = root / "task_states" / f"{task}.json"
-    existing = _read_json(path)
-    if not isinstance(existing, dict):
+    from . import state_store
+
+    path = state_store.task_state_path(root, task)
+    if not isinstance(_read_json(path), dict):
         return False, task, ""
-    owner = str(existing.get("owner") or "") or _claim_owner(root, task)
-    if decision == APPROVED:
-        phase = "in_progress" if owner else "ready"
-        updated = {
-            **existing,
-            "task": task,
-            "owner": owner,
-            "phase": phase,
-            "at": moment,
-            "goal": str(existing.get("goal") or task),
-            "evidence": list(existing.get("evidence") or []),
-            "human_required": False,
-            "approval_id": str(request.get("approval_id") or ""),
-            "approval_status": APPROVED,
-            "approved_at": moment,
-            "approved_by": actor,
-            "wake_phrase": str(existing.get("wake_phrase") or (f"@wake {owner}" if owner else "")),
-            "stale_after_hours": existing.get("stale_after_hours", 12),
-        }
-        updated.pop("blocked_reason", None)
-        if not str(updated.get("next_action") or "").strip():
-            updated["next_action"] = "resume the approved step"
-    else:
-        updated = {
-            **existing,
-            "task": task,
-            "owner": owner,
-            "phase": "blocked",
-            "at": moment,
-            "goal": str(existing.get("goal") or task),
-            "evidence": list(existing.get("evidence") or []),
-            "human_required": False,
-            "approval_id": str(request.get("approval_id") or ""),
-            "approval_status": REJECTED,
-            "rejected_at": moment,
-            "rejected_by": actor,
-            "blocked_reason": "APPROVAL_REJECTED" + (f":{note}" if note else ""),
-            "next_action": "human rejected the step; do not retry it without a new instruction",
-            "wake_phrase": str(existing.get("wake_phrase") or (f"@wake {owner}" if owner else "")),
-            "stale_after_hours": existing.get("stale_after_hours", 12),
-        }
-    _atomic_write(path, updated)
+    owner = ""
+    updated_holder: dict = {}
+
+    class _TaskStateVanished(Exception):
+        pass
+
+    def _mutate(existing: object) -> object:
+        nonlocal owner
+        # Existence is re-checked under the L3 lock: update_json supplies {}
+        # for a missing file, so a vanished task state must not be fabricated
+        # nor written back as an empty object.  Raising aborts the write.
+        if not isinstance(existing, dict) or not path.is_file():
+            raise _TaskStateVanished()
+        owner = str(existing.get("owner") or "") or _claim_owner(root, task)
+        if decision == APPROVED:
+            phase = "in_progress" if owner else "ready"
+            updated = {
+                **existing,
+                "task": task,
+                "owner": owner,
+                "phase": phase,
+                "at": moment,
+                "goal": str(existing.get("goal") or task),
+                "evidence": list(existing.get("evidence") or []),
+                "human_required": False,
+                "approval_id": str(request.get("approval_id") or ""),
+                "approval_status": APPROVED,
+                "approved_at": moment,
+                "approved_by": actor,
+                "wake_phrase": str(existing.get("wake_phrase") or (f"@wake {owner}" if owner else "")),
+                "stale_after_hours": existing.get("stale_after_hours", 12),
+            }
+            updated.pop("blocked_reason", None)
+            if not str(updated.get("next_action") or "").strip():
+                updated["next_action"] = "resume the approved step"
+        else:
+            updated = {
+                **existing,
+                "task": task,
+                "owner": owner,
+                "phase": "blocked",
+                "at": moment,
+                "goal": str(existing.get("goal") or task),
+                "evidence": list(existing.get("evidence") or []),
+                "human_required": False,
+                "approval_id": str(request.get("approval_id") or ""),
+                "approval_status": REJECTED,
+                "rejected_at": moment,
+                "rejected_by": actor,
+                "blocked_reason": "APPROVAL_REJECTED" + (f":{note}" if note else ""),
+                "next_action": "human rejected the step; do not retry it without a new instruction",
+                "wake_phrase": str(existing.get("wake_phrase") or (f"@wake {owner}" if owner else "")),
+                "stale_after_hours": existing.get("stale_after_hours", 12),
+            }
+        updated_holder["updated"] = True
+        return updated
+
+    try:
+        state_store.update_task_state(root, task, _mutate)
+    except _TaskStateVanished:
+        return False, task, ""
+    if not updated_holder:
+        return False, task, ""
     return True, task, owner
 
 

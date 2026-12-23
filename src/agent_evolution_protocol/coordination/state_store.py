@@ -122,6 +122,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -155,7 +156,9 @@ __all__ = [
     "reset_lock_stack",
     "resolve_ledger_root",
     "state_lock",
+    "task_state_path",
     "update_json",
+    "update_task_state",
     "write_json_state",
     "write_text_state",
 ]
@@ -788,3 +791,48 @@ def write_text_state(path: str | os.PathLike, text: str, *,
             fence=fence, written=True))
         return WriteResult(True, audit_tag, target, attempts=used,
                            fence_checked=fence_checked)
+
+
+# --------------------------------------------------------------------------- #
+# TASK-005: unified coordination task-state RMW entry point
+# --------------------------------------------------------------------------- #
+_TASK_NAME = re.compile(r"^[A-Z0-9][A-Z0-9_-]{0,63}$")
+_RESERVED_TASK_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL",
+     *(f"COM{i}" for i in range(10)), *(f"LPT{i}" for i in range(10))})
+
+
+def task_state_path(root: str | os.PathLike, task: object) -> Path:
+    """Return ``root/task_states/<TASK>.json`` for a validated task ID."""
+    name = str(task or "").strip().upper()
+    if not _TASK_NAME.fullmatch(name) or name in _RESERVED_TASK_NAMES:
+        raise ValueError(f"invalid task id: {task!r}")
+    return Path(root) / "task_states" / f"{name}.json"
+
+
+def update_task_state(root: str | os.PathLike, task: object,
+                      mutator: Callable[[Any], Any], *,
+                      domain: str = "state",
+                      timeout: float | None = None,
+                      fence: ExecutionFenceContext | None = None,
+                      mode: str = "compat",
+                      audit_sink: Callable[[dict], Any] | None = None,
+                      ledger_root: str | os.PathLike | None = None,
+                      snapshot_provider: Callable[[Path], object] | None = None,
+                      attempts: int | None = None,
+                      backoff: float | None = None) -> WriteResult:
+    """Atomically read-modify-write ``task_states/<TASK>.json`` under the L3 lock.
+
+    Single authoritative entry point for coordination task-state writes:
+    acquires the registered L3 ``state`` lock (order-asserted), evaluates the
+    optional execution fence, reads the current JSON under the lock, runs
+    ``mutator(data)``, and commits via ``write_json_atomic`` (unique temp file)
+    with bounded Windows lock-jitter retry.  A mutator that raises leaves the
+    file unchanged.  Callers that hold an ``ExecutionFenceContext`` should pass
+    ``mode="enforced"`` so stale writes are rejected before any state changes.
+    """
+    return update_json(
+        task_state_path(root, task), mutator, root=root, domain=domain,
+        timeout=timeout, fence=fence, mode=mode, audit_sink=audit_sink,
+        ledger_root=ledger_root, snapshot_provider=snapshot_provider,
+        attempts=attempts, backoff=backoff)

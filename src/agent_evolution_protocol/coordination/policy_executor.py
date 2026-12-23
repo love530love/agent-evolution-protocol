@@ -216,45 +216,36 @@ def suspend_confirmation(coord_root: str | os.PathLike, block: dict[str, Any], *
     finally:
         temporary.unlink(missing_ok=True)
 
+    from . import state_store
+
     task_state_updated = False
     if task_name and re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{0,63}", task_name):
-        state_path = root / "task_states" / f"{task_name}.json"
-        existing: dict[str, Any] = {}
-        try:
-            loaded = json.loads(state_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except (OSError, ValueError):
-            existing = {}
-        owner = str(existing.get("owner") or "")
-        if not owner:
-            try:
-                claim = json.loads((root / "claims" / task_name / "owner.json").read_text(encoding="utf-8"))
-                if isinstance(claim, dict):
-                    owner = str(claim.get("agent") or "")
-            except (OSError, ValueError):
-                owner = ""
-        state = {
-            **existing,
-            "task": task_name,
-            "owner": owner,
-            "phase": "blocked",
-            "at": moment,
-            "goal": str(existing.get("goal") or task_name),
-            "evidence": list(existing.get("evidence") or []),
-            "blocked_reason": f"NEEDS_CONFIRMATION:{block.get('reason', '')}",
-            "next_action": str(block.get("question") or "await human confirmation"),
-            "wake_phrase": str(existing.get("wake_phrase") or (f"@wake {owner}" if owner else "")),
-            "human_required": True,
-            "stale_after_hours": existing.get("stale_after_hours", 12),
-        }
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_state = state_path.with_name(state_path.name + "." + uuid4().hex + ".tmp")
-        try:
-            temp_state.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(temp_state, state_path)
-        finally:
-            temp_state.unlink(missing_ok=True)
+        def _mutate(existing: Any) -> dict[str, Any]:
+            state = existing if isinstance(existing, dict) else {}
+            owner = str(state.get("owner") or "")
+            if not owner:
+                try:
+                    claim = json.loads((root / "claims" / task_name / "owner.json").read_text(encoding="utf-8"))
+                    if isinstance(claim, dict):
+                        owner = str(claim.get("agent") or "")
+                except (OSError, ValueError):
+                    owner = ""
+            return {
+                **state,
+                "task": task_name,
+                "owner": owner,
+                "phase": "blocked",
+                "at": moment,
+                "goal": str(state.get("goal") or task_name),
+                "evidence": list(state.get("evidence") or []),
+                "blocked_reason": f"NEEDS_CONFIRMATION:{block.get('reason', '')}",
+                "next_action": str(block.get("question") or "await human confirmation"),
+                "wake_phrase": str(state.get("wake_phrase") or (f"@wake {owner}" if owner else "")),
+                "human_required": True,
+                "stale_after_hours": state.get("stale_after_hours", 12),
+            }
+
+        state_store.update_task_state(root, task_name, _mutate)
         task_state_updated = True
 
     text = (
