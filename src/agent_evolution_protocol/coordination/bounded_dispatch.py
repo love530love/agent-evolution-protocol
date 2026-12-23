@@ -194,19 +194,21 @@ def wake_daemon_sink(root: str | os.PathLike, *, allowed_agents: set[str] | tupl
     """Explicit B-stage real-wake sink for isolated test environments.
 
     Never installed by default.  An authorised caller must construct it with
-    an explicit allowlist; ``BoundedDispatcher`` still enforces checkpoint,
-    capability, quota-independent event cap and window cap before calling it.
+    a **non-empty** allowlist (fail-closed); ``BoundedDispatcher`` still enforces
+    checkpoint, capability, quota-independent event cap and window cap.
     """
     from . import wake_daemon
 
     allow = set(allowed_agents or ())
+    if not allow:
+        raise ValueError("wake_daemon_sink requires a non-empty allowed_agents allowlist")
 
     def sink(plan: dict) -> dict:
         candidates = plan.get("candidates") or []
         if not candidates:
             return {"ok": False, "status": "FAILED", "reason": "no_candidates"}
         agent = str(candidates[0])
-        if allow and agent not in allow:
+        if agent not in allow:
             return {"ok": False, "status": "DENIED", "agent": agent,
                     "reason": "agent_not_in_allowlist"}
         text = (f"AEP 交接提醒：事件 {plan.get('event_id', '')} "

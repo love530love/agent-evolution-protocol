@@ -210,6 +210,11 @@ def test_b_stage_wake_sink_requires_allowlist_and_single_dispatch(tmp_path, monk
         "agent_evolution_protocol.coordination.wake_daemon.route_wake",
         lambda _root, **kw: routed.append(kw) or {"status": "DELIVERED"})
 
+    with pytest.raises(ValueError, match="allowed_agents"):
+        bd.wake_daemon_sink(root)
+    with pytest.raises(ValueError, match="allowed_agents"):
+        bd.wake_daemon_sink(root, allowed_agents=set())
+
     sink = bd.wake_daemon_sink(root, allowed_agents={"codex"})
     dispatcher = bd.BoundedDispatcher(root, sink=sink)
     with pytest.raises(ValueError, match="checkpoint"):
