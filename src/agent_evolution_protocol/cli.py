@@ -40,6 +40,7 @@ from agent_evolution_protocol.coordination import unattended_queue
 from agent_evolution_protocol.coordination import process_info
 from agent_evolution_protocol.coordination import project_evidence
 from agent_evolution_protocol.coordination import join_target
+from agent_evolution_protocol.coordination import powershell7
 from agent_evolution_protocol.coordination import uia_argv
 from agent_evolution_protocol.coordination import ui_fallback
 from agent_evolution_protocol.coordination import session_lease
@@ -3380,7 +3381,7 @@ def coord_chat_digest(args: argparse.Namespace) -> None:
 
 
 def _pwsh() -> str:
-    return shutil.which("pwsh.exe") or shutil.which("powershell.exe") or "powershell.exe"
+    return powershell7.resolve_pwsh7()
 
 
 def _uia_profile(root: Path, who: str) -> dict:
@@ -5058,6 +5059,30 @@ def coord_relay_drill(args: argparse.Namespace) -> None:
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def coord_command_relay(args: argparse.Namespace) -> None:
+    """TASK-008A: expose the quota-aware relay surface on the main ``aep`` CLI."""
+    from agent_evolution_protocol.relay import cli as relay_cli
+
+    args.coord_root = coord_root(args)
+    relay_cli.coord_command_relay(args)
+
+
+def coord_local_brain(args: argparse.Namespace) -> None:
+    """TASK-009: read-only advisory-only local brain; never executes anything."""
+    from agent_evolution_protocol.coordination import local_brain_advisory
+
+    args.coord_root = coord_root(args)
+    print(json.dumps(local_brain_advisory.handle(args), ensure_ascii=False, indent=2))
+
+
+def coord_quota_failover(args: argparse.Namespace) -> None:
+    """TASK-008B: quota signal normalisation and idempotent failover."""
+    from agent_evolution_protocol.coordination import quota_failover
+
+    args.coord_root = coord_root(args)
+    print(json.dumps(quota_failover.handle(args), ensure_ascii=False, indent=2))
+
+
 def coord_agentd(args: argparse.Namespace) -> None:
     """Resident loopback service: readiness, dispatch queue and order state."""
     from agent_evolution_protocol.coordination import agentd
@@ -6551,6 +6576,41 @@ def build_parser() -> argparse.ArgumentParser:
     unattended.set_defaults(func=coord_unattended)
     relay = commands.add_parser("coord-relay-drill", help="one-shot relay drill: plan or execute in-turn multi-agent dispatch")
     relay.add_argument("--bridge-root", type=Path); relay.add_argument("--apply", action="store_true"); relay.set_defaults(func=coord_relay_drill)
+
+    # TASK-008A: clone the standalone relay parser's arguments so the main CLI
+    # and `python -m agent_evolution_protocol.relay` can never drift apart.
+    from agent_evolution_protocol.relay import cli as relay_cli
+    relay_command = commands.add_parser(
+        "coord-command-relay",
+        help="quota-aware command relay: declare, heartbeat, plan, offer, accept, takeover")
+    for action in relay_cli.build_parser()._actions:
+        if action.dest in ("help", "coord_root"):
+            continue
+        relay_command._add_action(action)
+    relay_command.set_defaults(func=coord_command_relay)
+
+    # TASK-009: clone the read-only advisory parser so the main CLI and the
+    # standalone module cannot drift apart.
+    from agent_evolution_protocol.coordination import local_brain_advisory
+    brain_command = commands.add_parser(
+        "coord-local-brain",
+        help="read-only advisory-only local Qwen3 brain (no execution authority)")
+    for action in local_brain_advisory.build_parser()._actions:
+        if action.dest in ("help", "coord_root"):
+            continue
+        brain_command._add_action(action)
+    brain_command.set_defaults(func=coord_local_brain)
+
+    # TASK-008B: quota signal normalisation and idempotent failover surface.
+    from agent_evolution_protocol.coordination import quota_failover
+    quota_command = commands.add_parser(
+        "coord-quota-failover",
+        help="quota signal normalisation, idempotent failover and checkpoint")
+    for action in quota_failover.build_parser()._actions:
+        if action.dest in ("help", "coord_root"):
+            continue
+        quota_command._add_action(action)
+    quota_command.set_defaults(func=coord_quota_failover)
 
     assign = commands.add_parser("coord-assign", help="assign a task through the mailbox: DAG node + lease + order in one call")
     assign.add_argument("--workspace", required=True); assign.add_argument("--task", required=True)

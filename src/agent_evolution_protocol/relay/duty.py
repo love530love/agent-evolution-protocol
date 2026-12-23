@@ -575,27 +575,17 @@ def _event_id(value):
 
 
 def _pwsh_path():
-    """Find PowerShell 7, including its standard install when PATH is stale.
+    """Find PowerShell 7 via the single strict resolver (TASK-007).
 
-    An agent process can inherit a PATH from before PowerShell 7 was added.
-    ``shutil.which`` then silently misses an installed ``pwsh.exe``; callers
-    that fall back to Windows PowerShell 5.1 misread UTF-8 adapter scripts.
-    The persisted user PATH is the authority here, not the environment this
-    long-lived process happened to inherit.
+    Returns an empty string when absent so callers can fail closed with an
+    explicit diagnostic instead of falling back to Windows PowerShell 5.1.
     """
-    found = shutil.which("pwsh.exe")
-    if found:
-        return found
-    roots = (os.environ.get("ProgramFiles"), r"C:\Program Files")
-    seen = set()
-    for raw in roots:
-        if not raw or raw in seen:
-            continue
-        seen.add(raw)
-        candidate = Path(raw) / "PowerShell" / "7" / "pwsh.exe"
-        if candidate.is_file():
-            return str(candidate)
-    return ""
+    from agent_evolution_protocol.coordination import powershell7
+
+    try:
+        return powershell7.resolve_pwsh7()
+    except powershell7.PowerShell7Missing:
+        return ""
 
 
 @contextmanager

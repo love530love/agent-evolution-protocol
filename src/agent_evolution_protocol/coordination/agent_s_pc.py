@@ -369,9 +369,12 @@ def _resolve_pwsh(value: str | Path | None) -> str:
         if candidate.is_file() and candidate.name.casefold() == "pwsh.exe":
             return str(candidate.resolve())
         raise ValueError("powershell executable must be an existing pwsh.exe")
-    discovered = shutil.which("pwsh.exe")
-    if not discovered:
-        raise ValueError("pwsh.exe is required for the Agent S PcTools probe")
+    from . import powershell7
+
+    try:
+        discovered = powershell7.resolve_pwsh7()
+    except powershell7.PowerShell7Missing as exc:
+        raise ValueError("pwsh.exe is required for the Agent S PcTools probe") from exc
     return str(Path(discovered).resolve())
 
 

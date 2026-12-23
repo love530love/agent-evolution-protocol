@@ -82,13 +82,33 @@ def windows_probe() -> dict[str, Any]:
         import ctypes
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+        # On 64-bit Windows HWND/HGLOBAL are pointer-sized.  Leaving the
+        # default c_int restype truncates them and makes wstring_at read an
+        # invalid address (observed as a Windows access violation in tests).
+        user32.GetForegroundWindow.restype = ctypes.c_void_p
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.OpenClipboard.restype = ctypes.c_int
+        user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+        user32.CloseClipboard.restype = ctypes.c_int
+        user32.CloseClipboard.argtypes = []
+        user32.GetClipboardData.restype = ctypes.c_void_p
+        user32.GetClipboardData.argtypes = [ctypes.c_uint]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.restype = ctypes.c_int
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+
         hwnd = int(user32.GetForegroundWindow() or 0)
         title = ""
         if hwnd:
-            length = user32.GetWindowTextLengthW(hwnd)
+            length = user32.GetWindowTextLengthW(ctypes.c_void_p(hwnd))
             if length > 0:
                 buffer = ctypes.create_unicode_buffer(length + 1)
-                user32.GetWindowTextW(hwnd, buffer, length + 1)
+                user32.GetWindowTextW(ctypes.c_void_p(hwnd), buffer, length + 1)
                 title = buffer.value
         clipboard = None
         CF_UNICODETEXT = 13
@@ -96,15 +116,12 @@ def windows_probe() -> dict[str, Any]:
             try:
                 handle = user32.GetClipboardData(CF_UNICODETEXT)
                 if handle:
-                    kernel32.GlobalLock.restype = ctypes.c_void_p
-                    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
-                    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-                    pointer = kernel32.GlobalLock(handle)
+                    pointer = kernel32.GlobalLock(ctypes.c_void_p(handle))
                     if pointer:
                         try:
                             clipboard = ctypes.wstring_at(pointer)
                         finally:
-                            kernel32.GlobalUnlock(handle)
+                            kernel32.GlobalUnlock(ctypes.c_void_p(handle))
             finally:
                 user32.CloseClipboard()
         return snapshot(

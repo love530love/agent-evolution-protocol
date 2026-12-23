@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 96,
+    "mutating": 99,
     "read-only": 31
   },
   "commands": [
@@ -2412,6 +2412,339 @@
       "documented": true,
       "name": "coord-codex-rollout",
       "purpose": "Read a Codex Desktop thread result from its local rollout, read-only.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "choices": [
+            "accept",
+            "beat",
+            "brief",
+            "claim",
+            "declare",
+            "decline",
+            "exhausted",
+            "gate",
+            "offer",
+            "plan",
+            "register",
+            "status",
+            "takeover",
+            "volunteer",
+            "yield"
+          ],
+          "dest": "action",
+          "flags": [],
+          "kind": "positional",
+          "required": true
+        },
+        {
+          "dest": "agent",
+          "flags": [
+            "--agent"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "role",
+          "flags": [
+            "--role"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "provider",
+          "flags": [
+            "--provider"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "choices": [
+            "credits",
+            "minutes",
+            "percent",
+            "requests",
+            "tokens",
+            "unknown"
+          ],
+          "default": "credits",
+          "dest": "unit",
+          "flags": [
+            "--unit"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "remaining",
+          "flags": [
+            "--remaining"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 0,
+          "dest": "reserve",
+          "flags": [
+            "--reserve"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "limit",
+          "flags": [
+            "--limit"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "reset_at",
+          "flags": [
+            "--reset-at"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "choices": [
+            "hook",
+            "manual",
+            "provider_api",
+            "screenshot",
+            "self_report"
+          ],
+          "default": "manual",
+          "dest": "source",
+          "flags": [
+            "--source"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "capabilities",
+          "flags": [
+            "--capabilities"
+          ],
+          "help": "declare: capability tokens this agent can cover",
+          "kind": "option",
+          "nargs": "*",
+          "required": false
+        },
+        {
+          "dest": "capability",
+          "flags": [
+            "--capability"
+          ],
+          "help": "register/claim/volunteer/plan: capability token",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "subagent_children",
+          "flags": [
+            "--subagent-children"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "subagent_units",
+          "flags": [
+            "--subagent-units"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "ttl_minutes",
+          "flags": [
+            "--ttl-minutes"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": [],
+          "dest": "evidence",
+          "flags": [
+            "--evidence"
+          ],
+          "kind": "option",
+          "nargs": "*",
+          "required": false
+        },
+        {
+          "dest": "reason",
+          "flags": [
+            "--reason"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "choices": [
+            "credit_exhausted",
+            "credit_warning",
+            "quota_exhausted",
+            "time_limit",
+            "usage_limit"
+          ],
+          "dest": "signal",
+          "flags": [
+            "--signal"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "checkpoint_file",
+          "flags": [
+            "--checkpoint-file"
+          ],
+          "help": "JSON checkpoint with next_step and work lists",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "next_step",
+          "flags": [
+            "--next-step"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": [],
+          "dest": "completed",
+          "flags": [
+            "--completed"
+          ],
+          "kind": "option",
+          "nargs": "*",
+          "required": false
+        },
+        {
+          "default": [],
+          "dest": "artifacts",
+          "flags": [
+            "--artifacts"
+          ],
+          "kind": "option",
+          "nargs": "*",
+          "required": false
+        },
+        {
+          "default": [],
+          "dest": "unknowns",
+          "flags": [
+            "--unknowns"
+          ],
+          "kind": "option",
+          "nargs": "*",
+          "required": false
+        },
+        {
+          "dest": "to",
+          "flags": [
+            "--to"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "offer_id",
+          "flags": [
+            "--offer-id"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "checkpoint_sha256",
+          "flags": [
+            "--checkpoint-sha256"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "expires_minutes",
+          "flags": [
+            "--expires-minutes"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": "",
+          "dest": "nonce",
+          "flags": [
+            "--nonce"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "dispatch",
+          "flags": [
+            "--dispatch"
+          ],
+          "help": "attempt exactly one real wake dispatch; never replayed",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "dest": "bridge_root",
+          "flags": [
+            "--bridge-root"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 1,
+          "dest": "units",
+          "flags": [
+            "--units"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 0,
+          "dest": "children",
+          "flags": [
+            "--children"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "allow_unknown",
+          "flags": [
+            "--allow-unknown"
+          ],
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-command-relay",
+      "purpose": "TASK-008A: expose the quota-aware relay surface on the main ``aep`` CLI.",
       "risk": "mutating"
     },
     {
@@ -5189,6 +5522,27 @@
     {
       "arguments": [
         {
+          "choices": [
+            "analyze"
+          ],
+          "dest": "action",
+          "flags": [],
+          "kind": "positional",
+          "nargs": "A...",
+          "required": true
+        }
+      ],
+      "documented": true,
+      "name": "coord-local-brain",
+      "purpose": "TASK-009: read-only advisory-only local brain; never executes anything.",
+      "risk": "mutating",
+      "subcommands": [
+        "analyze"
+      ]
+    },
+    {
+      "arguments": [
+        {
           "dest": "event_id",
           "flags": [
             "--event-id"
@@ -5955,6 +6309,29 @@
       "name": "coord-providers",
       "purpose": "List, promote or retire optional execution providers.",
       "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "choices": [
+            "decision",
+            "event"
+          ],
+          "dest": "action",
+          "flags": [],
+          "kind": "positional",
+          "nargs": "A...",
+          "required": true
+        }
+      ],
+      "documented": true,
+      "name": "coord-quota-failover",
+      "purpose": "TASK-008B: quota signal normalisation and idempotent failover.",
+      "risk": "mutating",
+      "subcommands": [
+        "decision",
+        "event"
+      ]
     },
     {
       "arguments": [
@@ -9545,9 +9922,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 143,
-  "digest": "sha256:f363cfeb8c781fea94e142623802c4fb2ecd1e6ec6fbf4f369ce3b92b1856c79",
-  "documented": 107,
+  "count": 146,
+  "digest": "sha256:adfb330d68609e29946cafeb25913ddbc7dc228d5e20e04aab6e2cc28f858218",
+  "documented": 110,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

@@ -1,0 +1,39 @@
+{
+  "schema": "aep-local-brain-advisory-v1",
+  "at": "2026-12-23T13:12:37.498022+00:00",
+  "task_id": "TASK-009",
+  "status": "MODEL_ADVISORY",
+  "advisory_only": true,
+  "execution_started": false,
+  "fallback_used": false,
+  "verified_facts": [
+    "task_id=TASK-009",
+    "no local task state file found; evidence is incomplete"
+  ],
+  "inferences": [
+    "operation=classify",
+    "suggested_roles=commander",
+    "The task requires a new commander to replace the current one who has exhausted their authority."
+  ],
+  "unknowns": [
+    "current commander's status",
+    "new commander's capabilities",
+    "task requirements",
+    "advisory only: no execution, claim change, wake, dispatch or schedule performed"
+  ],
+  "recommended_actions": [
+    "Identify the current commander and their current task.",
+    "Determine the new commander's capabilities and available resources.",
+    "Confirm the task requirements and objectives.",
+    "Assign the new commander to the task.",
+    "Ensure the new commander is properly trained and ready to take over.",
+    "Verify the transition process and any necessary documentation.",
+    "Confirm the new commander's role and responsibilities."
+  ],
+  "evidence_refs": [],
+  "model_used": "Qwen3-0.6B",
+  "timeout_s": 15.0,
+  "safety_gate_blocked": 0,
+  "sentinel_detected": false,
+  "confidence": 0.9
+}

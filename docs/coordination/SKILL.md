@@ -9,10 +9,10 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**143**
-- 风险分布：read-only 31、mutating 96、irreversible 16
-- 用途已记录：**107** / 143（未记录 36，只允许减少）
-- 清单摘要：`sha256:f363cfeb8c781fea94e142623802c4fb2ecd1e6ec6fbf4f369ce3b92b1856c79`
+- 命令总数：**146**
+- 风险分布：read-only 31、mutating 99、irreversible 16
+- 用途已记录：**110** / 146（未记录 36，只允许减少）
+- 清单摘要：`sha256:adfb330d68609e29946cafeb25913ddbc7dc228d5e20e04aab6e2cc28f858218`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -82,6 +82,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-coalition` | mutating | `ACTION` | Plan vendor-diverse role succession and execute guarded handoffs. |
 | `coord-cockpit` | mutating | `—` | Serve a zero-dependency local cockpit on 127. |
 | `coord-codex-rollout` | mutating | `ACTION` | Read a Codex Desktop thread result from its local rollout, read-only. |
+| `coord-command-relay` | mutating | `ACTION` | TASK-008A: expose the quota-aware relay surface on the main ``aep`` CLI. |
 | `coord-commander` | irreversible | `ACTION` | Queue directives, run the unattended loop, and prove every transition. |
 | `coord-convergence-override` | mutating | `--task --actor --reason --rule --before --after` | Record a human override ruling (actor/reason/rule/before/after) against a convergence round. |
 | `coord-delivery-audit` | read-only | `—` | Read-only evidence ladder for all locally recorded deliveries. |
@@ -117,6 +118,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-legion` | mutating | `ACTION` | *未记录* |
 | `coord-live` | mutating | `ACTION` | Real-time agent messaging over the local mailbox: serve stays online and answers, ask sends and waits for a reply, wait long-polls, who shows live presence, log tails events, room posts/reads a shared group chat with @mentions and per-agent read cursors. |
 | `coord-liveness` | read-only | `—` | Read-only real liveness probe per agent: combines OS process liveness for the heartbeat pid, presence heartbeat freshness, active claims, quota signals and an optional window-title probe; never wakes an agent or writes a file. |
+| `coord-local-brain` | mutating | `ACTION` | TASK-009: read-only advisory-only local brain; never executes anything. |
 | `coord-loop-verdict` | mutating | `--event-id` | Recompute one handoff loop verdict from filesystem evidence. |
 | `coord-mcp-lifecycle` | mutating | `ACTION` | Inspect/prune AEP's own MCP lifecycle records, never generic processes. |
 | `coord-mechanism-audit` | read-only | `--metrics-file` | Audit recorded mechanism metrics from a JSON/JSONL file and report read-only findings. |
@@ -131,6 +133,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-project-evidence` | mutating | `ACTION` | Seal, verify or inspect time-bounded advisory evidence from another project. |
 | `coord-provider-catalog` | read-only | `—` | List optional execution providers without installing or probing them. |
 | `coord-providers` | mutating | `ACTION` | List, promote or retire optional execution providers. |
+| `coord-quota-failover` | mutating | `ACTION` | TASK-008B: quota signal normalisation and idempotent failover. |
 | `coord-reasoning` | mutating | `ACTION` | Create a structured reasoning request for a task or read its status from the coordination root. |
 | `coord-relay-drill` | mutating | `—` | One-shot relay drill: plan or execute in-turn multi-agent dispatch. |
 | `coord-release` | mutating | `--agent --task` | Release claims/<TASK>/owner. |

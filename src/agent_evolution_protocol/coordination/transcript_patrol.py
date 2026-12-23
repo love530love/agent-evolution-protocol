@@ -24,7 +24,7 @@ import subprocess
 import tempfile
 from typing import Any
 
-from . import process_info, transcript_bus, uia_argv
+from . import powershell7, process_info, transcript_bus, uia_argv
 
 BASE = Path(__file__).resolve().parent
 UIA = BASE / "wake_adapters" / "uia_session.ps1"
@@ -107,9 +107,11 @@ def capture(client: dict[str, Any], out_file: Path, timeout: int = 90) -> dict:
     result is therefore honest coverage information, not permission to focus a
     user window behind their back.
     """
-    pwsh = shutil.which("pwsh.exe")
-    if not pwsh:
-        return {"ok": False, "reason": "pwsh_missing"}
+    try:
+        pwsh = powershell7.resolve_pwsh7()
+    except powershell7.PowerShell7Missing:
+        return {"ok": False, "reason": "pwsh_missing",
+                "diagnostic_code": powershell7.DIAGNOSTIC_CODE}
     args = [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(UIA),
             "-Agent", client["agent"], "-ProcessName", client["process"],
             "-Mode", "observe", "-OutFile", str(out_file)]
