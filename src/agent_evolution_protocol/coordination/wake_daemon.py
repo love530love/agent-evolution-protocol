@@ -30,6 +30,8 @@ import sys
 import threading
 import time
 
+from agent_evolution_protocol.coordination import powershell7
+
 
 ROOT = Path(__file__).resolve().parent
 QUEUE = ROOT / "wake_queue"
@@ -275,10 +277,12 @@ def _consume_unlocked(path: Path, *, dry_run: bool = False) -> int:
         move_atomic(path, DONE)
         return 0
 
-    pwsh = shutil.which("pwsh.exe")
-    if not pwsh:
+    try:
+        pwsh = powershell7.resolve_pwsh7()
+    except powershell7.PowerShell7Missing as exc:
         append_log(dict(at=stamp(), status="adapter-error", id=aid, to=target,
-                        task=event.get("task"), error="PowerShell 7 (pwsh.exe) not found", monotonic=now))
+                        task=event.get("task"), error=str(exc),
+                        diagnostic_code=powershell7.DIAGNOSTIC_CODE, monotonic=now))
         move_atomic(path, FAILED)
         return 3
     cmd = [
@@ -732,10 +736,12 @@ def _adapter_transport(root: Path, agent: str):
         if not adapter.exists():
             return {"status": "PROVEN_NOT_SENT", "input_attempted": False,
                     "not_sent_evidence": f"adapter not found for {agent}"}
-        pwsh = shutil.which("pwsh.exe") or shutil.which("pwsh")
-        if not pwsh:
+        try:
+            pwsh = powershell7.resolve_pwsh7()
+        except powershell7.PowerShell7Missing as exc:
             return {"status": "PROVEN_NOT_SENT", "input_attempted": False,
-                    "not_sent_evidence": "PowerShell 7 (pwsh) not found"}
+                    "not_sent_evidence": str(exc),
+                    "diagnostic_code": powershell7.DIAGNOSTIC_CODE}
         outbox = Path(root) / "wake_watch_outbox"
         outbox.mkdir(parents=True, exist_ok=True)
         safe = re.sub(r"[^A-Za-z0-9_.-]", "_", event_id)[:100] or "wake"

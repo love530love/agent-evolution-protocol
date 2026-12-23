@@ -15,12 +15,11 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from typing import Any, Callable
 
-from . import roles_scaffold
+from . import powershell7, roles_scaffold
 
 SCHEMA = "aep-doctor-windows-probe-v1"
 
@@ -84,10 +83,11 @@ def _default_clipboard() -> dict:
 def _default_powershell_policy() -> dict:
     if os.name != "nt":
         return {"ok": False, "detail": "not Windows", "fix": "PowerShell policy check is Windows-only"}
-    exe = shutil.which("powershell.exe") or shutil.which("powershell") or shutil.which("pwsh")
-    if not exe:
-        return {"ok": False, "detail": "PowerShell executable not found",
-                "fix": "install Windows PowerShell 5.1 or PowerShell 7 (pwsh)"}
+    try:
+        exe = powershell7.resolve_pwsh7()
+    except powershell7.PowerShell7Missing as exc:
+        return {"ok": False, "detail": str(exc),
+                "fix": "install PowerShell 7 (pwsh.exe); Windows PowerShell 5.1 is not accepted"}
     try:
         completed = subprocess.run(
             [exe, "-NoProfile", "-NonInteractive", "-Command", "Get-ExecutionPolicy"],

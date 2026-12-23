@@ -16,6 +16,7 @@ from pathlib import Path, PureWindowsPath
 
 from agent_evolution_protocol.coordination import a11y
 from agent_evolution_protocol.coordination import input_routing
+from agent_evolution_protocol.coordination import powershell7
 from agent_evolution_protocol.coordination import process_info
 from agent_evolution_protocol.coordination import session_attestation
 from agent_evolution_protocol.coordination import session_fingerprint
@@ -479,9 +480,10 @@ class PowerShellUiaDriver:
     """Native UIA first; exact OCR composer hint only for opaque clients."""
 
     def __init__(self):
-        self.pwsh = shutil.which("pwsh.exe")
-        if not self.pwsh:
-            raise RelayError("PowerShell 7 (pwsh.exe) is required")
+        try:
+            self.pwsh = powershell7.resolve_pwsh7()
+        except powershell7.PowerShell7Missing as exc:
+            raise RelayError(str(exc)) from exc
 
     @staticmethod
     def _ui_env(profile: dict) -> dict[str, str]:

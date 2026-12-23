@@ -73,11 +73,12 @@ def check(workspace: Path) -> dict:
         "verify with the project runtime, not the system python"))
 
     # ---- optional tier ---------------------------------------------------
-    pwsh = shutil.which("pwsh") or ""
-    if not pwsh and os.environ.get("ProgramFiles"):
-        candidate = Path(os.environ["ProgramFiles"]) / "PowerShell" / "7" / "pwsh.exe"
-        if candidate.is_file():
-            pwsh = str(candidate)
+    from . import powershell7
+
+    try:
+        pwsh = powershell7.resolve_pwsh7()
+    except powershell7.PowerShell7Missing:
+        pwsh = ""
     pwsh_ok = bool(pwsh and Path(pwsh).is_file())
     checks.append(_row("powershell7", "optional", pwsh_ok,
         "PWSH7_OK" if pwsh_ok else "PWSH7_MISSING",

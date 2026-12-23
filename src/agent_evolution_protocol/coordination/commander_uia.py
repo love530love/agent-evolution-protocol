@@ -21,16 +21,17 @@ from agent_evolution_protocol.coordination import client_registry as registry
 from agent_evolution_protocol.coordination import session_fingerprint
 from agent_evolution_protocol.coordination import transcript_bus as bus
 from agent_evolution_protocol.coordination import transport_cdp as cdp
+from agent_evolution_protocol.coordination import powershell7
 from agent_evolution_protocol.coordination import uia_argv
 from agent_evolution_protocol.coordination import ui_fallback
 from agent_evolution_protocol.coordination.commander_base import _root, now
 
 
 def _pwsh() -> str:
-    executable = shutil.which("pwsh.exe")
-    if not executable:
-        raise RuntimeError("PowerShell 7 (pwsh.exe) is required for desktop adapters")
-    return executable
+    try:
+        return powershell7.resolve_pwsh7()
+    except powershell7.PowerShell7Missing as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 def _uia_deliver(root: Path, agent: str, text: str, event_id: str, *,
