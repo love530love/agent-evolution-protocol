@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.28 — Independent Review & Adversarial Consensus (IRAC)
+
+Optional read-only review layer synthesising Google AI Mode (GO, TASK-011..013) and ChatGPT (GO with conditions, TASK-028A..028F) reviews of the "process roles, not job titles" proposal. Contract and traceability: `docs/v0.7.28/IRAC_CONTRACT.zh-CN.md`, `docs/v0.7.28/traceability-matrix.md`.
+
+- **TASK-011 / 028A — Single-writer role guard** — `coordination/role_write_guard.py` plus `roles_scaffold.read_flow_policy`, `safety_gate.evaluate_role_write` and optional `PolicyExecutor(actor_role=..., single_writer_mode=..., coord_root=..., fence=...)`. `researcher` / `advisor_a` / `advisor_b` / `reviewer` writes are denied with `ROLE_READ_ONLY_VIOLATION`; `leader` cannot bypass the `ExecutionFenceContext`-bound executor path (`LEADER_WRITE_REQUIRES_FENCE`). Inert unless `single_writer_mode` is explicitly enabled.
+- **TASK-012 / 028B/C — `coordination/blind_council.py` + `coord-blind-council`** — `ReviewEnvelope` bound to `fence_token` / `source_hash` / `artifact_hash`, L2 back-to-back advisor envelopes with identical source snapshot and no peer output, blind reviewer input whitelist, researcher fact/opinion separation, structured submissions, deterministic divergence matrix, `artifact_hash` TOCTOU check, evidence-independence degradation, conservative four-state verdict (`PASS` / `PASS_WITH_FINDINGS` / `BLOCKED` / `INCOMPLETE`); `INCOMPLETE` never interpreted as `PASS`. Optional record-only persistence uses the existing `state_store.state_lock`; no new state machine, second lock, ledger edit or auto-dispatch.
+- **Skill manifest ratchet** — 147 commands / 111 documented / 36 undocumented; `coord-skill-manifest check` `in_sync=true`.
+- **Verification** — 31 new deterministic tests covering T01..T12 and F01..F10 plus role-guard/CLI integration; full regression `3828 passed / 17 skipped / 1279 subtests passed`, `PYTEST_EXIT=0`, zero fatal exceptions, zero safe-delete blocks; `coord-skill-manifest check` `in_sync=true`.
+
 ## 0.7.27 — Windows Reliability & Autonomous Handoff
 
 Requested: harden Windows unattended reliability, add a project-bundled advisory-only local brain, and enable quota/liveness-driven bounded handoff without opening production auto-dispatch. Two external AI reviewers (ChatGPT + Google AI Mode) cross-aligned the contracts and release gate; see `docs/v0.7.27/` and `docs/v0.7.27/fault-injection-traceability-matrix.md`.

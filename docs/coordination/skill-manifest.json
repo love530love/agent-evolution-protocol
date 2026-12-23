@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 99,
+    "mutating": 100,
     "read-only": 31
   },
   "commands": [
@@ -970,6 +970,31 @@
       "name": "coord-battle-order",
       "purpose": "Issue a battle order to agents or read the status of one battle order task.",
       "risk": "irreversible"
+    },
+    {
+      "arguments": [
+        {
+          "choices": [
+            "envelopes",
+            "role-guard",
+            "verify-hash"
+          ],
+          "dest": "action",
+          "flags": [],
+          "kind": "positional",
+          "nargs": "A...",
+          "required": true
+        }
+      ],
+      "documented": true,
+      "name": "coord-blind-council",
+      "purpose": "v0.",
+      "risk": "mutating",
+      "subcommands": [
+        "envelopes",
+        "role-guard",
+        "verify-hash"
+      ]
     },
     {
       "arguments": [],
@@ -9922,9 +9947,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 146,
-  "digest": "sha256:adfb330d68609e29946cafeb25913ddbc7dc228d5e20e04aab6e2cc28f858218",
-  "documented": 110,
+  "count": 147,
+  "digest": "sha256:4d738c3811304516c9c4164125bd9a4954ceedc7987fa69aa96aec8b73ecb5bd",
+  "documented": 111,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

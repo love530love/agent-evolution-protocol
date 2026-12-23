@@ -5083,6 +5083,17 @@ def coord_quota_failover(args: argparse.Namespace) -> None:
     print(json.dumps(quota_failover.handle(args), ensure_ascii=False, indent=2))
 
 
+def coord_blind_council(args: argparse.Namespace) -> None:
+    """v0.7.28 IRAC: read-only blind envelopes and role guard (no execution authority)."""
+    from agent_evolution_protocol.coordination import blind_council
+
+    args.coord_root = coord_root(args)
+    result = blind_council.handle(args)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if result.get("outcome") == "BLOCKED":
+        raise SystemExit(2)
+
+
 def coord_agentd(args: argparse.Namespace) -> None:
     """Resident loopback service: readiness, dispatch queue and order state."""
     from agent_evolution_protocol.coordination import agentd
@@ -6611,6 +6622,17 @@ def build_parser() -> argparse.ArgumentParser:
             continue
         quota_command._add_action(action)
     quota_command.set_defaults(func=coord_quota_failover)
+
+    # v0.7.28 IRAC: read-only independent review layer.
+    from agent_evolution_protocol.coordination import blind_council
+    council_command = commands.add_parser(
+        "coord-blind-council",
+        help="IRAC read-only blind envelopes, divergence and role guard (no execution authority)")
+    for action in blind_council.build_parser()._actions:
+        if action.dest in ("help", "coord_root"):
+            continue
+        council_command._add_action(action)
+    council_command.set_defaults(func=coord_blind_council)
 
     assign = commands.add_parser("coord-assign", help="assign a task through the mailbox: DAG node + lease + order in one call")
     assign.add_argument("--workspace", required=True); assign.add_argument("--task", required=True)

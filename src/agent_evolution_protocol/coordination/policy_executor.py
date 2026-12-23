@@ -35,6 +35,7 @@ from agent_evolution_protocol.coordination import (
     conversation_journal,
     desktop_providers,
     physical_delivery,
+    role_write_guard,
     safety_gate,
     shared_feed,
     vision_grounding,
@@ -288,7 +289,11 @@ class PolicyExecutor:
                  probe: Callable[[], dict[str, Any]] | None = None,
                  delivery_marker: str = "",
                  approval_root: str | os.PathLike | None = None,
-                 approval_id: str = ""):
+                 approval_id: str = "",
+                 actor_role: str = "",
+                 single_writer_mode: bool | None = None,
+                 coord_root: str | os.PathLike | None = None,
+                 fence: Any = None):
         if max_steps < 1:
             raise ValueError("max_steps must be positive")
         if safety_policy is None and managed:
@@ -311,6 +316,10 @@ class PolicyExecutor:
         self.delivery_marker = str(delivery_marker or "")
         self.approval_root = Path(approval_root) if approval_root is not None else None
         self.approval_id = str(approval_id or "")
+        self.actor_role = str(actor_role or "")
+        self.single_writer_mode = single_writer_mode
+        self.coord_root = coord_root
+        self.fence = fence
         self.confirmation: dict[str, Any] | None = None
         self.approval_consumption: dict[str, Any] | None = None
         self.steps: list[Step] = []
@@ -378,6 +387,18 @@ class PolicyExecutor:
                 break
             step = Step(index=index, action=instruction["action"], operation=operation,
                         arguments=instruction["arguments"])
+            if self.actor_role:
+                mode = role_write_guard.single_writer_enabled(
+                    self.coord_root, override=self.single_writer_mode)
+                guard = role_write_guard.check_role_write(
+                    self.actor_role, operation, single_writer_mode=mode,
+                    arguments=instruction["arguments"], fence=self.fence)
+                if not guard["allowed"]:
+                    step.note = f"role guard denied: {guard['diagnostic_code']} ({guard['reason']})"
+                    step.verified = False
+                    stopped = f"{guard['diagnostic_code']}:{guard['reason']}"
+                    self.steps.append(step)
+                    break
             if self.safety_policy is not None:
                 decision = safety_gate.evaluate_plan_step(
                     operation, instruction["arguments"], policy=self.safety_policy,

@@ -154,7 +154,26 @@ def pool(root: str | os.PathLike, name: str) -> list[str]:
     return _clean_agents(raw if isinstance(raw, list) else [])
 
 
+def read_flow_policy(root: str | os.PathLike) -> dict:
+    """Read the optional v0.7.28 flow-role policy without mutating anything.
+
+    Returns ``{"single_writer_mode": bool, "flow_roles": {...}}``.  Missing or
+    malformed data is treated as ``single_writer_mode=False`` (inert).
+    """
+    try:
+        data = json.loads(roles_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        return {"single_writer_mode": False, "flow_roles": {}}
+    flow = data.get("flow_roles")
+    return {
+        "single_writer_mode": data.get("single_writer_mode") is True,
+        "flow_roles": flow if isinstance(flow, dict) else {},
+    }
+
+
 __all__ = [
     "SCHEMA", "ROLES_PARTS", "ROLE_NAMES", "POOL_NAMES", "roles_path",
-    "build_scaffold", "ensure_scaffold", "read_roles", "pool",
+    "build_scaffold", "ensure_scaffold", "read_roles", "pool", "read_flow_policy",
 ]

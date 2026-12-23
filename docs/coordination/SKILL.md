@@ -9,10 +9,10 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**146**
-- 风险分布：read-only 31、mutating 99、irreversible 16
-- 用途已记录：**110** / 146（未记录 36，只允许减少）
-- 清单摘要：`sha256:adfb330d68609e29946cafeb25913ddbc7dc228d5e20e04aab6e2cc28f858218`
+- 命令总数：**147**
+- 风险分布：read-only 31、mutating 100、irreversible 16
+- 用途已记录：**111** / 147（未记录 36，只允许减少）
+- 清单摘要：`sha256:4d738c3811304516c9c4164125bd9a4954ceedc7987fa69aa96aec8b73ecb5bd`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -65,6 +65,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-autonomous` | mutating | `—` | One bounded duty-officer pass: sense, judge, decide, optional act, loop. |
 | `coord-autonomous-drill` | mutating | `—` | Fault-injection drill for the autonomous coordinator, isolated by default. |
 | `coord-battle-order` | irreversible | `—` | Issue a battle order to agents or read the status of one battle order task. |
+| `coord-blind-council` | mutating | `ACTION` | v0. |
 | `coord-bootstrap` | mutating | `—` | Create the coordination directory skeleton (messages, acks, sessions, wake queues, task_states, claims) and default session files. |
 | `coord-bridge-deliver` | mutating | `--agent --text` | Reference physical-delivery bridge for wake adapters. |
 | `coord-capabilities` | mutating | `ACTION` | Declare an agent's capability chips/compilers/strengths with evidence and TTL, or match agents against a required chip, compiler or strength. |

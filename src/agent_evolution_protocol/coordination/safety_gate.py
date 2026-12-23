@@ -756,6 +756,21 @@ def evaluate(kind: str, value: Any, *, policy: str = "smart",
                      platform=platform, value=value, label=label, downgraded=downgraded)
 
 
+def evaluate_role_write(role: Any, operation: Any, *, single_writer_mode: bool | None = None,
+                        arguments: Mapping[str, Any] | None = None,
+                        fence: Any = None, root: Any = None) -> dict:
+    """Optional v0.7.28 identity-aware write guard (inert by default).
+
+    Delegates to :mod:`role_write_guard`; does not change the content-level
+    ``evaluate`` / ``evaluate_plan_step`` semantics.
+    """
+    from . import role_write_guard
+    mode = role_write_guard.single_writer_enabled(
+        root, override=single_writer_mode)
+    return role_write_guard.check_role_write(
+        role, operation, single_writer_mode=mode, arguments=arguments, fence=fence)
+
+
 def evaluate_plan_step(operation: str, arguments: Mapping[str, Any], *,
                        policy: str = "smart", platform: str | None = None,
                        window: Any = None) -> dict | None:
