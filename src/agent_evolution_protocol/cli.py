@@ -4121,6 +4121,43 @@ def coord_convergence_override(args: argparse.Namespace) -> int:
     return 0
 
 
+def coord_timeout_recovery(args: argparse.Namespace) -> int:
+    """Inspect Timeout Artifact Recovery records or classify a timeout by ownership (read-only)."""
+    from agent_evolution_protocol.coordination import timeout_recovery
+
+    action = str(getattr(args, "action", "") or "list")
+    try:
+        if action == "classify":
+            source = str(getattr(args, "source", "") or "").strip()
+            if not source:
+                raise ProtocolError("--action classify requires --source")
+            payload = timeout_recovery.classify_timeout(
+                source,
+                claim_timeout_seconds=getattr(args, "claim_timeout_seconds", None))
+        elif action == "show":
+            task = str(getattr(args, "task", "") or "").strip()
+            attempt = str(getattr(args, "attempt_id", "") or "").strip()
+            if not task or not attempt:
+                raise ProtocolError("--action show requires --task and --attempt-id")
+            record = timeout_recovery.read_record(
+                coord_root(args), task_id=task, attempt_id=attempt)
+            payload = {"schema": timeout_recovery.SCHEMA_VERSION,
+                       "found": record is not None, "record": record}
+        elif action == "list":
+            payload = {
+                "schema": timeout_recovery.SCHEMA_VERSION,
+                "records": timeout_recovery.list_records(
+                    coord_root(args),
+                    task_id=str(getattr(args, "task", "") or "").strip()),
+            }
+        else:
+            raise ProtocolError(f"unknown action: {action}")
+    except timeout_recovery.TimeoutRecoveryError as exc:
+        raise ProtocolError(str(exc)) from exc
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
 def coord_cockpit(args: argparse.Namespace) -> int:
     """Serve the local loopback cockpit, or print one read-only state snapshot with --state-only."""
     from agent_evolution_protocol.coordination import cockpit_server
@@ -6074,6 +6111,18 @@ def build_parser() -> argparse.ArgumentParser:
     override_cmd.add_argument("--continue-auto-evolution", action="store_true", help="explicitly continue automatic evolution after the ruling (requires --authorization-source)")
     override_cmd.add_argument("--authorization-source", default=None, help="authorization source when --continue-auto-evolution is enabled")
     override_cmd.set_defaults(func=coord_convergence_override)
+
+    timeout_cmd = commands.add_parser(
+        "coord-timeout-recovery",
+        help="inspect timeout artifact recovery records or classify a timeout by ownership (read-only)",
+        description="Read-only Timeout Artifact Recovery surface (TASK-004): classify a timeout by its owning layer (DELIVERY_TIMEOUT / AGENT_EXECUTION_TIMEOUT / ARTIFACT_RECONCILIATION_TIMEOUT), list persisted recovery records under coordination/recovery/, or show one attempt's record. Never writes state, never terminates processes and never verifies recovered artifacts: TIMEOUT_WITH_ARTIFACTS still requires the TASK-002 Evidence Gate.",
+    )
+    timeout_cmd.add_argument("--action", choices=("classify", "show", "list"), default="list", help="classify a timeout source, show one attempt record, or list records (default: list)")
+    timeout_cmd.add_argument("--source", default=None, help="classify: timeout owner layer (adapter|claim|reconciliation)")
+    timeout_cmd.add_argument("--claim-timeout-seconds", type=int, default=None, help="classify: claim timeout seconds clamped to 30..86400 (default 600)")
+    timeout_cmd.add_argument("--task", default=None, help="task id filter for list, or task id for show")
+    timeout_cmd.add_argument("--attempt-id", default=None, help="attempt id for show")
+    timeout_cmd.set_defaults(func=coord_timeout_recovery)
 
     cockpit_cmd = commands.add_parser(
         "coord-cockpit",

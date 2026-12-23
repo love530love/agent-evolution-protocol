@@ -145,13 +145,18 @@ def write_json(path: Path, data: dict) -> None:
     write_json_atomic(path, data, indent=2)
 
 
-def claim_deadline(event: dict) -> str:
-    seconds = event.get("claim_timeout_seconds", 600)
+def _load_timeout_recovery():
+    """Load the TASK-004 policy module in both package and direct-file modes."""
     try:
-        seconds = int(seconds)
-    except (TypeError, ValueError):
-        seconds = 600
-    seconds = max(30, min(seconds, 86400))
+        from . import timeout_recovery
+    except ImportError:  # direct source-file loader used by legacy tests
+        from agent_evolution_protocol.coordination import timeout_recovery
+    return timeout_recovery
+
+
+def claim_deadline(event: dict) -> str:
+    seconds = _load_timeout_recovery().clamp_claim_timeout(
+        event.get("claim_timeout_seconds", 600))
     return datetime.fromtimestamp(time.time() + seconds, timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
@@ -290,6 +295,18 @@ def _consume_unlocked(path: Path, *, dry_run: bool = False) -> int:
         completed = subprocess.run(cmd, cwd=str(ROOT.parent.parent), text=True,
                                    encoding="utf-8", errors="replace",
                                    capture_output=True, timeout=60, check=False)
+    except subprocess.TimeoutExpired:
+        # TASK-004 DELIVERY_TIMEOUT: the adapter request ended, the subtask
+        # did not necessarily end, and input may already have been submitted.
+        classified = _load_timeout_recovery().classify_timeout("adapter")
+        append_log(dict(at=stamp(), status="adapter-timeout", id=aid, to=target,
+                        task=event.get("task"),
+                        timeout_kind=classified["timeout_kind"],
+                        timeout_seconds=classified["limit_seconds"],
+                        delivery_call_ended=True, subtask_ended=False,
+                        error="TimeoutExpired", monotonic=now))
+        move_atomic(path, FAILED)
+        return 3
     except Exception as exc:  # noqa: BLE001
         append_log(dict(at=stamp(), status="adapter-error", id=aid, to=target, task=event.get("task"), error=str(exc), monotonic=now))
         move_atomic(path, FAILED)
@@ -728,11 +745,28 @@ def _adapter_transport(root: Path, agent: str):
             "sender": "coord-watch", "task": "WATCH", "reason": text,
             "deliver_text": text, "at": stamp(),
         }, ensure_ascii=False), encoding="utf-8")
-        completed = subprocess.run(
-            [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(adapter),
-             "-WakeFile", str(wake_file)],
-            cwd=str(Path(root).parent), text=True, encoding="utf-8", errors="replace",
-            capture_output=True, timeout=60, check=False)
+        try:
+            completed = subprocess.run(
+                [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(adapter),
+                 "-WakeFile", str(wake_file)],
+                cwd=str(Path(root).parent), text=True, encoding="utf-8", errors="replace",
+                capture_output=True, timeout=60, check=False)
+        except subprocess.TimeoutExpired:
+            # TASK-004: the adapter request timed out (DELIVERY_TIMEOUT).  This
+            # only proves the delivery call ended; the subtask may still be
+            # running and the adapter may already have submitted input, so the
+            # router must treat the attempt as UNCERTAIN and never replay it.
+            classified = _load_timeout_recovery().classify_timeout("adapter")
+            return {
+                "status": "FAILED",
+                "event_id": event_id,
+                "timeout_kind": classified["timeout_kind"],
+                "timeout_seconds": classified["limit_seconds"],
+                "delivery_call_ended": True,
+                "subtask_ended": False,
+                "input_attempted": True,
+                "error": "TimeoutExpired",
+            }
         report = adapter_report(completed.stdout)
         report["returncode"] = completed.returncode
         evidence = structured_wake_evidence(completed.stdout)

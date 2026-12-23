@@ -116,6 +116,29 @@ def log_path(root: str | os.PathLike, component: str) -> Path:
     return supervisor_dir(root) / LOG_DIR / f"{component}.log"
 
 
+def _command_line(cmd: list[str]) -> str:
+    parts = [str(part) for part in cmd]
+    if os.name == "nt":
+        try:
+            return subprocess.list2cmdline(parts)
+        except Exception:  # noqa: BLE001 - evidence must not break spawning
+            pass
+    return " ".join(parts)
+
+
+def _process_started_token(pid: Any) -> str:
+    """Capture the child creation time used as the PID-reuse guard (TASK-004)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return ""
+    try:
+        from . import process_identity
+
+        value = process_identity.started_at(pid)
+    except Exception:  # noqa: BLE001 - identity is best-effort evidence
+        return ""
+    return value.isoformat(timespec="microseconds") if value else ""
+
+
 def rotate_log(path: str | os.PathLike, *, max_bytes: int = LOG_MAX_BYTES,
                backups: int = LOG_BACKUPS) -> bool:
     """Size-based log rotation using only the standard library.
@@ -468,6 +491,7 @@ class Supervisor:
         self._sleep = sleep
         self._python = python
         self._env = _child_env(env)
+        self._execution_id = f"coord-supervisor:{os.getpid()}:{uuid4().hex[:12]}"
         self._procs: dict[str, Any] = {}
         self._handles: dict[str, Any] = {}
         self._started_epoch: dict[str, float] = {}
@@ -494,6 +518,7 @@ class Supervisor:
         self._state["supervisor"].update({
             "pid": os.getpid(),
             "status": "starting",
+            "execution_id": self._execution_id,
             "started_at": _iso(self._clock()),
             "updated_at": _iso(self._clock()),
             "cycle": 0,
@@ -559,17 +584,23 @@ class Supervisor:
         restart = name in self._ever_started
         self._ever_started.add(name)
         row = self._state["components"][name]
+        started_token = _process_started_token(getattr(proc, "pid", None))
         row.update({
             "status": "running",
             "pid": getattr(proc, "pid", None),
             "started_at": _iso(now),
             "last_error": "",
+            "command_line": _command_line(cmd),
+            "process_started_at": started_token,
+            "handle_source": "supervisor_process_handle",
         })
         if restart:
             row["restarts"] = int(row.get("restarts") or 0) + 1
         self._next_restart[name] = 0.0
         self._audit("component_started", component=name, pid=row["pid"],
-                    restart=restart, command=cmd)
+                    restart=restart, command=cmd,
+                    process_started_at=started_token,
+                    handle_source="supervisor_process_handle")
 
     def _close_handle(self, name: str) -> None:
         handle = self._handles.pop(name, None)
@@ -625,10 +656,94 @@ class Supervisor:
         self._close_handle(name)
         self._record_exit(name, code, now, uptime=max(0.0, now - started))
 
-    def _stop_child(self, name: str, proc: Any) -> None:
+    def _termination_target(self, name: str, proc: Any,
+                            row: dict[str, Any]) -> dict[str, Any]:
+        """Describe a managed child for the TASK-004 termination whitelist."""
+        from . import timeout_recovery
+
         pid = getattr(proc, "pid", None)
+        started = str(row.get("process_started_at") or "")
+        if not started and isinstance(pid, int):
+            started = _process_started_token(pid)
+        real_process = isinstance(proc, subprocess.Popen)
+        if real_process:
+            identity = (timeout_recovery.verify_target_identity(pid, started)
+                        if started else None)
+        else:
+            # Test double: there is no real OS process to verify, but the
+            # fake still models a child created and held by this supervisor.
+            identity = True
+        return {
+            "pid": pid,
+            "ppid": os.getpid(),
+            "command_line": str(row.get("command_line") or ""),
+            "execution_id": self._execution_id,
+            "created_by_current_execution": True,
+            "handle_source": str(row.get("handle_source")
+                                 or "supervisor_process_handle"),
+            "identity_verified": identity,
+            "grace_elapsed": False,
+            "process_started_at": started,
+        }
+
+    def _termination_record(self, target: dict[str, Any],
+                            decision: dict[str, Any], proc: Any, *,
+                            forced: bool,
+                            wait_seconds: float | None = None,
+                            fallback: str = "") -> dict[str, Any]:
+        from . import timeout_recovery
+
+        at = _iso(self._clock())
+        exit_code = getattr(proc, "returncode", None)
+        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+            exit_code = None
+        measured = (round(float(wait_seconds), 3)
+                    if isinstance(wait_seconds, (int, float))
+                    and not isinstance(wait_seconds, bool) else None)
+        try:
+            record = timeout_recovery.build_termination_record(
+                target=target, decision=decision, at=at,
+                exit_code=exit_code, forced=bool(forced),
+                wait_seconds=wait_seconds)
+            if fallback:
+                record["fallback"] = fallback
+            return record
+        except timeout_recovery.TimeoutRecoveryError:
+            return {
+                "schema": timeout_recovery.TERMINATION_SCHEMA,
+                "pid": target.get("pid"),
+                "ppid": target.get("ppid"),
+                "command_line": target.get("command_line", ""),
+                "handle_source": target.get("handle_source", ""),
+                "execution_id": target.get("execution_id", ""),
+                "process_started_at": target.get("process_started_at", ""),
+                "at": at,
+                "exit_code": exit_code,
+                "forced": bool(forced),
+                "wait_seconds": measured,
+                "authorized": False,
+                "reason_code": str(decision.get("reason_code") or ""),
+                "command": None,
+                "fallback": fallback,
+                "error": "",
+            }
+
+    def _stop_child(self, name: str, proc: Any) -> None:
+        from . import timeout_recovery
+
+        pid = getattr(proc, "pid", None)
+        row = self._state["components"].get(name, {})
+        target = self._termination_target(name, proc, row)
+        graceful = timeout_recovery.authorize_termination(
+            target, execution_id=self._execution_id, force=False)
         self._audit("component_stopping", component=name, pid=pid)
+        started_at = self._clock()
         forced = False
+        decision = graceful
+        fallback = "" if graceful["allowed"] else "handle_terminate"
+        # Handle-bound graceful stop: Popen.terminate() targets the process
+        # object held by this supervisor, not a PID lookup, so it runs even
+        # when the PID identity could not be verified.
         try:
             proc.terminate()
         except Exception:  # noqa: BLE001 - already gone
@@ -636,14 +751,34 @@ class Supervisor:
         try:
             proc.wait(timeout=self.grace_seconds)
         except subprocess.TimeoutExpired:
-            forced = bool(_force_kill(proc))
+            force_target = dict(target, grace_elapsed=True)
+            decision = timeout_recovery.authorize_termination(
+                force_target, execution_id=self._execution_id, force=True)
+            if decision["allowed"]:
+                forced = bool(_force_kill(proc))
+                fallback = ""
+            else:
+                # Whitelist refused the PID-based tree kill: fall back to the
+                # process-handle kill (Popen.kill targets the held handle, not
+                # a PID lookup) and keep the denial reason in the audit.
+                try:
+                    proc.kill()
+                    forced = True
+                    fallback = "handle_kill"
+                except Exception:  # noqa: BLE001 - already gone
+                    pass
             try:
                 proc.wait(timeout=self.grace_seconds)
             except Exception:  # noqa: BLE001 - best effort after kill
                 pass
         except Exception:  # noqa: BLE001 - fake/terminated process
             pass
-        self._audit("component_stopped", component=name, pid=pid, forced=forced)
+        elapsed = max(0.0, self._clock() - started_at)
+        termination = self._termination_record(
+            target, decision, proc, forced=forced, wait_seconds=elapsed,
+            fallback=fallback)
+        self._audit("component_stopped", component=name, pid=pid,
+                    forced=forced, termination=termination)
 
     def _shutdown(self) -> None:
         self._state["supervisor"]["status"] = "stopping"

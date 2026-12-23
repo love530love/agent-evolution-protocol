@@ -2,7 +2,7 @@
   "by_risk": {
     "irreversible": 16,
     "mutating": 96,
-    "read-only": 30
+    "read-only": 31
   },
   "commands": [
     {
@@ -6875,6 +6875,65 @@
       "arguments": [
         {
           "choices": [
+            "classify",
+            "list",
+            "show"
+          ],
+          "default": "list",
+          "dest": "action",
+          "flags": [
+            "--action"
+          ],
+          "help": "classify a timeout source, show one attempt record, or list records (default: list)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "source",
+          "flags": [
+            "--source"
+          ],
+          "help": "classify: timeout owner layer (adapter|claim|reconciliation)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "claim_timeout_seconds",
+          "flags": [
+            "--claim-timeout-seconds"
+          ],
+          "help": "classify: claim timeout seconds clamped to 30..86400 (default 600)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "task",
+          "flags": [
+            "--task"
+          ],
+          "help": "task id filter for list, or task id for show",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "attempt_id",
+          "flags": [
+            "--attempt-id"
+          ],
+          "help": "attempt id for show",
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-timeout-recovery",
+      "purpose": "Read-only Timeout Artifact Recovery surface (TASK-004): classify a timeout by its owning layer (DELIVERY_TIMEOUT / AGENT_EXECUTION_TIMEOUT / ARTIFACT_RECONCILIATION_TIMEOUT), list persisted recovery records under coordination/recovery/, or show one attempt's record.",
+      "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
+          "choices": [
             "record",
             "replay",
             "show",
@@ -9486,9 +9545,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 142,
-  "digest": "sha256:f6728364c85d7d0a0d50a958fd9c17a47d15b995f854164ddb7cc39e538d8c72",
-  "documented": 106,
+  "count": 143,
+  "digest": "sha256:f363cfeb8c781fea94e142623802c4fb2ecd1e6ec6fbf4f369ce3b92b1856c79",
+  "documented": 107,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {
