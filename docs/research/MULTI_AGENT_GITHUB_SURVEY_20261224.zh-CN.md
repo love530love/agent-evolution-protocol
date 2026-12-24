@@ -260,3 +260,65 @@
 - `.tools/gh_multi_agent_survey.json`（498 个仓库的 Star / fork / push / license / topics / 描述快照）
 - `.tools/gh_readme_digest.json`（25 个机制型仓库的 README 摘录）
 - `.tools/gh_multi_agent_survey.py`、`.tools/gh_readme_digest.py`（可复跑的只读采集脚本）
+
+---
+
+## 七、Google AI Mode × ChatGPT 对 P0 三项的交叉评审裁定（2026-12-25）
+
+同步方式：通过 AI Browser Bridge 将本报告与 P0-1/2/3 的最小落点、边界冲突问题分别发给 Google AI Mode（tab 663203911）与 ChatGPT（tab 663204267）；payload 见 `.tools/google_survey_p0_review.json`、`.tools/chatgpt_survey_p0_review.json`。
+
+### 7.1 共同总裁决
+
+| 项 | Google AI Mode | ChatGPT | 合并结论 |
+|---|---|---|---|
+| P0-1 收件人确认 + 精确产物哈希 | 条件 GO | 条件 GO | 加**事前**确认门与产物漂移失效复算；不替代事后三方 VERIFIED，不新增独立状态机 |
+| P0-2 Lease + Signal Decay | 条件 GO（严禁第二套租约权威） | 条件 GO（只读就绪度与领取状态） | **只做只读评分视图**；ExecutionFenceContext 保持唯一执行写入权威 |
+| P0-3 Ed25519 离线签收 | 条件 GO（Windows DPAPI 保护私钥，零新增 C 扩展优先） | 条件 GO（优先只读原型） | HMAC 保留、Ed25519 并存；独立公钥注册表 + 密钥生命周期先于生产接入 |
+| 生产执行权 / Fence / 预测 | 保持 v0.7.29 冻结 | 保持冻结 / NO-GO | 三项均不改变现有生产开关、Forecast 权限或 Fence 权威 |
+| 不引进清单 6 条 | 全部赞同 | 全部赞同，并补充 1 条 | 补充：**不因引入 Ed25519 就把 AEP 从 L2 应用隔离描述成 OS 级安全隔离** |
+
+双方一致反对把三项打包成一个大型 P0 改造：它们分属**任务授权证据、调度新鲜度、收据来源认证**三个不同安全域，须分别定义契约、测试与编号，分别决定是否进入后续版本。
+
+### 7.2 P0-1 具体边界（事前确认 ≠ VERIFIED）
+
+- 状态链（复用现有 `relay/team_dispatch` 生命周期，不建新状态机）：`ASSIGNED → AWAITING_RECIPIENT_CONFIRMATION → CONFIRMED_BEFORE_START → RUNNING → ARTIFACT_PRODUCED → PROOF_VERIFIED → INDEPENDENT_REVIEW`。
+- 确认信必须绑定：`task_id`、`attempt_id`、`dispatch_id`、`assignment_revision`、`recipient_identity`（已注册身份，非裸字符串）、`fencing_token`、`scope_hash`（覆盖任务要求/输入约束/允许修改范围/验收标准/产物类型）、一次性 `confirmation_nonce`、`confirmed_at`、`expires_at`；写入 `confirmations/<task_id>_<attempt_id>.json`（`open("x")` 一次性创建，受现有 `state_store` L3 锁保护），重复同确认返回 `ALREADY_CONFIRMED`，旧 fencing_token 或篡改 `brief_sha256`/`scope_hash` 直接拒绝；在**同一次原子状态转移**内验证 revision / nonce / scope_hash / attempt，消除「验信→改契约→用旧信启动」TOCTOU。
+- 产物漂移：VERIFIED 通过后工作区代码再变动 1 字节，证明状态自动翻转为 `PROOF_INVALIDATED_BY_ARTIFACT_DRIFT`（Google 称 `INVALIDATED_BY_ARTIFACT_DRIFT`），强迫重新 Reviewer 盲审；但**不反向删除已发生的确认历史**，仅标记 `CONFIRMATION_VALID_FOR_REVISION_N`。这补上 v0.7.28 `finalize_verdict` 只覆盖「提交瞬间」而未覆盖「过审后、下游消费前」的缺口。
+- 必要对抗测试：未确认即提交 `agent_result` 或推进阶段 → `START_NOT_CONFIRMED`；跨任务复制确认信 / 旧 revision / 旧 fence / 重放 nonce → 拒绝；过审后改 1 字节 → 证明失效翻转。
+
+### 7.3 P0-2 具体边界（三概念分离，禁止双租约权威）
+
+Google 给出的红线与 ChatGPT 的概念划分完全一致：
+
+```text
+ExecutionFenceContext = 唯一执行写入权威
+ClaimLease            = 调度领取状态
+SignalDecay           = 就绪度辅助评分
+Presence              = 观测事实
+```
+
+- `heartbeat stale ≠ Agent 已死亡`；`claim lease expired ≠ 原进程已退出`；`execution fence invalid = 旧执行者不得继续写入`。**明确反对用 Lease 过期推断 Agent 死亡或转移执行权**。
+- 正确落点：把 `signal_decay`（心跳年龄 + 最近有效事件响应时间）与 `claim_ttl_remaining` 封装为 `liveness_sentinel.py` / `quota_failover.py` 中的**只读候选排序因子**（Read-Only Readiness Decay Score），低于阈值降级 `DEGRADED_STALE`；不新增写入型 lease 表、不生成另一套可直接写业务状态的 fencing token、`lease_revision` 不得替代 `fencing_token`；不得增加自动重派、自动接管或自动终止进程。
+- 必要对抗测试：两节点同为 `ONLINE_IDLE`（A 心跳 55s 前、B 2s 前）→ 稳定优先 B；租约过期但 presence 陈旧 → 既非优先候选，也无法绕过 `ExecutionFenceContext` 写入；Lease 续租不能使已失效 Fence 重新有效。
+- ChatGPT 建议：落地前先验证现有 `claim` 机制是否真的缺少租约表达能力，不要因为外部项目有 Lease 就再造一套。
+
+### 7.4 P0-3 具体边界（双层信任，签名 ≠ 事实）
+
+- 信任结构：`Trusted Public Key Registry → Ed25519 Verification → Signed Receipt → HMAC / Hash Integrity → Artifact / Audit Data`。HMAC 保留为内部完整性机制；Ed25519 建立**可区分的签发者身份**（共享 HMAC 无法区分同密钥进程 A/B/C 中谁签发）。**禁止报告自携公钥并用该公钥自证身份**。
+- 签名对象 `aep-signed-receipt-v1` 至少绑定：`receipt_id`、`task_id`、`attempt_id`、`run_id`、`event_sequence`、`previous_receipt_hash`、`artifact_hash`、`evidence_hash`、`execution_status`、`signer_identity`、`key_id`、`key_epoch`、`purpose`（如 `CLOSURE_AUDIT`）、`issued_at`、`expires_at`；使用 RFC 8785 JCS 规范化序列化，明确算法版本与用途防跨用途复用。
+- Windows 落点（Google）：私钥**绝不放在工作区或 `coordination/` 内**，存 `%LOCALAPPDATA%\aep\keys\` 并用 Windows DPAPI（`crypt32.dll` / `CryptProtectData`，经 `ctypes` 调用、零第三方 C 扩展）加密；公钥登记表可公开置于工作区，带 `key_id` / `status(active|revoked)` / `valid_until`，历史收据保留验签上下文；若未安装 `cryptography` 则维持 `signature_mode="hmac"`，不破坏便携核心零依赖。
+- 不可越界声明：有效签名**只提高来源可验证性**，不自动提高内容真实性、事件真实性或 TRACE 等级；硬件密钥保护 ≠ OS 级进程隔离。
+- 必要对抗测试：篡改已签收收据或 Envelope 1 bit → `SIGNATURE_INVALID`；`revoked` 的 `key_id` 签发新收据 → 拒绝；工作区与 `coordination/` 任意子目录不存在私钥文件。
+
+### 7.5 建议执行顺序与编号纪律
+
+- **Google 顺序**：先保持 v0.7.29 代码冻结与静默长跑，先闭合长跑暴露的 `DEFECT-AEP-7301/7302/7303` 与 v0.7.28 AT12 / IRAC AT13；再 P0-1 + P0-2；最后 P0-3。
+- **ChatGPT 顺序**：P0-1 最小隔离原型 → P0-2 只读观察 → P0-3 离线签名原型；三项分别评审、分别编号、分别决定是否进入后续版本，不合并大版本任务。
+- **共识**：不扩大生产执行权限，不打开 TimesFM 生产与预测驱动执行。
+- **编号纪律**：新增测试/技术债须独立编号，**不得与 v0.7.28 AT12、v0.7.28 IRAC AT13 或 v0.7.29 Forecast AT13~AT18 混用编号**；不得把一项的闭合证据当作另一项的闭合证据。
+
+### 7.6 证据边界（如实披露）
+
+- ChatGPT 表示直接查看了 Squadra 与 Bernstein 的公开仓库说明/收据验证资料；对 `zkwasm/concord-plugin`、`rffanlab/l5mem` 未取得足以独立核验的源码证据，相关评价以本调研摘要为前提。
+- 双方均**未审计 commit `d385844` 或 AEP 当前 `main` 源码**，本轮是架构与安全边界裁定，不构成源码级审计签字、授权或生产变更批准。
+- 本轮是两位外部 AI 的意见记录，转写人 `workbuddy` 不冒充其身份 ACK，亦不将其答复等同于 AEP 官方回表。
