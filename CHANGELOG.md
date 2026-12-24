@@ -58,6 +58,14 @@ edit, no new lock, no TimesFM dependency in core.
   full regression `3900 passed / 17 skipped / 1279 subtests passed`,
   `PYTEST_EXIT=0`, zero fatal exceptions, zero safe-delete blocks;
   `coord-skill-manifest check` `in_sync=true`.
+- **Release & final verdicts** — `2da61bf` / Tag `v0.7.29` / Release
+  `https://github.com/love530love/agent-evolution-protocol/releases/tag/v0.7.29`;
+  CI 5/5 on main (`51510821890`), tag (`51510846081`) and feature
+  (`51510811453`). Google AI Mode: `PASS (Zero Blockers)` with 4 additional
+  stage-D admission gates; ChatGPT: formal release `PASS / GO`, production
+  TimesFM `NO-GO`, prediction-to-execution `NO-GO`, IRAC confidence calibration
+  permanent `NO-GO`. Stage D gates and independent technical debts recorded in
+  `docs/v0.7.29/TELEMETRY_FORECAST_CONTRACT.zh-CN.md` §6.
 
 ## 0.7.28 — Independent Review & Adversarial Consensus (IRAC)
 

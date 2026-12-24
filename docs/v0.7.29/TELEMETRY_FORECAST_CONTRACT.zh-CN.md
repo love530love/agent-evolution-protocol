@@ -59,3 +59,19 @@ TimesFM 不是 AEP 的“预测大脑”，也不进入 commander / executor / q
 ## 5. 生产启用门槛（未达成，默认关闭 TimesFM）
 
 按时间先后切分、滚动起点回测、禁止未来泄漏；MASE 比最佳 naive 改善 ≥10%；P10~P90 实际覆盖率 80%~95%；同误报率下提前量优于确定性规则；Google 建议 ≥64 步真实序列显著优于 Naive/5 步滑动平均且 RTX 3090 单次推理 <3s。足够真实序列尚未采集完成，故本版不下载权重、不宣称 TimesFM 实测胜出。
+
+## 6. 最终发版裁定与阶段 D 硬性准入（2026-12-24）
+
+发版基准：`2da61bf`，Tag `v0.7.29`，Release `https://github.com/love530love/agent-evolution-protocol/releases/tag/v0.7.29`。
+最终全量回归 `3900 passed / 17 skipped / 1279 subtests passed`、`PYTEST_EXIT=0`、零 fatal / 零 safe-delete；
+`coord-skill-manifest check in_sync=true`（148/112/36）；CI 三条均 5/5 全绿：
+main `51510821890`、tag `51510846081`、feature `51510811453`。
+
+- **Google AI Mode 最终裁定：`PASS（Zero Blockers）`**，并补充阶段 D 四项硬性准入：
+  1. 同一 `regime_key` 连续样本纯度：仅统计同一 `(agent_id, provider, delivery_mode)` 的连续非空有效观测桶，不得跨模型/跨投递通道拼接凑够 256 步；单一活动窗口内至少含连续 32 个无缺失采样步（TimesFM 单 patch 最小连续窗口）。
+  2. 业务分布覆盖度：非零负载/有效交互桶占比 ≥20%，防止长期空闲序列拉低误差、掩盖高峰失真。
+  3. 尾部与运维指标：阶段 D 对比报告必须输出 P90 漏报率（突增突破上界时未提前预警的比例）与有效提前量（分钟，<2 分钟对 checkpoint 无实际意义）。
+  4. 净收益晋级红线：TimesFM 2.5 在尾部指标与 MASE 上相对最优统计基线（如 `ewma` / `rolling_median`）提升 ≥10%，且单次端到端推理延迟（含进程拉起）稳定 <5 秒，才允许生产保留开启；否则永久保持纯标准库统计基线为默认引擎。
+- **ChatGPT 最终裁定：`正式发版验收 PASS / 发布状态 GO / 生产预测启用 NO-GO`**，确认 `NO_EXECUTOR_COUPLING`、HMAC 密钥未泄露、TimesFM 权重默认关闭；阶段 D 建议坚持 ≥1000 有效点、≥6 运行日、≥3 活动周期与滚动起点回测 + 置信区间。核心边界：「AEP 可以拥有预测能力，但预测能力不拥有执行权」。
+- **共同 NO-GO**：TimesFM 2.5 生产启用、预测触发自动派工/接力/checkpoint/failover/状态机变更、IRAC 置信度校准使用 TimesFM（永久 NO-GO）。
+- **独立追踪的技术债（不得用本版闭合冒充）**：v0.7.28 AT12 跨任务 Fence 重放、v0.7.28 IRAC AT13 评审结果消费时 Hash 二次验证（注意与 v0.7.29 Forecast AT13~AT18 非同一编号）、HMAC 密钥生命周期/轮换/撤销/版本标识/权限保护、Windows worker 清理竞态与 `WORKER_CLEANUP_INCOMPLETE`。
