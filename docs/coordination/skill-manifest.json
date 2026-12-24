@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 100,
+    "mutating": 101,
     "read-only": 31
   },
   "commands": [
@@ -7277,6 +7277,39 @@
       "arguments": [
         {
           "choices": [
+            "audit",
+            "baseline",
+            "export",
+            "report",
+            "sample",
+            "status",
+            "timesfm"
+          ],
+          "dest": "action",
+          "flags": [],
+          "kind": "positional",
+          "nargs": "A...",
+          "required": true
+        }
+      ],
+      "documented": true,
+      "name": "coord-telemetry-forecast",
+      "purpose": "v0.",
+      "risk": "mutating",
+      "subcommands": [
+        "audit",
+        "baseline",
+        "export",
+        "report",
+        "sample",
+        "status",
+        "timesfm"
+      ]
+    },
+    {
+      "arguments": [
+        {
+          "choices": [
             "classify",
             "list",
             "show"
@@ -9947,9 +9980,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 147,
-  "digest": "sha256:4d738c3811304516c9c4164125bd9a4954ceedc7987fa69aa96aec8b73ecb5bd",
-  "documented": 111,
+  "count": 148,
+  "digest": "sha256:1bae80254026d52cd1c90face78c39721b30f1b2fab759276911f43e6af0e9ce",
+  "documented": 112,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

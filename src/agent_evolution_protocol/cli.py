@@ -5094,6 +5094,14 @@ def coord_blind_council(args: argparse.Namespace) -> None:
         raise SystemExit(2)
 
 
+def coord_telemetry_forecast(args: argparse.Namespace) -> None:
+    """v0.7.29: read-only telemetry sampling and TimesFM 2.5 advisory (no execution authority)."""
+    from agent_evolution_protocol.coordination import telemetry_sampler
+
+    args.coord_root = coord_root(args)
+    print(json.dumps(telemetry_sampler.handle(args), ensure_ascii=False, indent=2))
+
+
 def coord_agentd(args: argparse.Namespace) -> None:
     """Resident loopback service: readiness, dispatch queue and order state."""
     from agent_evolution_protocol.coordination import agentd
@@ -6633,6 +6641,17 @@ def build_parser() -> argparse.ArgumentParser:
             continue
         council_command._add_action(action)
     council_command.set_defaults(func=coord_blind_council)
+
+    # v0.7.29: read-only telemetry + TimesFM 2.5 advisory layer.
+    from agent_evolution_protocol.coordination import telemetry_sampler
+    forecast_command = commands.add_parser(
+        "coord-telemetry-forecast",
+        help="read-only telemetry sampling, naive baselines and TimesFM 2.5 advisory")
+    for action in telemetry_sampler.build_parser()._actions:
+        if action.dest in ("help", "coord_root"):
+            continue
+        forecast_command._add_action(action)
+    forecast_command.set_defaults(func=coord_telemetry_forecast)
 
     assign = commands.add_parser("coord-assign", help="assign a task through the mailbox: DAG node + lease + order in one call")
     assign.add_argument("--workspace", required=True); assign.add_argument("--task", required=True)

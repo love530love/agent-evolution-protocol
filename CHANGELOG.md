@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.7.29 — Read-only Telemetry Sampling & TimesFM 2.5 Advisory
+
+Conditional GO from Google AI Mode and ChatGPT (2026-12-24): first accumulate real,
+equidistant telemetry before any foundation-model inference; IRAC confidence
+calibration is explicitly NO-GO. No production auto-dispatch, no ledger/state-machine
+edit, no new lock, no TimesFM dependency in core.
+
+- **v0.7.29-A — `coordination/telemetry_sampler.py` + `forecast_baseline.py`** — pure
+  stdlib read-only aggregation on 60s buckets by `(agent_id, metric)` across
+  `heartbeat_gap_seconds`, `presence_age_seconds`, `delivery_latency_p50/p90_ms`,
+  `wake_success_ratio`, `delivery_audit_gap_seconds`, `quota_exhausted_count` and
+  `remaining_budget_units`. Missing is never zero (`value=None`, `is_observed=False`,
+  explicit `quality_flags`); late events are never backfilled; `inactive_gap` masks
+  idle windows; collector health is recorded independently from agent health.
+  Series stages: `<32 INSUFFICIENT_HISTORY`, `32..127 SMOKE_ONLY`, `128..255
+  SHADOW_ELIGIBLE`, `256..499 COMPARISON_ELIGIBLE`, `>=500 + >=3 active windows
+  GO_ELIGIBLE`. Deterministic `last_value` / `rolling_median` / `ewma` /
+  `seasonal_naive` baselines with rolling-origin backtest, no future leakage,
+  MAE / MASE / Pinball / P10~P90 coverage / interval width / false-positive rate /
+  lead time.
+- **v0.7.29-B — `coordination/timesfm_advisory.py` + `timesfm_worker.py`** —
+  advisory-only `aep-timesfm-advisory-v1` with `ADVISORY_ONLY=true`,
+  `execution_started=false`, `EVIDENCE_CLASS=MODEL_PREDICTION` (or
+  `STATISTICAL_BASELINE` on fallback), `NOT_OBSERVED_FACT=true`,
+  `NOT_EXECUTION_AUTHORITY=true`. Isolated `.tools/timesfm-venv`, short-lived
+  two-phase child process, separate 180s startup / 10s inference budgets, timeout
+  kills child and degrades to baseline. TimesFM 2.5 `google/timesfm-2.5-200m-pytorch`
+  (`Apache-2.0`) only; TimesFM 3.0 non-commercial weights hard-rejected
+  (`LICENSE_VIOLATION_BLOCKED`). Fail-closed on irregular/gapped series, stale
+  telemetry, distribution shift, NaN / quantile crossing / snapshot mismatch;
+  command-shaped advisories stripped by safety gate.
+- **CLI `coord-telemetry-forecast`** — `status`, `audit`, `sample`, `export`,
+  `baseline evaluate`, `timesfm forecast`, `report latest`; `--auto-dispatch`,
+  `--auto-checkpoint`, `--auto-failover` and `--apply-risk` are deliberately not
+  implemented. Skill manifest ratchet: 148 commands / 112 documented /
+  36 undocumented; `coord-skill-manifest check` `in_sync=true`.
+- **v0.7.29-C — `coordination/forecast_artifact.py` + missing-bucket semantics** —
+  `ForecastArtifactEnvelope` binds source snapshot, model weights hash, model
+  revision, inference config and payload hash; consumer reads the exact bytes
+  once and returns a typed `ValidatedAdvisory` (AT14~AT18, no hash-then-reopen
+  TOCTOU); optional consumer-side HMAC key provides an independent trust root
+  against forged envelopes (ChatGPT AT25) and `ValidatedAdvisory` is a frozen
+  token-gated dataclass that cannot be constructed outside the consumer.
+  Missing buckets are split by semantics (`OBSERVATION_MISSING`,
+  `INACTIVE_GAP`, `NO_EVENT_IN_WINDOW`) with `segment_series` and no imputation;
+  `regime_key = provider|delivery_mode` prevents mixed regime prediction.
+  Windows child non-zero exit / CUDA crash maps to `WORKER_CRASHED` with
+  `STATISTICAL_BASELINE` fallback, and timeout cleanup uses `taskkill /T /F`
+  with exception swallowing.
+- **Verification** — 55 deterministic adversarial tests across
+  `tests/test_telemetry_sampler.py`, `tests/test_timesfm_advisory.py`,
+  `tests/test_forecast_artifact.py` (ChatGPT AT14~AT24) and
+  `tests/test_windows_worker_boundaries.py` (Google 3 boundary tests), including
+  a real two-phase subprocess protocol test with injected fake worker,
+  license/timeout/crash/NaN/quantile/snapshot/safety-gate fault injection;
+  full regression `3900 passed / 17 skipped / 1279 subtests passed`,
+  `PYTEST_EXIT=0`, zero fatal exceptions, zero safe-delete blocks;
+  `coord-skill-manifest check` `in_sync=true`.
+
 ## 0.7.28 — Independent Review & Adversarial Consensus (IRAC)
 
 Optional read-only review layer synthesising Google AI Mode (GO, TASK-011..013) and ChatGPT (GO with conditions, TASK-028A..028F) reviews of the "process roles, not job titles" proposal. Contract and traceability: `docs/v0.7.28/IRAC_CONTRACT.zh-CN.md`, `docs/v0.7.28/traceability-matrix.md`.
