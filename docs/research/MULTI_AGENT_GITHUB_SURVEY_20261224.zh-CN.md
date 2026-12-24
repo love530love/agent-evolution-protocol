@@ -321,4 +321,30 @@ Presence              = 观测事实
 
 - ChatGPT 表示直接查看了 Squadra 与 Bernstein 的公开仓库说明/收据验证资料；对 `zkwasm/concord-plugin`、`rffanlab/l5mem` 未取得足以独立核验的源码证据，相关评价以本调研摘要为前提。
 - 双方均**未审计 commit `d385844` 或 AEP 当前 `main` 源码**，本轮是架构与安全边界裁定，不构成源码级审计签字、授权或生产变更批准。
+
+### 7.7 长跑缺陷编号释义（Google 回复原文口径）
+
+Google 在建议执行顺序中提到「先闭合长跑暴露的 `DEFECT-AEP-7301/7302/7303`」，对应三个具体稳定性缺陷：
+
+| 编号 | 缺陷 | 性质 |
+|---|---|---|
+| `DEFECT-AEP-7301` | `coord_supervisor` 退出路径解耦 | 稳定性 / 退出路径 |
+| `DEFECT-AEP-7302` | 非关键游标 `LockTimeout` 容错 | 稳定性 / 锁容错 |
+| `DEFECT-AEP-7303` | 补齐 `completed_at` 遥测时间戳 | 遥测完整性 |
+
+三项属独立稳定性追踪，与 P0-1/2/3 及 v0.7.28 AT12 / IRAC AT13 均不得混用编号或互相充当闭合证据。
+
+### 7.8 ChatGPT 命名空间测试编号建议
+
+ChatGPT 明确反对使用裸编号 `AT01`、`AT13` 等，建议按安全域使用带命名空间的编号，并在每条测试记录写入 `test_namespace`、`test_id`、`origin_proposal`、`affected_contract`、`related_historical_debt`：
+
+| 提案 | 建议编号段 | 覆盖范围 |
+|---|---|---|
+| P0-1 确认与产物绑定 | `GOV-SRC-01` ～ `GOV-SRC-09` | Recipient Confirmation / Artifact Invalidation |
+| P0-2 Lease 与信号衰减 | `GOV-LEASE-01` ～ `GOV-LEASE-10` | Claim Lease / Signal Decay / Fence Non-Interference |
+| P0-3 签名与信任根 | `GOV-SIG-01` ～ `GOV-SIG-12` | Ed25519 / Key Lifecycle / Offline Verification |
+
+互斥声明：`GOV-SRC-*` 不属于 v0.7.28 IRAC AT12/AT13；`GOV-LEASE-*` 不属于 v0.7.29 Forecast AT13～AT18；`GOV-SIG-*` 不替代 Forecast AT25，也不自动关闭 HMAC 生命周期技术债；v0.7.28 IRAC AT02/03/10 的 L2 OS 隔离边界仍独立披露。
+
+ChatGPT 建议的三段式落地顺序：P0-1 只读设计与隔离原型（不接生产派工）→ P0-2 只读 Lease / Signal 观察器（先核查 `claim_conflicts.py` 是否已覆盖原子领取与冲突处理）→ P0-3 `closure_audit` 离线签名原型（软件测试密钥、固定公钥、轮换与撤销实验）→ 三项独立对抗评审，分别决定是否进入后续版本。
 - 本轮是两位外部 AI 的意见记录，转写人 `workbuddy` 不冒充其身份 ACK，亦不将其答复等同于 AEP 官方回表。
