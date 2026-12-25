@@ -109,23 +109,24 @@ def test_01_shutdown_cleans_children_when_l3_lock_busy(tmp_path, monkeypatch):
     root = _root(tmp_path)
     procs = [FakeProc(5201), FakeProc(5202), FakeProc(5203)]
     popen = FakePopen(list(procs))
-    real_write = cs.state_store.write_json_state
-    calls = {"n": 0}
 
-    def flaky_write(*args, **kwargs):
-        calls["n"] += 1
-        # Allow initial _prepare_state write, then simulate L3 lock contention on
-        # subsequent state writes (main-loop save -> finally _shutdown save).
-        if calls["n"] == 1:
-            return real_write(*args, **kwargs)
+    def always_busy(*args, **kwargs):
+        # Simulate L3 lock busy during startup write, main-loop writes AND shutdown saves.
         raise LockTimeout("workspace lock busy: simulated L3 state/.lock")
 
-    monkeypatch.setattr(cs.state_store, "write_json_state", flaky_write)
-    sup = _make_sup(root, tmp_path, popen)
+    monkeypatch.setattr(cs.state_store, "write_json_state", always_busy)
+    # Bounded run of 3 cycles so main-loop lock failures cannot loop forever; exits via max-cycles.
+    sup = _make_sup(root, tmp_path, popen, max_cycles=3)
     rc = sup.run()  # must NOT escape with LockTimeout
     assert isinstance(rc, int)
+    assert rc == 0, f"cleanup succeeded so rc should be 0, got {rc}"
     assert len(popen.spawned) == 3
     assert all(p.terminated or p.killed for p in procs), "children left running when state write failed"
+    # WP1: lock diagnostics were recorded to an independent file without needing L3 lock.
+    diag = root / "supervisor" / "lock_contention_diagnostics.jsonl"
+    assert diag.is_file()
+    rows = [json.loads(line) for line in diag.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(r.get("exit_path") in ("main_loop_save", "shutdown_final_state", "startup_save") for r in rows)
 
 
 # --------------------------------------------------------------------------- #
@@ -168,16 +169,21 @@ def test_04_identity_mismatch_no_pid_tree_kill_and_keeps_denial_reason(tmp_path,
     root = _root(tmp_path)
     stubborn = FakeProc(5301, code=None, ignore_terminate=True)
     popen = FakePopen([stubborn])
+    monkeypatch.setattr(cs, "_process_started_token", lambda pid: "2026-12-25T00:00:00+00:00")
     monkeypatch.setattr("agent_evolution_protocol.coordination.timeout_recovery.verify_target_identity",
                         lambda pid, started: False)
     fk_calls = []
     monkeypatch.setattr(cs, "_force_kill", lambda p: fk_calls.append(p) or True)
     sup = _make_sup(root, tmp_path, popen, enable_cockpit=False, enable_evolution=False, max_cycles=2)
-    assert sup.run() == 0
+    rc = sup.run()
+    assert rc == cs.EXIT_SHUTDOWN_INCOMPLETE  # non-zero: refused to kill identity-mismatched target
     assert fk_calls == [], "PID tree kill invoked despite identity mismatch"
-    stopped = [r for r in cs.read_audit(root, limit=500) if r.get("event") == "component_stopped"]
-    assert stopped, "missing component_stopped audit record"
-    term = stopped[0].get("termination") or {}
+    # Tightened per round-4 ruling: identity=False forbids handle terminate/kill too.
+    assert not stubborn.terminated and not stubborn.killed
+    denied = [r for r in cs.read_audit(root, limit=500) if r.get("event") == "component_stop_denied"]
+    assert denied, "missing component_stop_denied audit record"
+    assert denied[0].get("reason_code") == "PROCESS_IDENTITY_MISMATCH"
+    term = denied[0].get("termination") or {}
     assert term.get("authorized") is False
     assert term.get("reason_code") == "PROCESS_IDENTITY_MISMATCH"
 
@@ -291,3 +297,137 @@ def test_08_overlapping_supervisor_no_double_takeover_and_scoped_cleanup(tmp_pat
     sup._shutdown()
     assert external_pid not in killed_or_terminated_external
     assert all(p.terminated or p.killed for p in procs)
+
+
+# --------------------------------------------------------------------------- #
+# 9-11. Additional round-4 contracts: non-Popen identity, diag isolation, real Job tree
+# --------------------------------------------------------------------------- #
+def test_09_non_popen_identity_mismatch_not_bypassed_by_object_type(tmp_path, monkeypatch):
+    root = _root(tmp_path)
+    stubborn = FakeProc(5401, code=None)
+    # Plain non-Popen test double (does NOT subclass Popen), but with known creation token.
+    class PlainHandle:
+        def __init__(self, inner):
+            self.pid = inner.pid
+            self._inner = inner
+        def poll(self): return self._inner.poll()
+        def terminate(self): self._inner.terminate()
+        def kill(self): self._inner.kill()
+        def wait(self, timeout=None): return self._inner.wait(timeout)
+
+    plain = PlainHandle(stubborn)
+    popen = FakePopen([plain])
+    monkeypatch.setattr(cs, "_process_started_token", lambda pid: "2026-12-25T00:00:00+00:00")
+    monkeypatch.setattr("agent_evolution_protocol.coordination.timeout_recovery.verify_target_identity",
+                        lambda pid, started: False)
+    sup = _make_sup(root, tmp_path, popen, enable_cockpit=False, enable_evolution=False)
+    sup._prepare_state()
+    sup._state["supervisor"]["status"] = "running"
+    for name, cmd in sup._commands().items():
+        if cmd:
+            sup._start_component(name, cmd, sup._clock())
+    target = sup._termination_target("wake", plain, sup._state["components"]["wake"])
+    assert target["identity_verified"] is False
+    ok = sup._shutdown()
+    assert ok is False
+    assert not stubborn.terminated and not stubborn.killed
+
+
+def test_10_diagnostic_sink_failure_never_blocks_cleanup(tmp_path, monkeypatch):
+    from pathlib import Path as _P
+    root = _root(tmp_path)
+    sup, procs = _spawned_all(root, tmp_path, monkeypatch)
+    monkeypatch.setattr(cs.state_store, "write_json_state",
+                        lambda *a, **kw: (_ for _ in ()).throw(LockTimeout("workspace lock busy: diag test")))
+
+    real_open = _P.open
+    def fail_diag_open(self, *args, **kwargs):
+        if str(self.name).endswith("lock_contention_diagnostics.jsonl"):
+            raise OSError("simulated storage failure on diagnostics file")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(_P, "open", fail_diag_open)
+    ok = sup._shutdown()
+    assert ok is True
+    assert all(p.terminated or p.killed for p in procs)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object integration test")
+def test_11_windows_job_object_cleans_real_shim_grandchild_tree(tmp_path):
+    """Real Windows Job Object test: outer Python spawns inner Python; closing Job kills both."""
+    root = _root(tmp_path)
+    pid_file = tmp_path / "grandchild.pid"
+    inner_code = "import time; time.sleep(60)"
+    outer_code = (
+        "import subprocess, sys, time\n"
+        f"p = subprocess.Popen([sys.executable, '-c', {inner_code!r}])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+        "time.sleep(60)\n"
+    )
+    import sys as _sys
+    import time as _time
+    popen = FakePopen([])  # unused: use real Popen for integration verification
+    sup = cs.Supervisor(root, workspace=tmp_path, enable_cockpit=False, enable_evolution=False,
+                        grace_seconds=1.0, stream=io.StringIO(), python=_sys.executable)
+    sup._prepare_state()
+    sup._state["supervisor"]["status"] = "running"
+    cmd = [_sys.executable, "-B", "-c", outer_code]
+    try:
+        sup._start_component("wake", cmd, sup._clock())
+        proc = sup._procs.get("wake")
+        assert isinstance(proc, subprocess.Popen)
+        deadline = _time.time() + 10.0
+        while _time.time() < deadline and not pid_file.exists():
+            _time.sleep(0.05)
+        assert pid_file.exists(), "outer test process failed to spawn grandchild"
+        grand_pid = int(pid_file.read_text().strip())
+        assert _pid_alive_toolhelp(grand_pid), "grandchild not alive before shutdown"
+
+        job = sup._jobs.get("wake")
+        assert job is not None and job.handle, "Job Object was not created for real Popen on Windows"
+        assert job.assign_ok is True, f"Job assignment failed: {job.assign_error}"
+        active = job.active_process_ids() or []
+        assert proc.pid in active and grand_pid in active, (
+            f"Job member list must contain BOTH outer and grandchild pids, got {active} vs {proc.pid}/{grand_pid}")
+
+        ok = sup._shutdown()
+        assert ok is True
+        _time.sleep(0.2)
+        assert proc.poll() is not None, "outer process still alive after shutdown"
+        assert not _pid_alive_toolhelp(grand_pid), "inner grandchild (shim child) survived Job cleanup"
+    finally:
+        # Best-effort safety cleanup of any test-owned leftovers by exact PIDs spawned above.
+        for nm, pr in list(sup._procs.items()):
+            try:
+                pr.kill()
+            except Exception:
+                pass
+
+
+def _pid_alive_toolhelp(pid: int) -> bool:
+    if os.name != "nt":
+        return False
+    import ctypes
+    import ctypes.wintypes as wt
+
+    class PE32(ctypes.Structure):
+        _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wt.DWORD),
+                    ("cntThreads", wt.DWORD), ("th32ParentProcessID", wt.DWORD),
+                    ("pcPriClassBase", wt.LONG), ("dwFlags", wt.DWORD), ("szExeFile", wt.WCHAR * 260)]
+
+    k32 = ctypes.windll.kernel32
+    snap = k32.CreateToolhelp32Snapshot(2, 0)
+    if not snap or snap == -1:
+        return False
+    try:
+        pe = PE32()
+        pe.dwSize = ctypes.sizeof(PE32)
+        ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            if int(pe.th32ProcessID) == pid:
+                return True
+            ok = k32.Process32NextW(snap, ctypes.byref(pe))
+    finally:
+        k32.CloseHandle(snap)
+    return False

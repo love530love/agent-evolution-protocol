@@ -136,3 +136,49 @@ PYTHONPATH=src K:/PythonProjects5/AEP-v0729/.tools/agent-runtime/Scripts/python.
 - **Q4**：陈旧 stop marker（无 `target_execution_id` 且 `at < 本实例启动时间`）采用**重命名归档到 `stale_stop_archive/`（不删除）+ 写审计 + 继续运行**是否认可？marker 时间不可解析时按保守忽略处理是否合适？
 - **Q5**：`component` 状态字段若存在外部守线枚举（例如只认 `running/stopped/backoff/pending/disabled`），“未确认退出”是否采用 `status` 保持既有枚举之一 + 显式布尔 `exit_verified: false`（并由 `cleanup_incomplete` 汇总），以免触发状态机拒绝？（本分支实现前先跑守线检索 `COMPONENT_STATUS` 或状态枚举断言。）
 - **Q6**：WP1.2 中 wake 组件的 LockTimeout 捕获与诊断，以及 Google 提到的“supervisor 空闲期降低 `state.json` 刷盘频率”是否纳入本独立分支的下一批 commit，还是继续保持本分支只做 supervisor shutdown 单一职责？
+
+---
+
+## 7. WP0/WP1 实现记录与实测结果（第 4 轮双 AI APPROVE 后执行）
+
+> 授权边界（两位 AI 第 4 轮一致口径）：仅批准在独立分支实现 WP0/WP1；**不合并、不 push、不打 tag、不改版本号、不发 Release，不改 v0.7.29 运行实例与主仓 WIP**。WP2 仅保留设计提案，本轮**未实现** WP2 代码；wake 游标事务语义（Q3）与空闲期降刷盘另列后续独立提案，本轮**未修改** `wake_daemon.py` 与 30s 锁超时 / fsync / 锁粒度。
+
+### 7.1 分支与改动范围
+
+- 分支：`feature/defect-7303-7304-supervisor-shutdown`（worktree `K:/PythonProjects5/AEP-fix-7303-7304`）。
+- 代码改动文件（仅 2 个）：
+  - `src/agent_evolution_protocol/coordination/coord_supervisor.py`
+  - `tests/test_coord_supervisor_shutdown_resilience.py`
+- 未触碰：`state_store.py`、`locking.py`、`wake_daemon.py`、`timeout_recovery.py`、`safety_gate`、版本号与任何发布配置。
+
+### 7.2 两位 AI 第 4 轮附加条款的落实
+
+| 条款 | 落实方式 |
+| --- | --- |
+| Q2(a) `identity=False` 禁止一切终止（含句柄 terminate/kill） | `_stop_child` 在 `identity is False` 时不调用 `terminate`/`kill`/`_force_kill`，并调用 `_ChildJob.release_without_kill()` 先清 `LimitFlags=0` 再关 Job 句柄，避免 `KILL_ON_JOB_CLOSE` 连带终止被拒目标；写 `component_stop_denied`（`reason_code=PROCESS_IDENTITY_MISMATCH`）并返回 `exit_verified=False`（整体退出码 `EXIT_SHUTDOWN_INCOMPLETE=4`）。 |
+| Q2(b) 本实例 Job Object 绑定 shim 双层树 | `_start_component` 对 Windows 真 `subprocess.Popen` 立即创建匿名 `_ChildJob`（不设 `BREAKAWAY_OK`，设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）并 `AssignProcessToJobObject`；记录 `job_backed` 与 `job_assign_failed` 降级审计。Job 绑定保证外层 `Scripts\python.exe` shim 与其内层子进程同属一棵树被关闭清理。 |
+| Q2(c) 陈旧 stop marker 归档而非删除 | 无 `target_execution_id` 且 `at` 早于本实例启动（容差 5ms）时，二次比对原文未变后 `os.replace` 原子重命名至 `supervisor/stale_stop_archive/`，审计记录原始字节、sha256 与 `unchanged`；带 `target_execution_id` 且不匹配本实例的 marker 忽略不消费；时间不可解析保守忽略（`stop_marker_ignored`）。`request_stop` 默认输出严格保持既有 4 键契约（仅显式传 `target_execution_id` 时附加该键），时间戳以 `at` 为准。 |
+| Q2(d) 退出核验字段真实 | 只有 `proc.poll()` 非 None 才写 `exit_verified=True` 与 `component_stopped`（已退出为 `ALREADY_EXITED` / 观测到退出码 `EXIT_CODE_OBSERVED`）；未确认退出不改 `status` 既有枚举，写 `exit_verified=False`、`verification_reason` 与 `component_stop_unverified`；整体汇总 `cleanup_incomplete` 与 `EXIT_SHUTDOWN_INCOMPLETE(4)`。 |
+| ChatGPT ① 清理与状态/审计解耦 + 逐组件隔离 | `_shutdown` 先对每个组件 `try/except/finally` 隔离执行 `_stop_child`、关闭句柄与 Job，最后才 `_save_state_best_effort`（默认 2s 有界超时）与 `_safe_audit`；任何写状态/审计异常绝不阻断清理。主循环 `save` 遇 `LockTimeout` 记诊断继续运行，不自杀。 |
+| ChatGPT ⑤ 诊断系统不制造新阻塞链 | 独立 `supervisor/lock_contention_diagnostics.jsonl`：普通 append+flush（不 fsync）、不进 L3 锁、`_REGISTRY` 仅 `acquire(blocking=False)` 非阻塞探测持有者 TID；所有异常吞掉。`_safe_audit` 吞审计写异常。 |
+| `prior_unclean_shutdown_detected` 仅为证据 | `_prepare_state` 只记录前任未清洁状态证据写入审计，绝不据此终止任何旧 PID。 |
+
+### 7.3 实测发现并修复的 3 个实现期缺陷（测试驱动拦截）
+
+1. **诊断字段名笔误**：`threading.get_name()` 不存在（正确为 `threading.current_thread().name`），被吞异常兜底静默吞掉导致诊断文件未生成 → 测试 1 拦截，已修正。
+2. **关闭时覆盖崩溃退出码**：初版 `_stop_child` 在有意停机时写 `last_exit_code`，覆盖了此前子进程崩溃的 `last_exit_code=1` → 既有测试 `test_crashed_child_is_restarted_after_backoff` 拦截，已移除该覆盖（`last_exit_code` 保持仅记录非计划退出语义）。
+3. **`request_stop` schema 扩展破坏精确字典断言**：既有测试断言返回精确 4 键字典 → 改为默认不附加新键、不引入有歧义的 `created_at_epoch`（统一从 `at` 解析），同步消除了 `datetime` 入参被错算成当前 epoch 的隐患。
+
+### 7.4 测试矩阵
+
+- **基线（未改源码 `2da61bf`）**：新增 8 项故障注入测试 `6 failed, 2 passed`（1、2、3、5、6、7 失败；4、8 通过）；既有 `test_coord_supervisor.py` 18 项全通过。
+- **实现后**：扩充至 **11 项**故障注入测试（新增 9：非 Popen 身份不匹配不被对象类型绕过；10：诊断文件打开抛 OSError 不影响清理与返回 True；11：**Windows 实机 Job Object 真进程测试**——真 Popen spawn 外层 Python 再 spawn 孙进程写 PID 文件，验证 Job 成员列表同时含外层与孙进程 PID，`_shutdown()` 后外层退出且孙进程从 toolhelp 快照消失）。
+- **首轮 4 文件门禁**（11 新测试 + `test_coord_supervisor.py` + `test_coord_supervisor_log_rotation.py` + `test_timeout_recovery.py`）：`123 passed, 28 subtests passed in 26.57s`。
+- **扩展 11 文件回归门禁**（上述 4 文件 + `test_state_store.py` / `test_state_store_convergence.py` / `test_state_store_migration.py` / `test_convergence_wiring.py` / `test_evidence_gate.py` / `test_quota_failover.py` / `test_subagent_evidence.py`）：**`294 passed, 110 subtests passed in 175.34s`**，退出码 0。完整输出归档于 `AEP-Live-Arena/.local/longrun_issues/WP0_WP1_TEST_GATE_20261225.log`。
+
+### 7.5 尚未关闭的后续事项（均不在本轮合并/上线范围）
+
+- WP2 锁观测插桩：仅设计提案，未实现。
+- wake 游标持久化失败事务语义（未落盘游标不得推进内存派发游标，记 `PERSISTENCE_COMMIT_FAILED` / outbox 幂等）：另列 P1 设计与故障窗口测试，本轮未改 `wake_daemon.py`。
+- 空闲期降低刷盘频率与观测器 8s 阈值耦合评估：另开提案。
+- 控制台隔离（`CREATE_NEW_PROCESS_GROUP` / `DETACHED_PROCESS` 与 stdout/stderr 独立句柄）实机实验：独立于 WP0/WP1，未改线上计划任务 XML。

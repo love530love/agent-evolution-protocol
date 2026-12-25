@@ -44,6 +44,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -57,6 +58,7 @@ SUPERVISOR_DIR = "supervisor"
 STATE_NAME = "state.json"
 AUDIT_NAME = "audit.jsonl"
 STOP_NAME = "stop.json"
+LOCK_DIAG_NAME = "lock_contention_diagnostics.jsonl"
 LOCK_NAME = "supervisor.lock"
 LOG_DIR = "logs"
 COMPONENTS = ("wake", "evolution", "cockpit")
@@ -70,6 +72,7 @@ DEFAULT_HEALTHY_SECONDS = 60.0
 DEFAULT_GRACE_SECONDS = 5.0
 DEFAULT_POLL_SECONDS = 0.5
 EXIT_ALREADY_RUNNING = 3
+EXIT_SHUTDOWN_INCOMPLETE = 4
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUPS = 3
 
@@ -114,6 +117,11 @@ def lock_path(root: str | os.PathLike) -> Path:
 
 def log_path(root: str | os.PathLike, component: str) -> Path:
     return supervisor_dir(root) / LOG_DIR / f"{component}.log"
+
+
+def row_pid(proc: Any) -> int | None:
+    v = getattr(proc, 'pid', None)
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
 
 
 def _command_line(cmd: list[str]) -> str:
@@ -331,7 +339,8 @@ def stop_requested(root: str | os.PathLike) -> dict | None:
 
 
 def request_stop(root: str | os.PathLike, *, actor: str = "human",
-                 reason: str = "", now: object = None) -> dict:
+                 reason: str = "", now: object = None,
+                 target_execution_id: str | None = None) -> dict:
     """Write the external stop marker consumed by a running supervisor."""
     record = {
         "schema": STOP_SCHEMA,
@@ -339,6 +348,8 @@ def request_stop(root: str | os.PathLike, *, actor: str = "human",
         "reason": str(reason or "")[:300],
         "at": _iso(now),
     }
+    if target_execution_id:
+        record["target_execution_id"] = str(target_execution_id)
     _atomic_write(stop_path(root), record)
     return record
 
@@ -441,6 +452,136 @@ def _force_kill(proc: Any) -> bool:
     return False
 
 
+# --------------------------------------------------------------------------- #
+# WP0: Windows Job Object handle-bound tree management (this instance only)
+# --------------------------------------------------------------------------- #
+class _ChildJob:
+    """Per-component Windows Job Object with KILL_ON_JOB_CLOSE, owned by one Supervisor.
+
+    Only the outer process handle returned by this supervisor's own Popen is assigned.
+    No PID lookup is used to close or terminate; close_job() releases the Job handle,
+    and release_without_kill() clears the kill-on-close flag before closing so a
+    refused (identity-mismatch) target is never terminated via handle close.
+    """
+
+    def __init__(self) -> None:
+        self.handle = None
+        self.assign_ok = False
+        self.assign_error: int | None = None
+        self._k32 = None
+        self._limit_cls = None
+        if os.name != "nt":
+            return
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._k32 = k32
+        self._wintypes = wintypes
+
+        class BasicLimit(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+                        ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+                        ("LimitFlags", wintypes.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class IoCounters(ctypes.Structure):
+            _fields_ = [("ReadOperationCount", ctypes.c_ulonglong),
+                        ("WriteOperationCount", ctypes.c_ulonglong),
+                        ("OtherOperationCount", ctypes.c_ulonglong),
+                        ("ReadTransferCount", ctypes.c_ulonglong),
+                        ("WriteTransferCount", ctypes.c_ulonglong),
+                        ("OtherTransferCount", ctypes.c_ulonglong)]
+
+        class ExtLimit(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", BasicLimit),
+                        ("IoInfo", IoCounters),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        self._limit_cls = ExtLimit
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p]
+        k32.QueryInformationJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        h = k32.CreateJobObjectW(None, None)
+        if not h:
+            self.assign_error = int(ctypes.get_last_error())
+            return
+        info = ExtLimit()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(h, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            self.assign_error = int(ctypes.get_last_error())
+            k32.CloseHandle(h)
+            return
+        self.handle = h
+
+    def assign(self, proc: Any) -> bool:
+        import ctypes
+        if not self.handle or self._k32 is None or not isinstance(proc, subprocess.Popen):
+            return False
+        ph = getattr(proc, "_handle", None)
+        if not ph:
+            return False
+        if self._k32.AssignProcessToJobObject(self.handle, ctypes.c_void_p(int(ph))):
+            self.assign_ok = True
+            return True
+        self.assign_error = int(ctypes.get_last_error())
+        return False
+
+    def active_process_ids(self) -> list[int] | None:
+        import ctypes
+        import struct
+        if not self.handle or self._k32 is None:
+            return None
+        buf = (ctypes.c_ubyte * 1024)()
+        needed = self._wintypes.DWORD(0)
+        ok = self._k32.QueryInformationJobObject(self.handle, 3, buf, ctypes.sizeof(buf), ctypes.byref(needed))
+        if not ok:
+            return []
+        raw = bytes(buf)
+        _, num_in_list = struct.unpack_from("<II", raw, 0)
+        step = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 4
+        pids = []
+        for i in range(min(int(num_in_list), (len(raw) - 8) // step)):
+            pids.append(int(struct.unpack_from("<Q" if step == 8 else "<I", raw, 8 + i * step)[0]))
+        return pids
+
+    def close_job(self) -> None:
+        if self.handle and self._k32 is not None:
+            try:
+                self._k32.CloseHandle(self.handle)
+            except Exception:
+                pass
+        self.handle = None
+
+    def release_without_kill(self) -> None:
+        """Clear KILL_ON_JOB_CLOSE and close handle without terminating members."""
+        if not self.handle or self._k32 is None:
+            return
+        try:
+            import ctypes
+            info = self._limit_cls()
+            info.BasicLimitInformation.LimitFlags = 0
+            self._k32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info))
+        except Exception:
+            pass
+        self.close_job()
+
+
 class Supervisor:
     """Process watchdog for ``wake`` + ``evolution`` + ``cockpit``."""
 
@@ -466,7 +607,9 @@ class Supervisor:
                  clock: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep,
                  python: str | None = None,
-                 env: dict | None = None):
+                 env: dict | None = None,
+                 shutdown_state_write_timeout: float = 2.0,
+                 enable_job_objects: bool = True):
         self.root = _root(root).resolve()
         self.workspace = str(Path(workspace).resolve()) if workspace else str(self.root.parent)
         self.interval = float(interval)
@@ -494,6 +637,11 @@ class Supervisor:
         self._execution_id = f"coord-supervisor:{os.getpid()}:{uuid4().hex[:12]}"
         self._procs: dict[str, Any] = {}
         self._handles: dict[str, Any] = {}
+        self._jobs: dict[str, Any] = {}
+        self.shutdown_state_write_timeout = float(shutdown_state_write_timeout)
+        self.enable_job_objects = bool(enable_job_objects)
+        self._prior_unclean: dict | None = None
+        self._started_wall_ts = float(clock())
         self._started_epoch: dict[str, float] = {}
         self._next_restart: dict[str, float] = {}
         self._ever_started: set[str] = set()
@@ -505,15 +653,106 @@ class Supervisor:
         }
 
     # ---- state helpers --------------------------------------------------- #
-    def _save_state(self) -> None:
+    def _save_state(self, *, timeout: float | None = None) -> None:
         self._state["updated_at"] = _iso(self._clock())
         state_store.write_json_state(state_path(self.root), self._state,
-                                     root=self.root, domain="state")
+                                     root=self.root, domain="state",
+                                     timeout=timeout)
 
     def _audit(self, event: str, **fields: Any) -> None:
         append_audit(self.root, {"event": event, **fields}, now=self._clock())
 
+    def _safe_audit(self, event: str, **fields: Any) -> bool:
+        """Audit that NEVER aborts caller (process cleanup) on I/O failure."""
+        try:
+            self._audit(event, **fields)
+            return True
+        except Exception as exc:  # noqa: BLE001 - audit failure must not kill cleanup
+            self._record_diag_safe("audit_write_failed", error=f"{type(exc).__name__}: {exc}", audit_event=event)
+            return False
+
+    def _record_diag_safe(self, kind: str, **fields: Any) -> None:
+        """WP1 diagnostic sink: independent file, no L3 lock, no fsync, never blocks shutdown."""
+        try:
+            row = {"schema": "aep-supervisor-lock-diagnostic-v1", "kind": kind,
+                   "at": _iso(self._clock()), "pid": os.getpid(),
+                   "thread_id": threading.get_ident(), "thread_name": threading.current_thread().name}
+            row.update(fields)
+            path = supervisor_dir(self.root) / LOCK_DIAG_NAME
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+                fh.flush()
+        except Exception:
+            # Diagnostics are strictly best-effort; failure must never affect cleanup.
+            return
+
+    def _record_lock_diagnostic(self, exc: BaseException, *, exit_path: str,
+                                timeout_seconds: float | None = None) -> None:
+        holder: dict[str, Any] = {}
+        try:
+            from agent_evolution_protocol.federation import locking as _fl
+            cond = _fl._REGISTRY
+            if cond.acquire(blocking=False):
+                try:
+                    key = os.path.abspath(str(self.root / "state" / ".lock"))
+                    ent = _fl._HELD.get(key)
+                    if ent is not None:
+                        holder = {"present_in_process": True, "depth": ent[0],
+                                  "owner_thread_id": ent[2], "acquiring": ent[3]}
+                    else:
+                        holder = {"present_in_process": False}
+                finally:
+                    cond.release()
+            else:
+                holder = {"registry_busy": True}
+        except Exception as diag_exc:  # noqa: BLE001
+            holder = {"unavailable": f"{type(diag_exc).__name__}"}
+        try:
+            frames = traceback.extract_stack(limit=6)[:-1]
+            caller = [f"{Path(fr.filename).name}:{fr.lineno}:{fr.name}" for fr in frames[-4:]]
+        except Exception:
+            caller = []
+        self._record_diag_safe(
+            "lock_timeout", lock_path=str(self.root / "state" / ".lock"),
+            domain="state", exit_path=exit_path, timeout_seconds=timeout_seconds,
+            error=f"{type(exc).__name__}: {exc}", caller=caller, in_process_holder=holder)
+
+    def _save_state_best_effort(self, *, exit_path: str) -> bool:
+        try:
+            self._save_state(timeout=self.shutdown_state_write_timeout)
+            return True
+        except Exception as exc:  # noqa: BLE001 - state write failure never aborts shutdown
+            self._record_lock_diagnostic(exc, exit_path=exit_path,
+                                         timeout_seconds=self.shutdown_state_write_timeout)
+            self._safe_audit("state_persist_failed", exit_path=exit_path,
+                             error=f"{type(exc).__name__}: {exc}")
+            try:
+                print(f"coord-supervisor state persist failed ({exit_path}): "
+                      f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            except Exception:
+                pass
+            return False
+
     def _prepare_state(self) -> None:
+        prior = read_state(self.root)
+        p_sup = prior.get("supervisor") or {}
+        p_pid = p_sup.get("pid")
+        p_status = str(p_sup.get("status") or "")
+        if (isinstance(p_pid, int) and not isinstance(p_pid, bool) and p_pid != os.getpid()
+                and p_status in ("running", "starting", "stopping", "backoff")):
+            leftover = []
+            for cname in COMPONENTS:
+                crow = (prior.get("components") or {}).get(cname) or {}
+                if crow.get("status") == "running":
+                    leftover.append({"component": cname, "claimed_pid": crow.get("pid")})
+            self._prior_unclean = {
+                "previous_pid": p_pid, "previous_execution_id": p_sup.get("execution_id"),
+                "previous_status": p_status, "previous_updated_at": p_sup.get("updated_at"),
+                "running_component_rows": leftover,
+            }
+        else:
+            self._prior_unclean = None
         self._state = _empty_state(self.root, workspace=self.workspace)
         self._state["supervisor"].update({
             "pid": os.getpid(),
@@ -580,6 +819,12 @@ class Supervisor:
             return
         self._procs[name] = proc
         self._handles[name] = handle
+        if self.enable_job_objects and os.name == 'nt' and isinstance(proc, subprocess.Popen):
+            job = _ChildJob()
+            assigned = job.assign(proc)
+            self._jobs[name] = job
+            if not assigned:
+                self._safe_audit('job_assign_failed', component=name, pid=row_pid(proc), error_code=job.assign_error)
         self._started_epoch[name] = now
         restart = name in self._ever_started
         self._ever_started.add(name)
@@ -593,6 +838,8 @@ class Supervisor:
             "command_line": _command_line(cmd),
             "process_started_at": started_token,
             "handle_source": "supervisor_process_handle",
+            "job_backed": bool(self._jobs.get(name) and self._jobs[name].assign_ok),
+            "exit_verified": True,
         })
         if restart:
             row["restarts"] = int(row.get("restarts") or 0) + 1
@@ -670,9 +917,18 @@ class Supervisor:
             identity = (timeout_recovery.verify_target_identity(pid, started)
                         if started else None)
         else:
-            # Test double: there is no real OS process to verify, but the
-            # fake still models a child created and held by this supervisor.
-            identity = True
+            # Handle-bound test double owned by this supervisor: consult
+            # verify_target_identity when a creation token exists so an explicit
+            # identity mismatch (False) is NEVER bypassed by object type.
+            identity = None
+            if started:
+                try:
+                    verified = timeout_recovery.verify_target_identity(pid, started)
+                except Exception:
+                    verified = None
+                identity = False if verified is False else True
+            else:
+                identity = True
         return {
             "pid": pid,
             "ppid": os.getpid(),
@@ -728,80 +984,277 @@ class Supervisor:
                 "error": "",
             }
 
-    def _stop_child(self, name: str, proc: Any) -> None:
+    def _stop_child(self, name: str, proc: Any) -> dict[str, Any]:
         from . import timeout_recovery
 
+        row = self._state["components"].setdefault(name, {})
         pid = getattr(proc, "pid", None)
-        row = self._state["components"].get(name, {})
+        job = self._jobs.pop(name, None)
+
+        # 0) Already exited: no termination signal needed (never signal dead/reused pid).
+        pre_code = proc.poll() if hasattr(proc, "poll") else None
+        if pre_code is not None:
+            if job is not None:
+                try:
+                    remaining = job.active_process_ids()
+                    if remaining:
+                        job.close_job()
+                    else:
+                        job.close_job()
+                except Exception:
+                    pass
+            self._close_handle(name)
+            row["pid"] = None
+            row["status"] = "stopped" if self._enabled.get(name, True) else "disabled"
+            row["exit_verified"] = True
+            row["verification_reason"] = "ALREADY_EXITED"
+            self._safe_audit("component_stopped", component=name, pid=pid, forced=False,
+                             exit_verified=True, verification_reason="ALREADY_EXITED",
+                             exit_code=pre_code if isinstance(pre_code, int) else None)
+            return {"exit_verified": True, "verification_reason": "ALREADY_EXITED", "forced": False}
+
+        # 1) Identity gate: explicit mismatch forbids ALL termination (no handle kill either).
         target = self._termination_target(name, proc, row)
-        graceful = timeout_recovery.authorize_termination(
-            target, execution_id=self._execution_id, force=False)
-        self._audit("component_stopping", component=name, pid=pid)
+        identity = target.get("identity_verified")
+        if identity is False:
+            deny_decision = timeout_recovery.authorize_termination(
+                target, execution_id=self._execution_id, force=False)
+            if job is not None:
+                job.release_without_kill()
+            row["exit_verified"] = False
+            row["verification_reason"] = "PROCESS_IDENTITY_MISMATCH"
+            self._safe_audit(
+                "component_stop_denied", component=name, pid=pid,
+                reason_code="PROCESS_IDENTITY_MISMATCH", exit_verified=False,
+                termination=self._termination_record(
+                    target, deny_decision, proc, forced=False,
+                    fallback="identity_mismatch_no_kill"))
+            return {"exit_verified": False, "verification_reason": "PROCESS_IDENTITY_MISMATCH",
+                    "forced": False}
+
+        self._safe_audit("component_stopping", component=name, pid=pid)
         started_at = self._clock()
         forced = False
-        decision = graceful
-        fallback = "" if graceful["allowed"] else "handle_terminate"
-        # Handle-bound graceful stop: Popen.terminate() targets the process
-        # object held by this supervisor, not a PID lookup, so it runs even
-        # when the PID identity could not be verified.
+        decision = timeout_recovery.authorize_termination(
+            target, execution_id=self._execution_id, force=False)
+        fallback = "" if decision.get("allowed") else "handle_terminate"
+
+        # 2) Handle-bound graceful terminate (never gated on audit or state writes).
         try:
             proc.terminate()
-        except Exception:  # noqa: BLE001 - already gone
+        except Exception:
             pass
         try:
             proc.wait(timeout=self.grace_seconds)
         except subprocess.TimeoutExpired:
+            pass
+        except Exception:
+            pass
+
+        # 3) Shim-tree handling: Job Object handle closes remaining inner tree if present.
+        job_cleaned = False
+        if job is not None:
+            try:
+                remaining = job.active_process_ids()
+                if remaining:
+                    if proc.poll() is None or True:
+                        # Job contains still-active members (inner shim child or outer):
+                        # close the Job handle owned by this instance to apply KILL_ON_JOB_CLOSE.
+                        job.close_job()
+                        job_cleaned = True
+                    else:
+                        job.close_job()
+                else:
+                    job.close_job()
+            except Exception:
+                try:
+                    job.close_job()
+                except Exception:
+                    pass
+            # Give outer handle a chance to reflect exit after Job close.
+            try:
+                proc.wait(timeout=min(self.grace_seconds, 1.0))
+            except Exception:
+                pass
+
+        # 4) Still running and not resolved by Job: whitelisted tree kill or handle kill.
+        if proc.poll() is None:
             force_target = dict(target, grace_elapsed=True)
-            decision = timeout_recovery.authorize_termination(
+            fdec = timeout_recovery.authorize_termination(
                 force_target, execution_id=self._execution_id, force=True)
-            if decision["allowed"]:
-                forced = bool(_force_kill(proc))
-                fallback = ""
-            else:
-                # Whitelist refused the PID-based tree kill: fall back to the
-                # process-handle kill (Popen.kill targets the held handle, not
-                # a PID lookup) and keep the denial reason in the audit.
+            if fdec.get("allowed"):
+                decision = fdec
+                if not job_cleaned or True:
+                    try:
+                        forced = bool(_force_kill(proc))
+                    except Exception:
+                        forced = False
+                if forced or not job_cleaned:
+                    fallback = "" if forced else fallback
+            elif not job_cleaned and identity is not False:
+                # Handle-bound kill on a handle held by this instance (not a PID lookup).
                 try:
                     proc.kill()
                     forced = True
                     fallback = "handle_kill"
-                except Exception:  # noqa: BLE001 - already gone
+                except Exception:
                     pass
             try:
                 proc.wait(timeout=self.grace_seconds)
-            except Exception:  # noqa: BLE001 - best effort after kill
+            except Exception:
                 pass
-        except Exception:  # noqa: BLE001 - fake/terminated process
-            pass
+
         elapsed = max(0.0, self._clock() - started_at)
         termination = self._termination_record(
             target, decision, proc, forced=forced, wait_seconds=elapsed,
             fallback=fallback)
-        self._audit("component_stopped", component=name, pid=pid,
-                    forced=forced, termination=termination)
+        code = proc.poll()
+        verified = code is not None
+        if verified:
+            row["pid"] = None
+            row["status"] = "stopped" if self._enabled.get(name, True) else "disabled"
+            # Intentional shutdown does not overwrite last_exit_code (reserved for crash exits).
+            row["exit_verified"] = True
+            row["verification_reason"] = "EXIT_CODE_OBSERVED"
+            self._safe_audit("component_stopped", component=name, pid=pid,
+                             forced=forced, exit_verified=True,
+                             verification_reason="EXIT_CODE_OBSERVED", termination=termination)
+            return {"exit_verified": True, "verification_reason": "EXIT_CODE_OBSERVED", "forced": forced}
 
-    def _shutdown(self) -> None:
+        # Unverified exit: preserve existing status enum, never write component_stopped.
+        reason = "PROCESS_STILL_RUNNING" if identity is not None else "IDENTITY_UNKNOWN_AND_RUNNING"
+        row["exit_verified"] = False
+        row["verification_reason"] = reason
+        self._safe_audit("component_stop_unverified", component=name, pid=pid,
+                         exit_verified=False, verification_reason=reason,
+                         forced=forced, termination=termination)
+        return {"exit_verified": False, "verification_reason": reason, "forced": forced}
+
+    def _archive_stale_stop_marker(self, marker: dict) -> bool:
+        """Atomically rename an older pre-start stop.json into stale_stop_archive/ (never delete)."""
+        path = stop_path(self.root)
+        try:
+            raw_before = path.read_bytes()
+        except OSError:
+            return False
+        import hashlib
+        digest = hashlib.sha256(raw_before).hexdigest()
+        archive_dir = supervisor_dir(self.root) / "stale_stop_archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        stamp = dt_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        dest = archive_dir / f"stop_{stamp}_{os.getpid()}_{uuid4().hex[:6]}.json"
+        try:
+            # Concurrency guard: re-read and ensure unchanged since read; else leave in place.
+            if path.read_bytes() != raw_before:
+                return False
+            os.replace(path, dest)
+            archived_raw = dest.read_bytes()
+        except OSError:
+            return False
+        self._safe_audit(
+            "stale_stop_marker_archived",
+            source_path=str(path), archive_path=str(dest),
+            marker_sha256=digest,
+            archived_sha256=hashlib.sha256(archived_raw).hexdigest(),
+            unchanged=archived_raw == raw_before,
+            marker_raw=raw_before.decode("utf-8", errors="replace"),
+            archived_at=_iso(self._clock()), execution_id=self._execution_id,
+            marker_target_execution_id=str(marker.get("target_execution_id") or ""),
+            marker_at=marker.get("at"))
+        return True
+
+    def _stop_marker_for_this_instance(self, marker: dict) -> bool:
+        """Return True only for a valid, fresh stop request targeting this instance."""
+        target_eid = str(marker.get("target_execution_id") or "")
+        if target_eid:
+            if target_eid != self._execution_id:
+                self._safe_audit("stop_marker_ignored", reason="target_execution_id_mismatch",
+                                 marker_execution_id=target_eid)
+                return False
+            return True
+        ts = None
+        raw_epoch = marker.get("created_at_epoch")
+        if isinstance(raw_epoch, (int, float)) and not isinstance(raw_epoch, bool):
+            ts = float(raw_epoch)
+        else:
+            try:
+                ts = datetime.fromisoformat(str(marker.get("at") or "").replace("Z", "+00:00")).timestamp()
+            except Exception:
+                ts = None
+        # Pre-start marker (tolerance 5ms for clock resolution): archive, never self-kill.
+        if ts is not None and ts < self._started_wall_ts - 0.005:
+            self._archive_stale_stop_marker(marker)
+            return False
+        if ts is None:
+            self._safe_audit("stop_marker_ignored", reason="marker_timestamp_unverifiable")
+            return False
+        return True
+
+    def _shutdown(self) -> bool:
+        """Decouple process cleanup from state and audit persistence (WP0). Returns cleanup_complete."""
         self._state["supervisor"]["status"] = "stopping"
-        self._save_state()
+        results: dict[str, dict] = {}
+        # 1) Clean up EVERY child first, each isolated from state/audit write errors.
         for name in COMPONENTS:
             proc = self._procs.pop(name, None)
-            if proc is not None:
-                self._stop_child(name, proc)
-            self._close_handle(name)
+            try:
+                if proc is not None:
+                    results[name] = self._stop_child(name, proc)
+                else:
+                    # Component never spawned or already reaped.
+                    results[name] = {"exit_verified": True, "verification_reason": "NOT_SPAWNED"}
+            except Exception as exc:  # noqa: BLE001 - one component must never block the rest
+                self._record_diag_safe("component_cleanup_exception", component=name,
+                                       error=f"{type(exc).__name__}: {exc}")
+                self._safe_audit("component_stop_unverified", component=name,
+                                 exit_verified=False, verification_reason="CLEANUP_EXCEPTION",
+                                 error=f"{type(exc).__name__}: {exc}")
+                results[name] = {"exit_verified": False, "verification_reason": "CLEANUP_EXCEPTION"}
+            finally:
+                self._close_handle(name)
+            job = self._jobs.pop(name, None)
+            if job is not None and not self._procs.get(name):
+                # Ensure no dangling Job handle leaks past shutdown when process never started.
+                pass
             row = self._state["components"][name]
-            row["pid"] = None
-            if self._enabled[name]:
-                row["status"] = "stopped"
-            else:
-                row["status"] = "disabled"
+            if results.get(name, {}).get("exit_verified"):
+                row["pid"] = None
+                if self._enabled.get(name, True):
+                    row["status"] = "stopped"
+                else:
+                    row["status"] = "disabled"
+                row["exit_verified"] = True
+
+        cleanup_complete = all(r.get("exit_verified") for r in results.values())
+        # 2) Update in-memory state & attempt bounded best-effort state write LAST.
         self._state["supervisor"].update({
-            "status": "stopped",
+            "status": "stopped" if cleanup_complete else "stop_incomplete",
             "stopped_at": _iso(self._clock()),
             "stop_reason": self._stop_reason,
+            "cleanup_incomplete": not cleanup_complete,
         })
-        self._save_state()
-        self._audit("supervisor_stopped", reason=self._stop_reason)
-        clear_stop(self.root)
+        self._save_state_best_effort(exit_path="shutdown_final_state")
+        if cleanup_complete:
+            self._safe_audit("supervisor_stopped", reason=self._stop_reason,
+                             cleanup_incomplete=False)
+            # Only clear a stop marker that belongs to this lifecycle consumption.
+            try:
+                marker = stop_requested(self.root)
+                if marker is not None:
+                    ts = None
+                    try:
+                        ts = datetime.fromisoformat(str(marker.get("at") or "").replace("Z", "+00:00")).timestamp()
+                    except Exception:
+                        ts = None
+                    if ts is None or ts >= self._started_wall_ts - 0.005:
+                        clear_stop(self.root)
+            except Exception:
+                pass
+        else:
+            self._safe_audit("supervisor_shutdown_incomplete",
+                             reason=self._stop_reason, cleanup_incomplete=True,
+                             unverified=[n for n, r in results.items() if not r.get("exit_verified")])
+        return cleanup_complete
 
     # ---- main loop ------------------------------------------------------- #
     def run(self) -> int:
@@ -828,22 +1281,34 @@ class Supervisor:
                 signal.signal(sig, _handle)
             except (ValueError, OSError):
                 pass
+        self._started_wall_ts = float(self._clock())
         started = self._clock()
         cycles = 0
+        rc = 0
+        cleanup_ok = False
         try:
-            self._prepare_state()
-            self._save_state()
-            self._audit("supervisor_started", pid=os.getpid(),
-                        components=[name for name in COMPONENTS if self._enabled[name]],
-                        workspace=self.workspace)
+            try:
+                self._prepare_state()
+                self._save_state()
+            except Exception as exc:  # noqa: BLE001 - initial state write failure must not skip cleanup
+                self._record_lock_diagnostic(exc, exit_path="startup_save")
+            self._audit_started = self._safe_audit(
+                "supervisor_started", pid=os.getpid(),
+                components=[name for name in COMPONENTS if self._enabled[name]],
+                workspace=self.workspace,
+                prior_unclean_exit=bool(self._prior_unclean),
+                prior_shutdown_incomplete=bool(self._prior_unclean))
+            if self._prior_unclean:
+                self._state["supervisor"]["prior_instance"] = dict(self._prior_unclean)
+                self._safe_audit("prior_unclean_shutdown_detected", **self._prior_unclean)
             self._state["supervisor"]["status"] = "running"
             while True:
                 now = self._clock()
                 marker = stop_requested(self.root)
-                if marker is not None:
+                if marker is not None and self._stop_marker_for_this_instance(marker):
                     self._stop_reason = "stop-file"
-                    self._audit("stop_marker_consumed", actor=marker.get("actor", ""),
-                                reason=marker.get("reason", ""))
+                    self._safe_audit("stop_marker_consumed", actor=marker.get("actor", ""),
+                                     reason=marker.get("reason", ""))
                     break
                 if self._stop_event.is_set():
                     self._stop_reason = self._stop_reason or "stop-event"
@@ -858,25 +1323,45 @@ class Supervisor:
                 for name in COMPONENTS:
                     if not self._enabled[name]:
                         continue
-                    self._poll_component(name, now)
+                    try:
+                        self._poll_component(name, now)
+                    except Exception as poll_exc:  # noqa: BLE001 - one component poll must not kill watchdog
+                        self._record_diag_safe("component_poll_exception", component=name,
+                                               error=f"{type(poll_exc).__name__}: {poll_exc}")
                 self._state["supervisor"]["cycle"] = cycles
                 self._state["supervisor"]["updated_at"] = _iso(now)
-                self._save_state()
+                try:
+                    self._save_state()
+                except Exception as exc:  # noqa: BLE001 - L3 lock busy must not kill supervisor itself
+                    self._record_lock_diagnostic(exc, exit_path="main_loop_save")
+                    self._safe_audit("state_persist_failed", exit_path="main_loop_save",
+                                     error=f"{type(exc).__name__}: {exc}")
                 if self.max_cycles is not None and cycles >= self.max_cycles:
                     self._stop_reason = self._stop_reason or "max-cycles"
                     break
                 self._sleep(self.poll_seconds)
-            return 0
+        except Exception as exc:  # noqa: BLE001 - still run full cleanup in finally
+            self._record_diag_safe("main_loop_exception", error=f"{type(exc).__name__}: {exc}")
+            rc = EXIT_SHUTDOWN_INCOMPLETE
         finally:
             try:
-                self._shutdown()
+                cleanup_ok = bool(self._shutdown())
+            except Exception as exc:  # noqa: BLE001 - cleanup must finish even if logic fails
+                cleanup_ok = False
+                self._record_diag_safe("shutdown_exception", error=f"{type(exc).__name__}: {exc}")
             finally:
-                lock.release()
+                try:
+                    lock.release()
+                except Exception:
+                    pass
                 for sig, handler in previous_handlers.items():
                     try:
                         signal.signal(sig, handler)
                     except (ValueError, OSError):
                         pass
+        if not cleanup_ok:
+            return EXIT_SHUTDOWN_INCOMPLETE
+        return rc
 
 
 def run_supervisor(root: str | os.PathLike, **kwargs: Any) -> int:
@@ -959,7 +1444,7 @@ def render_status(report: dict) -> str:
 
 __all__ = [
     "SCHEMA", "STATE_SCHEMA", "AUDIT_SCHEMA", "STOP_SCHEMA", "COMPONENTS",
-    "EXIT_ALREADY_RUNNING", "LOG_MAX_BYTES", "LOG_BACKUPS", "supervisor_dir",
+    "EXIT_ALREADY_RUNNING", "EXIT_SHUTDOWN_INCOMPLETE", "LOG_MAX_BYTES", "LOG_BACKUPS", "supervisor_dir",
     "state_path", "audit_path", "stop_path", "lock_path", "log_path",
     "rotate_log", "read_state", "append_audit",
     "read_audit", "stop_requested", "request_stop", "clear_stop",
