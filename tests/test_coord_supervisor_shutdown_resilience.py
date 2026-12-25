@@ -105,6 +105,21 @@ def _spawned_all(root: Path, tmp_path: Path, monkeypatch) -> tuple[cs.Supervisor
 # --------------------------------------------------------------------------- #
 # 1. Shutdown when L3 lock is busy still cleans children (7304 root mechanism)
 # --------------------------------------------------------------------------- #
+
+@pytest.fixture(autouse=True)
+def _verified_identity_default_for_test_doubles(monkeypatch):
+    """Give fake PIDs a deterministic creation token and verified=True by default.
+
+    Tests for mismatch/UNKNOWN override verify_target_identity explicitly inside
+    their body; real-Popen tests keep real creation tokens via fallback.
+    """
+    orig_token = cs._process_started_token
+    monkeypatch.setattr(cs, "_process_started_token",
+                        lambda pid: orig_token(pid) or (f"fake-token-{pid}" if isinstance(pid, int) else ""))
+    monkeypatch.setattr(
+        "agent_evolution_protocol.coordination.timeout_recovery.verify_target_identity",
+        lambda pid, tok: True)
+
 def test_01_shutdown_cleans_children_when_l3_lock_busy(tmp_path, monkeypatch):
     root = _root(tmp_path)
     procs = [FakeProc(5201), FakeProc(5202), FakeProc(5203)]
@@ -431,3 +446,225 @@ def _pid_alive_toolhelp(pid: int) -> bool:
     finally:
         k32.CloseHandle(snap)
     return False
+
+
+# --------------------------------------------------------------------------- #
+# 12-15: ChatGPT Round 5 REQUEST_CHANGES P0 verification tests
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("mode", ["none_from_verify", "non_bool_from_verify", "missing_key", "non_bool_key"])
+def test_12_identity_unknown_or_non_bool_never_tree_kills(tmp_path, monkeypatch, mode):
+    """identity=None / missing / non-bool never escalates to PID tree kill or Job kill.
+
+    Also verifies non-bool truthy values are normalized to None (not True), and
+    Job handle is released WITHOUT closing KILL_ON_JOB_CLOSE on unverified targets.
+    Existing repo contract (test_timeout_recovery.py) for handle-bound terminate on
+    held Popen handles is preserved and cross-checked here.
+    """
+    root = _root(tmp_path)
+    target_proc = FakeProc(5601)
+    popen = FakePopen([target_proc, FakeProc(5602), FakeProc(5603)])
+    fk_calls = []
+    monkeypatch.setattr(cs, "_force_kill", lambda p: fk_calls.append(p) or True)
+
+    if mode == "none_from_verify":
+        monkeypatch.setattr(
+            "agent_evolution_protocol.coordination.timeout_recovery.verify_target_identity",
+            lambda pid, tok: None)
+    elif mode == "non_bool_from_verify":
+        monkeypatch.setattr(
+            "agent_evolution_protocol.coordination.timeout_recovery.verify_target_identity",
+            lambda pid, tok: "yes-truthy-string")
+
+    sup = _make_sup(root, tmp_path, popen)
+    sup._prepare_state()
+    for name, cmd in sup._commands().items():
+        if cmd:
+            sup._start_component(name, cmd, sup._clock())
+
+    if mode in ("missing_key", "non_bool_key"):
+        real_target = sup._termination_target
+
+        def tampered(name_, proc_, row_):
+            d = real_target(name_, proc_, row_)
+            if mode == "missing_key":
+                d.pop("identity_verified", None)
+            else:
+                d["identity_verified"] = 1  # non-bool truthy int
+            return d
+
+        monkeypatch.setattr(sup, "_termination_target", tampered)
+
+    # Attach a spy Job to the target component to prove Job tree-kill handle is NOT closed.
+    rel_calls = []
+    job_obj = type("J", (), {
+        "release_without_kill": lambda s: rel_calls.append(1) or True,
+        "close_job": lambda s: (_ for _ in ()).throw(AssertionError("close_job called on unverified identity")),
+    })()
+    sup._jobs["wake"] = job_obj
+
+    clean_ok = sup._shutdown()
+    assert clean_ok is True  # target handle-bound process exited (poll() code observed)
+    assert fk_calls == [], "PID tree kill forbidden when identity is not strictly True"
+    assert rel_calls == [1], "unverified target Job must be released_without_kill, never close_job"
+    assert target_proc.terminated or target_proc.killed  # held-handle path per repo TASK-004
+
+    rows = cs.read_audit(root, limit=500)
+    comp_rows = [r for r in rows if r.get("component") == "wake"]
+    assert not any(r.get("event") == "component_stop_denied" and r.get("reason_code") == "PROCESS_IDENTITY_MISMATCH" for r in comp_rows)
+    term_recs = [r["termination"] for r in comp_rows if isinstance(r.get("termination"), dict)]
+    assert term_recs, "expected termination record for wake"
+    assert all(t.get("authorized") is False for t in term_recs)
+
+
+def test_13_job_flag_clear_failure_keeps_handle_open_and_never_kills(tmp_path, monkeypatch):
+    """When KILL_ON_JOB_CLOSE clear fails, CloseHandle must NOT run and GC must not close."""
+    root = _root(tmp_path)
+    p1 = FakeProc(5701)
+    popen = FakePopen([p1, FakeProc(5702), FakeProc(5703)])
+    monkeypatch.setattr(
+        "agent_evolution_protocol.coordination.timeout_recovery.verify_target_identity",
+        lambda pid, tok: False)  # identity mismatch -> release_without_kill path
+
+    sup = _make_sup(root, tmp_path, popen)
+    sup._prepare_state()
+    for name, cmd in sup._commands().items():
+        if cmd:
+            sup._start_component(name, cmd, sup._clock())
+
+    job = cs._ChildJob.__new__(cs._ChildJob)
+    job.handle = 0xBEEF  # sentinel non-zero handle value; we never touch real OS with it
+    job.assign_ok = True
+    job.assign_error = None
+    job.close_error = None
+    job.inherit_disabled = True
+    job._keep_open_on_gc = False
+    job._limit_cls = object  # dummy so release_without_kill passes handle check
+    job._basic_limit_cls = None
+
+    class FakeK32:
+        def __init__(self):
+            self.close_calls = []
+
+        def CloseHandle(self, h):
+            self.close_calls.append(h)
+            return 0
+
+    fk = FakeK32()
+    job._k32 = fk
+    # Force flag clear failure (both SetInformationJobObject fail and retry budget exhausted).
+    monkeypatch.setattr(job, "_clear_kill_on_close", lambda: (False, 5))
+
+    sup._jobs["wake"] = job
+    assert sup._shutdown() is False
+
+    # CloseHandle NEVER called on un-cleared job; handle retained and strong ref held by sup.
+    assert fk.close_calls == []
+    assert job.handle == 0xBEEF
+    assert job._keep_open_on_gc is True
+    assert job in sup._unclosed_safe_jobs
+    assert not p1.terminated and not p1.killed
+    denials = [r for r in cs.read_audit(root, limit=500) if r.get("event") == "component_stop_denied"]
+    assert denials and denials[0]["job_safe_released"] is False
+
+    # __del__ must also refuse to close this handle when GC runs at end of scope.
+    job.__del__()
+    assert fk.close_calls == [] and job.handle == 0xBEEF
+
+
+def test_13b_childjob_real_win32_clear_verify_and_noninherit(tmp_path):
+    """Real Windows _ChildJob: non-inheritable handle and verified flag clear/close."""
+    if os.name != "nt":
+        pytest.skip("Windows only")
+    job = cs._ChildJob()
+    assert job.handle, f"CreateJobObjectW failed: {job.assign_error}"
+    assert job.inherit_disabled is True
+    ok, err = job._clear_kill_on_close()
+    assert ok is True and err == 0
+    assert job.release_without_kill() is True
+    assert job.handle is None
+
+
+def test_14_polled_exit_and_assign_failure_close_job_handles(tmp_path):
+    """Jobs for naturally exited or overwritten components are closed, never leaked."""
+    root = _root(tmp_path)
+    p1 = FakeProc(5801, code=1)
+    popen = FakePopen([p1])
+    sup = _make_sup(root, tmp_path, popen)
+    sup._procs["wake"] = p1
+    closed = []
+
+    class FakeJob:
+        assign_ok = True
+
+        def close_job(self):
+            closed.append(1)
+            return True
+
+    sup._jobs["wake"] = FakeJob()
+    sup._poll_component("wake", sup._clock())
+    assert closed == [1]
+    assert "wake" not in sup._jobs and "wake" not in sup._procs
+
+    # _shutdown with proc=None and stray job entry in _jobs also closes it (no dead pass leak).
+    stray_closed = []
+    sup._jobs["evolution"] = type("J", (), {"close_job": lambda s: stray_closed.append(1) or True})()
+    sup._procs.pop("evolution", None)
+    assert sup._shutdown() is True
+    assert stray_closed == [1] and "evolution" not in sup._jobs
+
+
+def test_15_real_cross_thread_l3_lock_contention_cleanup_and_diagnostics(tmp_path):
+    """Real OS-backed L3 lock held by another thread -> real LockTimeout -> cleanup + WP1 log."""
+    import threading
+    root = _root(tmp_path)
+    procs = [FakeProc(5901), FakeProc(5902), FakeProc(5903)]
+    popen = FakePopen(list(procs))
+    sup = _make_sup(root, tmp_path, popen, shutdown_state_write_timeout=0.25)
+    sup._prepare_state()
+    for name, cmd in sup._commands().items():
+        if cmd:
+            sup._start_component(name, cmd, sup._clock())
+    assert len(sup._procs) == 3
+
+    held = threading.Event()
+    release_holder = threading.Event()
+    holder_errors = []
+
+    def lock_holder():
+        try:
+            with cs.state_store.state_lock(root, domain="state", timeout=5.0):
+                held.set()
+                release_holder.wait(timeout=15.0)
+        except Exception as exc:  # pragma: no cover - diagnostic only
+            holder_errors.append(exc)
+            held.set()
+
+    t = threading.Thread(target=lock_holder, name="test-l3-holder", daemon=True)
+    t.start()
+    try:
+        assert held.wait(timeout=10.0)
+        # Direct real _save_state with short timeout must genuinely hit LockTimeout.
+        with pytest.raises(Exception) as ei:
+            sup._save_state(timeout=0.2)
+        assert "LockTimeout" in type(ei.value).__name__ or "busy" in str(ei.value)
+        # Full _shutdown with L3 lock still held must clean children and write diagnostics.
+        assert sup._shutdown() is True
+    finally:
+        release_holder.set()
+        t.join(timeout=10.0)
+    assert holder_errors == []
+    assert all(p.terminated or p.killed for p in procs)
+
+    diag = root / "supervisor" / "lock_contention_diagnostics.jsonl"
+    assert diag.is_file()
+    rows = [json.loads(ln) for ln in diag.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    lock_rows = [r for r in rows if r.get("kind") == "lock_timeout"]
+    assert lock_rows, "expected real lock_timeout diagnostic rows"
+    last = lock_rows[-1]
+    assert last.get("external_holder") == "UNKNOWN"
+    assert last.get("holder_identity_verified") is False
+    assert last.get("diagnostic_completeness") == "IN_PROCESS_ONLY"
+    # Holder thread held state lock in this process -> _HELD observed its TID in-process.
+    in_proc = last.get("in_process_holder") or {}
+    if in_proc.get("present_in_process"):
+        assert in_proc.get("owner_thread_id") == t.ident

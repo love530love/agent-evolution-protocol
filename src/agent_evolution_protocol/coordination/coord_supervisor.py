@@ -470,6 +470,10 @@ class _ChildJob:
         self.assign_error: int | None = None
         self._k32 = None
         self._limit_cls = None
+        self._basic_limit_cls = None
+        self._keep_open_on_gc = False
+        self.close_error: int | None = None
+        self.inherit_disabled: bool = False
         if os.name != "nt":
             return
         import ctypes
@@ -506,20 +510,31 @@ class _ChildJob:
                         ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
         self._limit_cls = ExtLimit
+        self._basic_limit_cls = BasicLimit
         k32.CreateJobObjectW.restype = wintypes.HANDLE
         k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
         k32.SetInformationJobObject.restype = wintypes.BOOL
-        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-        k32.AssignProcessToJobObject.restype = wintypes.BOOL
         k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p]
         k32.QueryInformationJobObject.restype = wintypes.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         k32.CloseHandle.restype = wintypes.BOOL
+        k32.SetHandleInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
+        k32.SetHandleInformation.restype = wintypes.BOOL
 
+        # Anonymous Job handle: lpJobAttributes=None is non-inheritable by default,
+        # and we additionally clear HANDLE_FLAG_INHERIT explicitly so no child ever
+        # inherits the Job handle even when subprocess uses bInheritHandles=True.
         h = k32.CreateJobObjectW(None, None)
         if not h:
             self.assign_error = int(ctypes.get_last_error())
+            return
+        self.inherit_disabled = bool(k32.SetHandleInformation(h, 0x1, 0))  # HANDLE_FLAG_INHERIT -> 0
+        if not self.inherit_disabled:
+            self.assign_error = int(ctypes.get_last_error())
+            k32.CloseHandle(h)
             return
         info = ExtLimit()
         info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -560,27 +575,72 @@ class _ChildJob:
             pids.append(int(struct.unpack_from("<Q" if step == 8 else "<I", raw, 8 + i * step)[0]))
         return pids
 
-    def close_job(self) -> None:
-        if self.handle and self._k32 is not None:
-            try:
-                self._k32.CloseHandle(self.handle)
-            except Exception:
-                pass
-        self.handle = None
-
-    def release_without_kill(self) -> None:
-        """Clear KILL_ON_JOB_CLOSE and close handle without terminating members."""
+    def close_job(self) -> bool:
+        """Close the Job handle once; True only when handle is confirmed closed/None."""
         if not self.handle or self._k32 is None:
-            return
+            self.handle = None
+            return True
+        import ctypes
+        ok = bool(self._k32.CloseHandle(self.handle))
+        if ok:
+            self.handle = None
+            return True
+        self.close_error = int(ctypes.get_last_error())
+        return False
+
+    def _clear_kill_on_close(self) -> tuple[bool, int]:
+        """Clear KILL_ON_JOB_CLOSE and verify via read-back that flag is 0."""
+        import ctypes
+        if not self.handle or self._k32 is None or self._limit_cls is None:
+            return True, 0
+        info = self._limit_cls()
+        info.BasicLimitInformation.LimitFlags = 0
+        ok = self._k32.SetInformationJobObject(
+            self.handle, 9, ctypes.byref(info), ctypes.sizeof(info))
+        if not ok:
+            return False, int(ctypes.get_last_error())
+        if self._basic_limit_cls is not None:
+            verify = self._basic_limit_cls()
+            needed = self._wintypes.DWORD(0)
+            qok = self._k32.QueryInformationJobObject(
+                self.handle, 2, ctypes.byref(verify), ctypes.sizeof(verify), ctypes.byref(needed))
+            if not qok:
+                return False, int(ctypes.get_last_error())
+            if int(verify.LimitFlags) & 0x2000:
+                return False, 0
+        return True, 0
+
+    def release_without_kill(self) -> bool:
+        """Release a job WITHOUT killing its members.
+
+        CRITICAL: only close the handle after _clear_kill_on_close() succeeds and
+        read-back confirms LimitFlags no longer contains KILL_ON_JOB_CLOSE.  If
+        clearing fails (or raises), keep the handle OPEN and set _keep_open_on_gc
+        so neither CloseHandle nor __del__/GC can close it and trigger a kill.
+        Returns True iff handle was safely closed (or was already absent).
+        """
+        if not self.handle or self._k32 is None:
+            self.handle = None
+            return True
         try:
-            import ctypes
-            info = self._limit_cls()
-            info.BasicLimitInformation.LimitFlags = 0
-            self._k32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info))
+            for _ in range(3):
+                ok, _err = self._clear_kill_on_close()
+                if ok:
+                    return self.close_job()
         except Exception:
             pass
-        self.close_job()
+        self._keep_open_on_gc = True
+        return False
 
+    def __del__(self):
+        # Never close a handle whose KILL_ON_JOB_CLOSE removal failed.
+        if getattr(self, "_keep_open_on_gc", False):
+            return
+        try:
+            if getattr(self, "handle", None):
+                self.close_job()
+        except Exception:
+            pass
 
 class Supervisor:
     """Process watchdog for ``wake`` + ``evolution`` + ``cockpit``."""
@@ -638,6 +698,7 @@ class Supervisor:
         self._procs: dict[str, Any] = {}
         self._handles: dict[str, Any] = {}
         self._jobs: dict[str, Any] = {}
+        self._unclosed_safe_jobs: list[Any] = []
         self.shutdown_state_write_timeout = float(shutdown_state_write_timeout)
         self.enable_job_objects = bool(enable_job_objects)
         self._prior_unclean: dict | None = None
@@ -716,7 +777,10 @@ class Supervisor:
         self._record_diag_safe(
             "lock_timeout", lock_path=str(self.root / "state" / ".lock"),
             domain="state", exit_path=exit_path, timeout_seconds=timeout_seconds,
-            error=f"{type(exc).__name__}: {exc}", caller=caller, in_process_holder=holder)
+            error=f"{type(exc).__name__}: {exc}", caller=caller, in_process_holder=holder,
+            external_holder="UNKNOWN", holder_identity_verified=False,
+            diagnostic_completeness=("IN_PROCESS_UNAVAILABLE" if holder.get("registry_busy")
+                                     or "unavailable" in holder else "IN_PROCESS_ONLY"))
 
     def _save_state_best_effort(self, *, exit_path: str) -> bool:
         try:
@@ -819,11 +883,20 @@ class Supervisor:
             return
         self._procs[name] = proc
         self._handles[name] = handle
+        prev_job = self._jobs.pop(name, None)
+        if prev_job is not None:
+            try:
+                prev_job.close_job()
+            except Exception:
+                pass
         if self.enable_job_objects and os.name == 'nt' and isinstance(proc, subprocess.Popen):
             job = _ChildJob()
             assigned = job.assign(proc)
-            self._jobs[name] = job
-            if not assigned:
+            if assigned:
+                self._jobs[name] = job
+            else:
+                # Unassigned Job is empty: close its handle immediately, never store or leak.
+                job.close_job()
                 self._safe_audit('job_assign_failed', component=name, pid=row_pid(proc), error_code=job.assign_error)
         self._started_epoch[name] = now
         restart = name in self._ever_started
@@ -901,6 +974,12 @@ class Supervisor:
         started = self._started_epoch.get(name, now)
         self._procs.pop(name, None)
         self._close_handle(name)
+        exited_job = self._jobs.pop(name, None)
+        if exited_job is not None:
+            try:
+                exited_job.close_job()
+            except Exception:
+                pass
         self._record_exit(name, code, now, uptime=max(0.0, now - started))
 
     def _termination_target(self, name: str, proc: Any,
@@ -914,21 +993,21 @@ class Supervisor:
             started = _process_started_token(pid)
         real_process = isinstance(proc, subprocess.Popen)
         if real_process:
-            identity = (timeout_recovery.verify_target_identity(pid, started)
-                        if started else None)
+            raw_identity = (timeout_recovery.verify_target_identity(pid, started)
+                            if started else None)
         else:
-            # Handle-bound test double owned by this supervisor: consult
-            # verify_target_identity when a creation token exists so an explicit
-            # identity mismatch (False) is NEVER bypassed by object type.
-            identity = None
+            # Non-Popen handle-bound test double: explicit False is never bypassed;
+            # an unverifiable creation token yields None (fail-closed), and only a
+            # handle-bound object with no token at all is treated as self-owned True.
             if started:
                 try:
-                    verified = timeout_recovery.verify_target_identity(pid, started)
+                    raw_identity = timeout_recovery.verify_target_identity(pid, started)
                 except Exception:
-                    verified = None
-                identity = False if verified is False else True
+                    raw_identity = None
             else:
-                identity = True
+                raw_identity = True
+        # Strict tristate normalization: non-bool truthy/falsy values never count as True.
+        identity = raw_identity if isinstance(raw_identity, bool) else None
         return {
             "pid": pid,
             "ppid": os.getpid(),
@@ -990,19 +1069,33 @@ class Supervisor:
         row = self._state["components"].setdefault(name, {})
         pid = getattr(proc, "pid", None)
         job = self._jobs.pop(name, None)
+        target = self._termination_target(name, proc, row)
+        identity = target.get("identity_verified")
+        if not isinstance(identity, bool):
+            identity = None
 
-        # 0) Already exited: no termination signal needed (never signal dead/reused pid).
+        def _safe_release_job(j: Any) -> bool:
+            if j is None:
+                return True
+            released = False
+            try:
+                released = bool(j.release_without_kill())
+            finally:
+                if not released:
+                    # KILL_ON_JOB_CLOSE could NOT be cleared: keep handle open and
+                    # hold a strong ref so GC/__del__ cannot close it and kill members.
+                    j._keep_open_on_gc = True
+                    self._unclosed_safe_jobs.append(j)
+            return released
+
+        # 0) Already exited: never signal dead/reused pid; release Job handle safely.
         pre_code = proc.poll() if hasattr(proc, "poll") else None
         if pre_code is not None:
             if job is not None:
-                try:
-                    remaining = job.active_process_ids()
-                    if remaining:
-                        job.close_job()
-                    else:
-                        job.close_job()
-                except Exception:
-                    pass
+                if identity is True:
+                    job.close_job()
+                else:
+                    _safe_release_job(job)
             self._close_handle(name)
             row["pid"] = None
             row["status"] = "stopped" if self._enabled.get(name, True) else "disabled"
@@ -1013,26 +1106,34 @@ class Supervisor:
                              exit_code=pre_code if isinstance(pre_code, int) else None)
             return {"exit_verified": True, "verification_reason": "ALREADY_EXITED", "forced": False}
 
-        # 1) Identity gate: explicit mismatch forbids ALL termination (no handle kill either).
-        target = self._termination_target(name, proc, row)
-        identity = target.get("identity_verified")
+        # 1a) Explicit identity MISMATCH (False): forbid ALL termination incl. handle kill.
         if identity is False:
             deny_decision = timeout_recovery.authorize_termination(
                 target, execution_id=self._execution_id, force=False)
-            if job is not None:
-                job.release_without_kill()
+            released = _safe_release_job(job)
             row["exit_verified"] = False
             row["verification_reason"] = "PROCESS_IDENTITY_MISMATCH"
             self._safe_audit(
                 "component_stop_denied", component=name, pid=pid,
                 reason_code="PROCESS_IDENTITY_MISMATCH", exit_verified=False,
+                identity_verified=False, job_safe_released=released,
                 termination=self._termination_record(
                     target, deny_decision, proc, forced=False,
                     fallback="identity_mismatch_no_kill"))
             return {"exit_verified": False, "verification_reason": "PROCESS_IDENTITY_MISMATCH",
                     "forced": False}
 
-        self._safe_audit("component_stopping", component=name, pid=pid)
+        # 1b) UNVERIFIED identity (None): preserve repository TASK-004 two-tier contract
+        # (test_timeout_recovery.py): PID-based tree kill & Job kill forbidden, only
+        # handle-bound terminate/kill on this instance's held Popen handle is allowed.
+        if identity is not True:
+            target = dict(target, identity_verified=None)
+            if job is not None:
+                _safe_release_job(job)
+                job = None  # never close_job() to kill unverified inner Job tree
+
+        self._safe_audit("component_stopping", component=name, pid=pid,
+                         identity_verified=identity)
         started_at = self._clock()
         forced = False
         decision = timeout_recovery.authorize_termination(
@@ -1046,53 +1147,37 @@ class Supervisor:
             pass
         try:
             proc.wait(timeout=self.grace_seconds)
-        except subprocess.TimeoutExpired:
-            pass
         except Exception:
             pass
 
-        # 3) Shim-tree handling: Job Object handle closes remaining inner tree if present.
+        # 3) Shim-tree handling: close Job handle only when identity is strictly True.
         job_cleaned = False
-        if job is not None:
+        if job is not None and identity is True:
             try:
-                remaining = job.active_process_ids()
-                if remaining:
-                    if proc.poll() is None or True:
-                        # Job contains still-active members (inner shim child or outer):
-                        # close the Job handle owned by this instance to apply KILL_ON_JOB_CLOSE.
-                        job.close_job()
-                        job_cleaned = True
-                    else:
-                        job.close_job()
-                else:
-                    job.close_job()
+                job.close_job()
+                job_cleaned = True
             except Exception:
-                try:
-                    job.close_job()
-                except Exception:
-                    pass
-            # Give outer handle a chance to reflect exit after Job close.
+                job_cleaned = False
             try:
                 proc.wait(timeout=min(self.grace_seconds, 1.0))
             except Exception:
                 pass
 
-        # 4) Still running and not resolved by Job: whitelisted tree kill or handle kill.
+        # 4) Still running: PID tree kill ONLY for identity is True and whitelist allowed;
+        #    otherwise handle-bound kill on our held Popen handle only.
         if proc.poll() is None:
             force_target = dict(target, grace_elapsed=True)
             fdec = timeout_recovery.authorize_termination(
                 force_target, execution_id=self._execution_id, force=True)
-            if fdec.get("allowed"):
+            if identity is True and fdec.get("allowed"):
                 decision = fdec
-                if not job_cleaned or True:
-                    try:
-                        forced = bool(_force_kill(proc))
-                    except Exception:
-                        forced = False
-                if forced or not job_cleaned:
-                    fallback = "" if forced else fallback
-            elif not job_cleaned and identity is not False:
-                # Handle-bound kill on a handle held by this instance (not a PID lookup).
+                try:
+                    forced = bool(_force_kill(proc))
+                except Exception:
+                    forced = False
+                if forced:
+                    fallback = ""
+            elif not job_cleaned:
                 try:
                     proc.kill()
                     forced = True
@@ -1122,7 +1207,7 @@ class Supervisor:
             return {"exit_verified": True, "verification_reason": "EXIT_CODE_OBSERVED", "forced": forced}
 
         # Unverified exit: preserve existing status enum, never write component_stopped.
-        reason = "PROCESS_STILL_RUNNING" if identity is not None else "IDENTITY_UNKNOWN_AND_RUNNING"
+        reason = "PROCESS_STILL_RUNNING"
         row["exit_verified"] = False
         row["verification_reason"] = reason
         self._safe_audit("component_stop_unverified", component=name, pid=pid,
@@ -1212,10 +1297,12 @@ class Supervisor:
                 results[name] = {"exit_verified": False, "verification_reason": "CLEANUP_EXCEPTION"}
             finally:
                 self._close_handle(name)
-            job = self._jobs.pop(name, None)
-            if job is not None and not self._procs.get(name):
-                # Ensure no dangling Job handle leaks past shutdown when process never started.
-                pass
+                leftover_job = self._jobs.pop(name, None)
+                if leftover_job is not None:
+                    try:
+                        leftover_job.close_job()
+                    except Exception:
+                        pass
             row = self._state["components"][name]
             if results.get(name, {}).get("exit_verified"):
                 row["pid"] = None

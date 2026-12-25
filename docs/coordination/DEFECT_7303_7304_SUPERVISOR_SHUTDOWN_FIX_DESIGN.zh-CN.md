@@ -182,3 +182,16 @@ PYTHONPATH=src K:/PythonProjects5/AEP-v0729/.tools/agent-runtime/Scripts/python.
 - wake 游标持久化失败事务语义（未落盘游标不得推进内存派发游标，记 `PERSISTENCE_COMMIT_FAILED` / outbox 幂等）：另列 P1 设计与故障窗口测试，本轮未改 `wake_daemon.py`。
 - 空闲期降低刷盘频率与观测器 8s 阈值耦合评估：另开提案。
 - 控制台隔离（`CREATE_NEW_PROCESS_GROUP` / `DETACHED_PROCESS` 与 stdout/stderr 独立句柄）实机实验：独立于 WP0/WP1，未改线上计划任务 XML。
+
+### 7.6 第 5 轮评审修订（Google `APPROVE_WITH_CONDITIONS` / ChatGPT `REQUEST_CHANGES`）
+
+- **Job 句柄生命周期收口**：`_start_component` 仅在 `assign` 成功后才把 Job 存入 `_jobs`，分配失败的空 Job 立即关闭；覆盖旧 Job 前先关旧句柄。`_poll_component` 子进程自然退出时同步 pop 并 `close_job`。`_shutdown` 在每组件 `finally` 中兜底 pop 并关闭任何残留 `self._jobs` 项（删除原空 `pass` 块）。
+- **`release_without_kill` 强化**：新增 `_clear_kill_on_close()`（`SetInformationJobObject` 后用 `QueryInformationJobObject` 信息类 2 回读确认 `LimitFlags & 0x2000 == 0`），重试 3 次；只有确认清除才 `close_job` 并返回 True。若清除失败/异常：保持句柄打开、置 `_keep_open_on_gc=True`、`__del__` 拒绝关闭、由 Supervisor `self._unclosed_safe_jobs` 强引用持有防 GC 关句柄，审计 `job_safe_released=false` 如实上报残余风险（Windows 内核语义下，进程退出时未清除标志的 Job 句柄被 OS 关闭仍可能触发终止，已向 AI 如实披露）。
+- **非继承句柄**：`CreateJobObjectW` 后显式 `SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0)`，失败则不使用该 Job 句柄（关闭并报 `job_assign_failed`），避免子进程继承 Job 句柄。实测 x64 结构体布局：`ExtLimit` sizeof=144、`BasicLimit` sizeof=64、`LimitFlags` offset=16。
+- **身份三态严格化与既有契约冲突发现（重要裁决点）**：
+  - `_termination_target` 将 `identity` 严格归一化为 `True` / `False` / `None`（非 bool 真值如 `"yes"`、`1` 一律归 `None`，绝不当作 `True`）。
+  - `identity is False`（身份明确不匹配）：零终止（句柄 terminate/kill、taskkill、Job close 全禁），Job `release_without_kill`。
+  - **冲突实测**：若按 ChatGPT R5 提议将 `identity is None`（未验证/元数据缺失）也一律禁止句柄 terminate/kill，会直接导致未修改的既有 `test_timeout_recovery.py` 中 **2 项测试失败**（`test_supervisor_unverifiable_identity_still_terminates_via_handle`、`test_supervisor_unverifiable_identity_falls_back_to_handle_kill`）。这两项既有契约明确规定：对 `identity=None`（`_process_started_token` 缺失），允许对本实例持有的 `Popen` 句柄做 handle-bound `terminate()` / `kill()` fallback（`fallback="handle_terminate"` / `"handle_kill"`），但**禁止 PID 树杀 `_force_kill`**（`force_calls == []`）。
+  - 本分支遵循“不修改/不弱化既有测试”红线，保留 TASK-004 双层契约：`identity=None` 时 Job 句柄走 `release_without_kill`（绝不 `close_job` 连带杀内层树）、`_force_kill` 仅限 `identity is True` 且 `authorize_termination` 白名单放行，句柄级 terminate/kill 维持既有契约。是否在后续单独提案将 `identity=None` 也改为零终止（需同步修订 `test_timeout_recovery.py` 契约），已提交两位 AI 第 6 轮显式裁决。
+- **WP1 诊断字段语义澄清**：保留 `in_process_holder`（仅本进程 `_REGISTRY` 观测），新增 `external_holder="UNKNOWN"`、`holder_identity_verified=False`、`diagnostic_completeness`（`"IN_PROCESS_ONLY"` / `"IN_PROCESS_UNAVAILABLE"`），不再让外部读者误把进程内无持锁当成跨进程无持锁。
+- **新增测试与门禁实测**：新增 test_12（4 参数：None/非布尔/缺键/非布尔键，验证绝不树杀、Job 绝不 close_job、非布尔归一为 None）、test_13（Job 标志清除失败时 `CloseHandle` 零调用、`__del__` 不关闭、目标未终止、`job_safe_released=false`）、test_13b（真 Win32 Job 非继承与清除回读）、test_14（自然退出与残留 Job 句柄关闭无泄漏）、test_15（真实跨线程 OS 文件锁持有触发真 `LockTimeout` → `_shutdown` 清理全部子进程 + WP1 诊断文件捕获真错误与 `external_holder="UNKNOWN"`）。**扩展 11 文件门禁：`302 passed, 110 subtests passed in 135.12s`，exit=0。**
