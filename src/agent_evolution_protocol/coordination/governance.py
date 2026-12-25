@@ -47,8 +47,15 @@ def roles() -> dict:
     return deepcopy(_ROLE_CONTRACTS)
 
 
-def assess_intervention(request: dict) -> dict:
-    """Classify a proposal. No status from this function authorizes execution."""
+def assess_intervention(request: dict, *, process_graph_evidence: dict | None = None) -> dict:
+    """Classify a proposal. No status from this function authorizes execution.
+
+    ``process_graph_evidence`` is optional, read-only advisory context from
+    ``agent_process_graph``.  It is echoed as an advisory field and never
+    changes ``tier``, ``status``, ``automatic_application`` or
+    ``required_review``: when Argus or a utilization field is UNKNOWN, the
+    caller fails open to the original authorization logic.
+    """
     if not isinstance(request, dict):
         raise ValueError("intervention must be an object")
     if set(request) - {"type", "by", "target", "rationale", "evidence_paths", "reviewers", "after"}:
@@ -94,7 +101,7 @@ def assess_intervention(request: dict) -> dict:
         status = "REVIEW_REQUIRED"
     else:
         status = "QUARANTINED"
-    return {
+    result = {
         "tier": tier,
         "status": status,
         "automatic_application": False,
@@ -103,6 +110,22 @@ def assess_intervention(request: dict) -> dict:
             "formal_charter_review_and_explicit_authorization" if tier == "L3" else "none"
         ),
     }
+    if process_graph_evidence is not None:
+        if not isinstance(process_graph_evidence, dict):
+            raise ValueError("process_graph_evidence must be an object")
+        try:
+            encoded_evidence = json.dumps(process_graph_evidence, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("process_graph_evidence must be finite JSON data") from exc
+        if len(encoded_evidence) > 16384:
+            raise ValueError("process_graph_evidence exceeds 16 KiB")
+        result["process_graph_advisory"] = {
+            "authorization_changed": False,
+            "status": process_graph_evidence.get("status", "UNKNOWN"),
+            "argus_status": process_graph_evidence.get("argus_status", "UNKNOWN"),
+            "alerts": process_graph_evidence.get("alerts", []),
+        }
+    return result
 
 
 def submit_intervention(root: Path, request: dict) -> dict:
