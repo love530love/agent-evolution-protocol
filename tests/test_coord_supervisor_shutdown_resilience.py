@@ -1052,35 +1052,65 @@ def test_22_execution_scoped_stop_requests_and_legacy_binding(tmp_path):
     sup._clear_consumed_stop_marker()
     assert not cs.execution_stop_path(root, sup._execution_id).is_file()
 
-    # (d) Legacy stop.json fresh but never consumed by main loop -> left untouched.
+    # (d) R9 collision regression: ':'->'_' mapping is gone; full SHA-256 injective paths.
+    p_colon = cs.execution_stop_path(root, "worker:01")
+    p_under = cs.execution_stop_path(root, "worker_01")
+    assert p_colon != p_under
+    assert p_colon.name.startswith("execution_") and p_colon.suffix == ".json"
+    cs.request_stop(root, actor="c1", reason="r1", now=now_dt, target_execution_id="worker:01")
+    cs.request_stop(root, actor="c2", reason="r2", now=now_dt, target_execution_id="worker_01")
+    assert p_colon.is_file() and p_under.is_file()
+    # Clearing one leaves the other intact (no cross-id deletion).
+    assert cs.clear_execution_stop(root, "worker:01") is True
+    assert not p_colon.is_file() and p_under.is_file()
+    assert cs.clear_execution_stop(root, "worker_01") is True
+    assert not p_under.is_file()
+
+    # (e) clear_execution_stop re-verifies file's target_execution_id before unlink (R9).
+    cs.request_stop(root, actor="self", reason="tamper", now=now_dt,
+                    target_execution_id=sup._execution_id)
+    own_path = cs.execution_stop_path(root, sup._execution_id)
+    cs._atomic_write(own_path, {"schema": cs.STOP_SCHEMA, "actor": "other",
+                                "reason": "mismatch", "at": cs._iso(now_dt),
+                                "target_execution_id": "someone-else"})
+    assert cs.clear_execution_stop(root, sup._execution_id) is False
+    assert own_path.is_file(), "mismatched target file must NOT be unlinked"
+    cs._atomic_write(own_path, own_rec)
+    assert cs.clear_execution_stop(root, sup._execution_id) is True
+
+    # (f) Legacy stop.json fresh but never consumed -> shutdown does NOT touch it.
     cs.request_stop(root, actor="legacy", reason="fresh", now=now_dt)
     sup._clear_consumed_stop_marker()
     assert cs.stop_requested(root) is not None
-
-    # (e) Legacy marker consumed in main loop (sha recorded) and unchanged -> cleared.
-    import hashlib
-    raw_legacy = cs.stop_path(root).read_bytes()
-    sup._consumed_legacy_marker_sha = hashlib.sha256(raw_legacy).hexdigest()
-    sup._clear_consumed_stop_marker()
+    # Main-loop consumption under cooperative stop.lock removes it atomically.
+    consumed = sup._consume_legacy_stop_marker()
+    assert consumed is not None and consumed.get("actor") == "legacy"
     assert cs.stop_requested(root) is None
+    assert consumed.get("_consumed_sha256")
 
-    # (f) Consumed legacy marker whose bytes changed before clear -> skipped, file kept.
-    cs.request_stop(root, actor="legacy2", reason="changed", now=now_dt)
-    raw2 = cs.stop_path(root).read_bytes()
-    sup._consumed_legacy_marker_sha = hashlib.sha256(raw2).hexdigest()
-    cs._atomic_write(cs.stop_path(root), {"schema": cs.STOP_SCHEMA, "actor": "new",
-                                          "reason": "concurrent", "at": cs._iso(now_dt)})
-    sup._clear_consumed_stop_marker()
-    assert cs.stop_requested(root)["actor"] == "new"
-    skipped = [r for r in cs.read_audit(root, limit=500)
-               if r.get("event") == "stop_marker_clear_skipped"
-               and r.get("reason") == "legacy_marker_changed_after_consumption"]
-    assert skipped
+    # (g) Cooperative cross-process lock: a writer blocks while lock is held, then proceeds.
+    import threading as _th
+    order = []
+    done = _th.Event()
+    with cs.stop_file_lock(root):
+        def writer():
+            order.append("start")
+            cs.request_stop(root, actor="locked-writer", reason="after-lock", now=now_dt)
+            order.append("done")
+            done.set()
+        t = _th.Thread(target=writer, daemon=True)
+        t.start()
+        assert not done.wait(timeout=0.3), "request_stop did not honor stop_file_lock"
+        assert order == ["start"]
+    assert done.wait(timeout=5.0), "request_stop did not proceed after lock release"
+    t.join(timeout=5.0)
+    assert order == ["start", "done"]
+    assert cs.stop_requested(root)["actor"] == "locked-writer"
 
-    # (g) Path traversal in execution_id is hashed into stop_requests/ safely.
+    # (h) Path traversal in execution_id is hashed into stop_requests/ safely.
     weird = cs.execution_stop_path(root, "../../evil:../x")
     assert weird.parent == cs.stop_requests_dir(root)
-    assert weird.name.startswith("sha256_") and weird.suffix == ".json"
+    assert weird.name.startswith("execution_") and weird.suffix == ".json"
 
 
 def test_23_marker_optimistic_recheck_and_archive_permission_safety(tmp_path, monkeypatch):
@@ -1091,28 +1121,22 @@ def test_23_marker_optimistic_recheck_and_archive_permission_safety(tmp_path, mo
     now_dt = dt_mod.datetime.fromtimestamp(sup._clock(), dt_mod.timezone.utc)
     cs.request_stop(root, actor="legacy", reason="legacy", now=now_dt)
 
-    # Part A (legacy shared stop.json only): after consumption, changed bytes -> skip clear.
-    import hashlib
-    raw_before = cs.stop_path(root).read_bytes()
-    sup._consumed_legacy_marker_sha = hashlib.sha256(raw_before).hexdigest()
+    # Part A (legacy consumption under lock): non-cooperative byte change -> skip & keep file.
     real_read_bytes = Path.read_bytes
     state = {"n": 0}
 
     def changing_read_bytes(self):
         if self.name == cs.STOP_NAME:
             state["n"] += 1
-            if state["n"] >= 1:
+            if state["n"] >= 2:
                 return b'{"schema":"other-writer"}'
         return real_read_bytes(self)
 
-    clear_calls = []
     monkeypatch.setattr(Path, "read_bytes", changing_read_bytes)
-    monkeypatch.setattr(cs, "clear_stop", lambda r: clear_calls.append(r) or True)
-    sup._clear_consumed_stop_marker()
-    assert clear_calls == []
+    assert sup._consume_legacy_stop_marker() is None
     skipped = [r for r in cs.read_audit(root, limit=500)
                if r.get("event") == "stop_marker_clear_skipped"
-               and r.get("reason") == "legacy_marker_changed_after_consumption"]
+               and r.get("reason") == "legacy_marker_changed_inside_lock"]
     assert skipped
     monkeypatch.setattr(Path, "read_bytes", real_read_bytes)
     assert stop_path_exists(root) is True
@@ -1123,8 +1147,8 @@ def test_23_marker_optimistic_recheck_and_archive_permission_safety(tmp_path, mo
     assert not stop_path_exists(root)
     archived = list((cs.supervisor_dir(root) / "stale_stop_archive").glob("*.json"))
     assert len(archived) == 1 and archived[0].read_bytes() == raw_old
-    assert "NOT" in cs.Supervisor._archive_stale_stop_marker.__doc__
-    assert "atomic" in cs.Supervisor._archive_stale_stop_marker.__doc__
+    doc = cs.Supervisor._archive_stale_stop_marker.__doc__
+    assert "stop.lock" in doc and "not a kernel" in doc
 
     # Part C: PermissionError during archive_dir.mkdir -> returns False, never raises, stale marker intact.
     stale_rec = {"schema": cs.STOP_SCHEMA, "actor": "old", "reason": "stale",
@@ -1213,8 +1237,15 @@ def test_24_r8_identity_true_tree_termination_verified_real_win32(tmp_path):
         assert jt[-1].get("members_after") == []
     finally:
         try:
-            if sup._procs.get("wake") is not None and sup._procs["wake"].poll() is None:
-                sup._procs["wake"].kill()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        except Exception:
+            pass
+        try:
+            inner_pid = locals().get("inner_pid")
+            if isinstance(inner_pid, int) and _pid_alive_toolhelp(inner_pid):
+                subprocess.run(["taskkill", "/PID", str(inner_pid), "/F"], capture_output=True)
         except Exception:
             pass
 

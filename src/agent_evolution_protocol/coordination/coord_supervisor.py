@@ -33,6 +33,7 @@ behind ``aep coord-supervisor`` and deliberately does not touch that contract.
 """
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timezone
 import json
 import os
@@ -59,6 +60,7 @@ STATE_NAME = "state.json"
 AUDIT_NAME = "audit.jsonl"
 STOP_NAME = "stop.json"
 STOP_REQUESTS_DIR = "stop_requests"
+STOP_LOCK_NAME = "stop.lock"
 LOCK_DIAG_NAME = "lock_contention_diagnostics.jsonl"
 LOCK_NAME = "supervisor.lock"
 LOG_DIR = "logs"
@@ -340,20 +342,102 @@ def stop_requested(root: str | os.PathLike) -> dict | None:
 
 
 def stop_requests_dir(root: str | os.PathLike) -> Path:
-    """Per-execution immutable stop request files (R8 race-free ownership model)."""
+    """Per-execution immutable stop request files (R8/R9 race-free ownership model)."""
     return supervisor_dir(root) / STOP_REQUESTS_DIR
 
 
+def stop_lock_path(root: str | os.PathLike) -> Path:
+    """Cooperative cross-process lock serializing legacy stop.json operations."""
+    return supervisor_dir(root) / STOP_LOCK_NAME
+
+
+_STOP_LOCK_GUARD = threading.RLock()
+_STOP_LOCK_DEPTH = {"depth": 0}
+
+
+@contextlib.contextmanager
+def stop_file_lock(root: str | os.PathLike, *, timeout: float = 3.0):
+    """Cross-process cooperative mutex for legacy shared stop.json operations (R9).
+
+    Uses an OS byte-range lock on ``supervisor/stop.lock`` (msvcrt.locking on
+    Windows, fcntl.flock on POSIX). ALL AEP writers/consumers (request_stop,
+    clear_stop, main-loop legacy consumption, stale-marker archive) acquire it,
+    so legacy stop.json read-validate-unlink/os.replace is mutually exclusive
+    across processes. Re-entrant within the same thread. Cooperative contract:
+    third-party writers that bypass this lock are outside the guarantee.
+    """
+    with _STOP_LOCK_GUARD:
+        if _STOP_LOCK_DEPTH["depth"] > 0:
+            _STOP_LOCK_DEPTH["depth"] += 1
+            try:
+                yield
+            finally:
+                _STOP_LOCK_DEPTH["depth"] -= 1
+            return
+        path = stop_lock_path(root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "a+b")
+        try:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            acquired = False
+            if os.name == "nt":
+                import msvcrt
+                while True:
+                    try:
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        acquired = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.02)
+            else:
+                import fcntl
+                while True:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.02)
+            if not acquired:
+                raise TimeoutError("stop.lock busy")
+            _STOP_LOCK_DEPTH["depth"] = 1
+            try:
+                yield
+            finally:
+                _STOP_LOCK_DEPTH["depth"] = 0
+                try:
+                    handle.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            handle.close()
+
+
 def execution_stop_path(root: str | os.PathLike, execution_id: str) -> Path:
-    """Deterministic request-file path owned exclusively by one execution_id."""
+    """Deterministic, collision-free request-file path for one execution_id (R9).
+
+    Always uses the full SHA-256 of the exact raw execution_id as filename, so
+    mapping is strictly injective (e.g. "worker:01" and "worker_01" differ).
+    """
     import hashlib
-    import re
     raw = str(execution_id or "")
-    if re.fullmatch(r"[A-Za-z0-9._:-]{1,120}", raw):
-        safe = raw.replace(":", "_")
-    else:
-        safe = "sha256_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
-    return stop_requests_dir(root) / f"{safe}.json"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return stop_requests_dir(root) / f"execution_{digest}.json"
 
 
 def read_execution_stop(root: str | os.PathLike, execution_id: str) -> dict | None:
@@ -371,11 +455,11 @@ def request_stop(root: str | os.PathLike, *, actor: str = "human",
     """Write an external stop request.
 
     With target_execution_id: create an execution-scoped immutable request file
-    ``supervisor/stop_requests/<execution_id>.json`` using exclusive-create
-    (O_CREAT|O_EXCL). Existing files are NEVER overwritten (FileExistsError), so
-    one instance/lifecycle can never overwrite or consume another's request.
-    Without target_execution_id: keep legacy shared ``stop.json`` for backward
-    compatibility (read-only compatibility entry for older callers/CLI).
+    ``supervisor/stop_requests/execution_<sha256(execution_id)>.json`` using
+    exclusive-create (O_CREAT|O_EXCL). Existing files are NEVER overwritten
+    (FileExistsError), so one instance/lifecycle can never overwrite another's.
+    Without target_execution_id: legacy shared ``stop.json`` compatibility entry,
+    written under the cooperative cross-process stop.lock mutex.
     """
     record = {
         "schema": STOP_SCHEMA,
@@ -395,27 +479,37 @@ def request_stop(root: str | os.PathLike, *, actor: str = "human",
         finally:
             os.close(fd)
         return record
-    _atomic_write(stop_path(root), record)
+    with stop_file_lock(root):
+        _atomic_write(stop_path(root), record)
     return record
 
 
 def clear_stop(root: str | os.PathLike) -> bool:
     path = stop_path(root)
-    try:
-        path.unlink()
-        return True
-    except FileNotFoundError:
-        return False
+    with stop_file_lock(root):
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return False
 
 
 def clear_execution_stop(root: str | os.PathLike, execution_id: str) -> bool:
-    """Remove this execution_id's own request file (exclusive owner unlink)."""
+    """Remove this execution_id's own request file after re-verifying target id (R9).
+
+    Reads the file first and unlinks only when schema and target_execution_id
+    exactly match this execution_id; collision/tamper/missing -> False, file kept.
+    """
     path = execution_stop_path(root, execution_id)
+    data = _read_json(path)
+    if not isinstance(data, dict):
+        return False
+    if (data.get("schema") != STOP_SCHEMA
+            or str(data.get("target_execution_id") or "") != str(execution_id)):
+        return False
     try:
         path.unlink()
         return True
-    except FileNotFoundError:
-        return False
     except OSError:
         return False
 
@@ -852,7 +946,6 @@ class Supervisor:
         self._jobs: dict[str, Any] = {}
         self._unclosed_safe_jobs: list[Any] = []
         self._job_member_exit_timeout = min(2.0, max(0.25, float(grace_seconds)))
-        self._consumed_legacy_marker_sha = ""
         self.shutdown_state_write_timeout = float(shutdown_state_write_timeout)
         self.enable_job_objects = bool(enable_job_objects)
         self._prior_unclean: dict | None = None
@@ -1637,13 +1730,14 @@ class Supervisor:
                 "verification_reason": reason, "forced": forced}
 
     def _archive_stale_stop_marker(self, marker: dict) -> bool:
-        """Best-effort archive of an older pre-start stop.json into stale_stop_archive/ (never delete).
+        """Archive an older pre-start legacy stop.json into stale_stop_archive/ (R9).
 
-        Uses optimistic re-read before os.replace: lowers the race window but is NOT
-        an atomic compare-and-swap. A concurrent writer replacing stop.json between
-        the second read and os.replace could still be renamed; callers must not treat
-        this function as a cross-process atomic CAS. PermissionError / missing dirs
-        are handled inside try/except and never crash the main loop.
+        Executed INSIDE the cooperative cross-process ``stop.lock`` mutex: every
+        AEP writer/consumer of legacy stop.json (request_stop, clear_stop,
+        main-loop consumption) takes the same lock, so read-check-os.replace is
+        mutually exclusive across cooperating processes. The byte re-read remains
+        as defense-in-depth against non-cooperative writers; it is not a kernel
+        CAS. PermissionError / missing dirs never crash the main loop.
         """
         import hashlib
         path = stop_path(self.root)
@@ -1651,14 +1745,15 @@ class Supervisor:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         dest = archive_dir / f"stop_{stamp}_{os.getpid()}_{uuid4().hex[:6]}.json"
         try:
-            raw_before = path.read_bytes()
-            digest = hashlib.sha256(raw_before).hexdigest()
-            archive_dir.mkdir(parents=True, exist_ok=True)
-            # Optimistic re-read guard (NOT an atomic CAS): skip if bytes changed.
-            if path.read_bytes() != raw_before:
-                return False
-            os.replace(path, dest)
-            archived_raw = dest.read_bytes()
+            with stop_file_lock(self.root):
+                raw_before = path.read_bytes()
+                digest = hashlib.sha256(raw_before).hexdigest()
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                # Defense-in-depth byte recheck inside the lock (not kernel CAS).
+                if path.read_bytes() != raw_before:
+                    return False
+                os.replace(path, dest)
+                archived_raw = dest.read_bytes()
         except OSError:
             return False
         self._safe_audit(
@@ -1700,17 +1795,50 @@ class Supervisor:
             return False
         return True
 
-    def _clear_consumed_stop_marker(self) -> None:
-        """Consume THIS instance's stop requests without cross-instance races (R8).
+    def _consume_legacy_stop_marker(self) -> dict | None:
+        """Consume legacy shared stop.json atomically under cooperative stop.lock (R9).
 
-        1) Execution-scoped request file ``stop_requests/<execution_id>.json``:
-           this execution_id exclusively owns that filename (exclusive-create on
-           write, deterministic per-execution path), so unlinking it is race-free.
-        2) Legacy shared ``stop.json`` compatibility entry: cleared ONLY when the
-           main loop actually consumed that exact legacy marker in this run
-           (recorded sha256) AND the bytes are still identical. Legacy markers that
-           appeared during shutdown or were never consumed are left untouched.
-           The byte re-check on this legacy path is optimistic, not an atomic CAS.
+        Read, ownership/freshness validation and unlink all happen inside the
+        cross-process stop.lock critical section, so a cooperating writer cannot
+        replace stop.json between check and removal. Legacy markers are never
+        cleared later during shutdown (no non-atomic read-then-delete there).
+        Returns the consumed marker (with _consumed_sha256) or None.
+        """
+        import hashlib
+        try:
+            with stop_file_lock(self.root):
+                path = stop_path(self.root)
+                try:
+                    raw = path.read_bytes()
+                except OSError:
+                    return None
+                marker = stop_requested(self.root)
+                if marker is None or not self._stop_marker_for_this_instance(marker):
+                    return None
+                try:
+                    if path.read_bytes() != raw:
+                        self._safe_audit("stop_marker_clear_skipped",
+                                         reason="legacy_marker_changed_inside_lock")
+                        return None
+                except OSError:
+                    return None
+                clear_stop(self.root)  # re-entrant lock: unlink inside critical section
+                digest = hashlib.sha256(raw).hexdigest()
+                consumed = dict(marker)
+                consumed["_consumed_sha256"] = digest
+                return consumed
+        except Exception as exc:  # noqa: BLE001 - stop-marker IO must not crash main loop
+            self._record_diag_safe("legacy_stop_consume_failed",
+                                   error=f"{type(exc).__name__}: {exc}")
+            return None
+
+    def _clear_consumed_stop_marker(self) -> None:
+        """Clear THIS instance's own execution-scoped stop request file (R9).
+
+        Legacy shared stop.json is consumed (and removed) only inside the main
+        loop's ``_consume_legacy_stop_marker`` critical section; shutdown never
+        touches legacy stop.json. Own request file is re-verified by target id
+        inside ``clear_execution_stop`` before unlink.
         """
         try:
             if clear_execution_stop(self.root, self._execution_id):
@@ -1718,29 +1846,6 @@ class Supervisor:
                                  execution_id=self._execution_id)
         except Exception as exc:  # noqa: BLE001 - marker cleanup must never fail shutdown
             self._record_diag_safe("execution_stop_clear_failed",
-                                   error=f"{type(exc).__name__}: {exc}")
-        if not self._consumed_legacy_marker_sha:
-            return
-        import hashlib
-        path = stop_path(self.root)
-        try:
-            raw = path.read_bytes()
-            if hashlib.sha256(raw).hexdigest() != self._consumed_legacy_marker_sha:
-                self._safe_audit("stop_marker_clear_skipped",
-                                 reason="legacy_marker_changed_after_consumption")
-                return
-            marker = json.loads(raw.decode("utf-8"))
-            if not isinstance(marker, dict):
-                return
-            target_eid = str(marker.get("target_execution_id") or "")
-            if target_eid and target_eid != self._execution_id:
-                self._safe_audit("stop_marker_clear_skipped",
-                                 reason="target_execution_id_mismatch",
-                                 marker_target_execution_id=target_eid)
-                return
-            clear_stop(self.root)
-        except Exception as exc:  # noqa: BLE001 - marker cleanup must never fail shutdown
-            self._record_diag_safe("stop_marker_clear_failed",
                                    error=f"{type(exc).__name__}: {exc}")
 
     def _shutdown(self) -> bool:
@@ -1907,19 +2012,13 @@ class Supervisor:
                                      marker_source="execution_scoped",
                                      target_execution_id=self._execution_id)
                     break
-                marker = stop_requested(self.root)
-                if marker is not None and self._stop_marker_for_this_instance(marker):
+                marker = self._consume_legacy_stop_marker()
+                if marker is not None:
                     self._stop_reason = "stop-file"
-                    import hashlib
-                    try:
-                        raw = stop_path(self.root).read_bytes()
-                        self._consumed_legacy_marker_sha = hashlib.sha256(raw).hexdigest()
-                    except OSError:
-                        self._consumed_legacy_marker_sha = ""
                     self._safe_audit("stop_marker_consumed", actor=marker.get("actor", ""),
                                      reason=marker.get("reason", ""),
-                                     marker_source="legacy_shared",
-                                     marker_sha256=self._consumed_legacy_marker_sha)
+                                     marker_source="legacy_shared_locked",
+                                     marker_sha256=marker.get("_consumed_sha256", ""))
                     break
                 if self._stop_event.is_set():
                     self._stop_reason = self._stop_reason or "stop-event"
@@ -2056,7 +2155,8 @@ def render_status(report: dict) -> str:
 __all__ = [
     "SCHEMA", "STATE_SCHEMA", "AUDIT_SCHEMA", "STOP_SCHEMA", "COMPONENTS",
     "EXIT_ALREADY_RUNNING", "EXIT_SHUTDOWN_INCOMPLETE", "LOG_MAX_BYTES", "LOG_BACKUPS", "supervisor_dir",
-    "STOP_REQUESTS_DIR", "stop_requests_dir", "execution_stop_path", "read_execution_stop",
+    "STOP_REQUESTS_DIR", "STOP_LOCK_NAME", "stop_requests_dir", "stop_lock_path",
+    "stop_file_lock", "execution_stop_path", "read_execution_stop",
     "clear_execution_stop",
     "state_path", "audit_path", "stop_path", "lock_path", "log_path",
     "rotate_log", "read_state", "append_audit",
