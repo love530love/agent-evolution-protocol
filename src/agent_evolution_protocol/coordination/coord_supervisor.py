@@ -558,22 +558,41 @@ class _ChildJob:
         return False
 
     def active_process_ids(self) -> list[int] | None:
+        """Return complete active member PID list, or None when unknown/unverified.
+
+        Never conflates query failure with an empty Job: returns None on query
+        failure, closed handle, or incomplete list. Grows buffer when the kernel
+        reports more assigned processes than fit so a truncated prefix is never
+        returned as the full member list.
+        """
         import ctypes
         import struct
         if not self.handle or self._k32 is None:
             return None
-        buf = (ctypes.c_ubyte * 1024)()
-        needed = self._wintypes.DWORD(0)
-        ok = self._k32.QueryInformationJobObject(self.handle, 3, buf, ctypes.sizeof(buf), ctypes.byref(needed))
-        if not ok:
-            return []
-        raw = bytes(buf)
-        _, num_in_list = struct.unpack_from("<II", raw, 0)
-        step = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 4
-        pids = []
-        for i in range(min(int(num_in_list), (len(raw) - 8) // step)):
-            pids.append(int(struct.unpack_from("<Q" if step == 8 else "<I", raw, 8 + i * step)[0]))
-        return pids
+        step = ctypes.sizeof(ctypes.c_void_p)
+        fmt = "<Q" if step == 8 else "<I"
+        try:
+            size = max(1024, 8 + 256 * step)
+            for _ in range(4):
+                buf = (ctypes.c_ubyte * size)()
+                needed = self._wintypes.DWORD(0)
+                ok = self._k32.QueryInformationJobObject(
+                    self.handle, 3, buf, ctypes.sizeof(buf), ctypes.byref(needed))
+                if not ok:
+                    return None
+                raw = bytes(buf)
+                num_assigned, num_in_list = struct.unpack_from("<II", raw, 0)
+                cap = (size - 8) // step
+                required_bytes = 8 + int(num_assigned) * step
+                if (int(num_in_list) < int(num_assigned) or int(num_in_list) > cap
+                        or required_bytes > size):
+                    size = max(size * 2, required_bytes + step * 16)
+                    continue
+                return [int(struct.unpack_from(fmt, raw, 8 + i * step)[0])
+                        for i in range(int(num_in_list))]
+            return None
+        except Exception:
+            return None
 
     def close_job(self) -> bool:
         """Close the Job handle once; True only when handle is confirmed closed/None."""
@@ -633,14 +652,12 @@ class _ChildJob:
         return False
 
     def __del__(self):
-        # Never close a handle whose KILL_ON_JOB_CLOSE removal failed.
-        if getattr(self, "_keep_open_on_gc", False):
-            return
-        try:
-            if getattr(self, "handle", None):
-                self.close_job()
-        except Exception:
-            pass
+        # Explicit lifecycle ONLY: never close_job() from __del__/GC.
+        # With KILL_ON_JOB_CLOSE still set, an implicit CloseHandle during stack
+        # unwinding or interpreter GC could terminate Job members after an
+        # exception bypassed identity verification. Live handles are closed only
+        # by explicit close_job() (authorized kill) or release_without_kill().
+        return
 
 class Supervisor:
     """Process watchdog for ``wake`` + ``evolution`` + ``cockpit``."""
@@ -885,10 +902,8 @@ class Supervisor:
         self._handles[name] = handle
         prev_job = self._jobs.pop(name, None)
         if prev_job is not None:
-            try:
-                prev_job.close_job()
-            except Exception:
-                pass
+            # Overwritten stale Job entry: release WITHOUT killing members by default.
+            self._safe_release_job(prev_job)
         if self.enable_job_objects and os.name == 'nt' and isinstance(proc, subprocess.Popen):
             job = _ChildJob()
             assigned = job.assign(proc)
@@ -927,8 +942,9 @@ class Supervisor:
         if handle is not None:
             try:
                 handle.close()
-            except OSError:
-                pass
+            except Exception as exc:  # noqa: BLE001 - log handle close failure must not abort cleanup
+                self._record_diag_safe("log_handle_close_failed", component=name,
+                                       error=f"{type(exc).__name__}: {exc}")
 
     def _record_exit(self, name: str, code: int | None, now: float, *,
                      error: str = "", uptime: float = 0.0) -> None:
@@ -977,9 +993,13 @@ class Supervisor:
         exited_job = self._jobs.pop(name, None)
         if exited_job is not None:
             try:
-                exited_job.close_job()
+                if not exited_job.close_job():
+                    # CloseHandle failed: retain strong reference, never lose handle ownership.
+                    if not any(j is exited_job for j in self._unclosed_safe_jobs):
+                        self._unclosed_safe_jobs.append(exited_job)
             except Exception:
-                pass
+                if not any(j is exited_job for j in self._unclosed_safe_jobs):
+                    self._unclosed_safe_jobs.append(exited_job)
         self._record_exit(name, code, now, uptime=max(0.0, now - started))
 
     def _termination_target(self, name: str, proc: Any,
@@ -1008,12 +1028,15 @@ class Supervisor:
                 raw_identity = True
         # Strict tristate normalization: non-bool truthy/falsy values never count as True.
         identity = raw_identity if isinstance(raw_identity, bool) else None
+        # Provenance from actual handle ownership, never just a caller-supplied flag:
+        # proc must be one of the live Popen/handle objects held in self._procs.
+        held_by_this_supervisor = any(proc is p for p in self._procs.values())
         return {
             "pid": pid,
             "ppid": os.getpid(),
             "command_line": str(row.get("command_line") or ""),
             "execution_id": self._execution_id,
-            "created_by_current_execution": True,
+            "created_by_current_execution": bool(held_by_this_supervisor),
             "handle_source": str(row.get("handle_source")
                                  or "supervisor_process_handle"),
             "identity_verified": identity,
@@ -1063,74 +1086,183 @@ class Supervisor:
                 "error": "",
             }
 
+    def _safe_release_job(self, job: Any) -> bool:
+        """Release Job WITHOUT killing members; on failure keep strong ref and never close kill-flagged handle."""
+        if job is None:
+            return True
+        released = False
+        try:
+            released = bool(job.release_without_kill())
+        except Exception:
+            released = False
+        if not released:
+            try:
+                job._keep_open_on_gc = True
+            except Exception:
+                pass
+            if not any(j is job for j in self._unclosed_safe_jobs):
+                self._unclosed_safe_jobs.append(job)
+        return released
+
+    @staticmethod
+    def _query_job_members(job: Any) -> list[int] | None:
+        """Query active Job members; None means unknown/unverified (NOT zero members)."""
+        if job is None or not hasattr(job, "active_process_ids"):
+            return None
+        try:
+            members = job.active_process_ids()
+        except Exception:
+            return None
+        if members is None:
+            return None
+        return list(members)
+
+    def _safe_release_and_verify_tree(self, job: Any) -> tuple[bool, bool, int | None]:
+        """Safe-release a Job (no member kill); return (released, tree_verified, member_count_or_None).
+
+        Members are queried BEFORE handle close because closing the handle removes
+        our query capability. Tree cleanup is verified ONLY when member query
+        succeeded with zero active members and handle release succeeded. Non-empty
+        or unknown membership after non-killing release leaves tree_verified=False.
+        """
+        if job is None:
+            return True, True, 0
+        members = self._query_job_members(job)
+        member_count = None if members is None else len(members)
+        released = self._safe_release_job(job)
+        tree_verified = bool(released and members is not None and len(members) == 0)
+        return released, tree_verified, member_count
+
     def _stop_child(self, name: str, proc: Any) -> dict[str, Any]:
+        """Exception-safe stop wrapper: no exception exit may kill via Job or __del__/GC."""
+        row = self._state["components"].setdefault(name, {})
+        job = self._jobs.pop(name, None)
+        try:
+            return self._stop_child_inner(name, proc, row, job)
+        except Exception as exc:  # noqa: BLE001 - release Job safely, then let _shutdown isolate
+            members = self._query_job_members(job)
+            released = self._safe_release_job(job)
+            row["exit_verified"] = False
+            row["root_process_exit_verified"] = False
+            row["job_tree_cleanup_verified"] = False
+            row["verification_reason"] = "STOP_EXCEPTION"
+            self._record_diag_safe(
+                "stop_child_exception", component=name,
+                error=f"{type(exc).__name__}: {exc}",
+                job_safe_released=released,
+                job_member_count=(None if members is None else len(members)))
+            raise
+
+    def _stop_child_inner(self, name: str, proc: Any, row: dict[str, Any],
+                          job: Any) -> dict[str, Any]:
         from . import timeout_recovery
 
-        row = self._state["components"].setdefault(name, {})
         pid = getattr(proc, "pid", None)
-        job = self._jobs.pop(name, None)
         target = self._termination_target(name, proc, row)
         identity = target.get("identity_verified")
         if not isinstance(identity, bool):
             identity = None
+        held_by_this_supervisor = any(proc is p for p in self._procs.values())
+        # Separate root exit fact from Job tree cleanup fact (never conflate).
+        root_ok = False
+        tree_ok = (job is None)  # no Job object => no Job members beyond root handle
+        job_released: bool | None = None
 
-        def _safe_release_job(j: Any) -> bool:
-            if j is None:
-                return True
-            released = False
-            try:
-                released = bool(j.release_without_kill())
-            finally:
-                if not released:
-                    # KILL_ON_JOB_CLOSE could NOT be cleared: keep handle open and
-                    # hold a strong ref so GC/__del__ cannot close it and kill members.
-                    j._keep_open_on_gc = True
-                    self._unclosed_safe_jobs.append(j)
-            return released
-
-        # 0) Already exited: never signal dead/reused pid; release Job handle safely.
+        # 0) Root already exited: never signal dead/reused pid.
         pre_code = proc.poll() if hasattr(proc, "poll") else None
         if pre_code is not None:
+            root_ok = True
             if job is not None:
                 if identity is True:
-                    job.close_job()
+                    # Authorized KILL_ON_JOB_CLOSE close; verify CloseHandle return bool.
+                    job_cleaned = False
+                    try:
+                        job_cleaned = bool(job.close_job())
+                    except Exception:
+                        job_cleaned = False
+                    tree_ok = job_cleaned
+                    if not job_cleaned and not any(j is job for j in self._unclosed_safe_jobs):
+                        self._unclosed_safe_jobs.append(job)
                 else:
-                    _safe_release_job(job)
+                    job_released, tree_ok, _ = self._safe_release_and_verify_tree(job)
+            else:
+                tree_ok = True
+            overall_ok = bool(root_ok and tree_ok)
             self._close_handle(name)
-            row["pid"] = None
-            row["status"] = "stopped" if self._enabled.get(name, True) else "disabled"
-            row["exit_verified"] = True
-            row["verification_reason"] = "ALREADY_EXITED"
-            self._safe_audit("component_stopped", component=name, pid=pid, forced=False,
-                             exit_verified=True, verification_reason="ALREADY_EXITED",
-                             exit_code=pre_code if isinstance(pre_code, int) else None)
-            return {"exit_verified": True, "verification_reason": "ALREADY_EXITED", "forced": False}
+            if root_ok:
+                row["pid"] = None
+            row["exit_verified"] = overall_ok
+            row["root_process_exit_verified"] = root_ok
+            row["job_tree_cleanup_verified"] = tree_ok
+            reason = "ALREADY_EXITED" if overall_ok else "ALREADY_EXITED_TREE_UNVERIFIED"
+            row["verification_reason"] = reason
+            if overall_ok:
+                row["status"] = "stopped" if self._enabled.get(name, True) else "disabled"
+                self._safe_audit("component_stopped", component=name, pid=pid, forced=False,
+                                 exit_verified=True, root_process_exit_verified=True,
+                                 job_tree_cleanup_verified=True,
+                                 verification_reason=reason,
+                                 exit_code=pre_code if isinstance(pre_code, int) else None)
+            else:
+                self._safe_audit("component_stop_unverified", component=name, pid=pid,
+                                 forced=False, exit_verified=False,
+                                 root_process_exit_verified=root_ok,
+                                 job_tree_cleanup_verified=tree_ok,
+                                 job_safe_released=job_released, verification_reason=reason)
+            return {"exit_verified": overall_ok, "root_process_exit_verified": root_ok,
+                    "job_tree_cleanup_verified": tree_ok,
+                    "verification_reason": reason, "forced": False}
 
         # 1a) Explicit identity MISMATCH (False): forbid ALL termination incl. handle kill.
         if identity is False:
             deny_decision = timeout_recovery.authorize_termination(
                 target, execution_id=self._execution_id, force=False)
-            released = _safe_release_job(job)
+            released, tree_ok, _mcount = self._safe_release_and_verify_tree(job)
             row["exit_verified"] = False
+            row["root_process_exit_verified"] = False
+            row["job_tree_cleanup_verified"] = tree_ok
+            row["job_safe_released"] = released
             row["verification_reason"] = "PROCESS_IDENTITY_MISMATCH"
             self._safe_audit(
                 "component_stop_denied", component=name, pid=pid,
                 reason_code="PROCESS_IDENTITY_MISMATCH", exit_verified=False,
+                root_process_exit_verified=False, job_tree_cleanup_verified=tree_ok,
                 identity_verified=False, job_safe_released=released,
                 termination=self._termination_record(
                     target, deny_decision, proc, forced=False,
                     fallback="identity_mismatch_no_kill"))
-            return {"exit_verified": False, "verification_reason": "PROCESS_IDENTITY_MISMATCH",
-                    "forced": False}
+            return {"exit_verified": False, "root_process_exit_verified": False,
+                    "job_tree_cleanup_verified": tree_ok,
+                    "verification_reason": "PROCESS_IDENTITY_MISMATCH", "forced": False}
 
         # 1b) UNVERIFIED identity (None): preserve repository TASK-004 two-tier contract
-        # (test_timeout_recovery.py): PID-based tree kill & Job kill forbidden, only
-        # handle-bound terminate/kill on this instance's held Popen handle is allowed.
+        # (Option A): handle-bound terminate/kill ONLY on a Popen handle held in this
+        # Supervisor's own self._procs; NEVER Job close-kill or PID tree kill.
+        # Additionally, root exit alone never proves Job tree cleanup: safe-release
+        # the Job first and require pre-release member verification for tree_ok.
+        job_cleaned = False
         if identity is not True:
-            target = dict(target, identity_verified=None)
+            if not held_by_this_supervisor:
+                released, tree_ok, _mcount = self._safe_release_and_verify_tree(job)
+                reason = "HANDLE_NOT_HELD_BY_SUPERVISOR"
+                row["exit_verified"] = False
+                row["root_process_exit_verified"] = False
+                row["job_tree_cleanup_verified"] = tree_ok
+                row["verification_reason"] = reason
+                self._safe_audit("component_stop_denied", component=name, pid=pid,
+                                 reason_code=reason, exit_verified=False,
+                                 identity_verified=identity, job_safe_released=released,
+                                 job_tree_cleanup_verified=tree_ok)
+                return {"exit_verified": False, "root_process_exit_verified": False,
+                        "job_tree_cleanup_verified": tree_ok,
+                        "verification_reason": reason, "forced": False}
+            target = dict(target, identity_verified=None,
+                          created_by_current_execution=True)
             if job is not None:
-                _safe_release_job(job)
+                job_released, tree_ok, _mcount = self._safe_release_and_verify_tree(job)
                 job = None  # never close_job() to kill unverified inner Job tree
+            else:
+                tree_ok = True  # no Job object attached: nothing beyond root handle tree
 
         self._safe_audit("component_stopping", component=name, pid=pid,
                          identity_verified=identity)
@@ -1150,14 +1282,16 @@ class Supervisor:
         except Exception:
             pass
 
-        # 3) Shim-tree handling: close Job handle only when identity is strictly True.
-        job_cleaned = False
+        # 3) Shim-tree handling: close Job handle only when identity is strictly True,
+        #    and honour close_job() bool return (P0-D).
         if job is not None and identity is True:
             try:
-                job.close_job()
-                job_cleaned = True
+                job_cleaned = bool(job.close_job())
             except Exception:
                 job_cleaned = False
+            tree_ok = job_cleaned
+            if not job_cleaned and not any(j is job for j in self._unclosed_safe_jobs):
+                self._unclosed_safe_jobs.append(job)
             try:
                 proc.wait(timeout=min(self.grace_seconds, 1.0))
             except Exception:
@@ -1194,42 +1328,63 @@ class Supervisor:
             target, decision, proc, forced=forced, wait_seconds=elapsed,
             fallback=fallback)
         code = proc.poll()
-        verified = code is not None
-        if verified:
+        root_ok = code is not None
+        overall_ok = bool(root_ok and tree_ok)
+        if overall_ok:
             row["pid"] = None
             row["status"] = "stopped" if self._enabled.get(name, True) else "disabled"
             # Intentional shutdown does not overwrite last_exit_code (reserved for crash exits).
             row["exit_verified"] = True
+            row["root_process_exit_verified"] = True
+            row["job_tree_cleanup_verified"] = True
             row["verification_reason"] = "EXIT_CODE_OBSERVED"
             self._safe_audit("component_stopped", component=name, pid=pid,
                              forced=forced, exit_verified=True,
+                             root_process_exit_verified=True,
+                             job_tree_cleanup_verified=True,
                              verification_reason="EXIT_CODE_OBSERVED", termination=termination)
-            return {"exit_verified": True, "verification_reason": "EXIT_CODE_OBSERVED", "forced": forced}
+            return {"exit_verified": True, "root_process_exit_verified": True,
+                    "job_tree_cleanup_verified": True,
+                    "verification_reason": "EXIT_CODE_OBSERVED", "forced": forced}
 
-        # Unverified exit: preserve existing status enum, never write component_stopped.
-        reason = "PROCESS_STILL_RUNNING"
+        # Unverified exit or unverified remaining Job tree: never report component_stopped.
+        reason = "PROCESS_STILL_RUNNING" if not root_ok else "JOB_TREE_CLEANUP_UNVERIFIED"
+        if row.get("status") == "stopped":
+            row["status"] = "stop_incomplete"
         row["exit_verified"] = False
+        row["root_process_exit_verified"] = root_ok
+        row["job_tree_cleanup_verified"] = tree_ok
+        if job_released is not None:
+            row["job_safe_released"] = job_released
         row["verification_reason"] = reason
         self._safe_audit("component_stop_unverified", component=name, pid=pid,
-                         exit_verified=False, verification_reason=reason,
-                         forced=forced, termination=termination)
-        return {"exit_verified": False, "verification_reason": reason, "forced": forced}
+                         exit_verified=False, root_process_exit_verified=root_ok,
+                         job_tree_cleanup_verified=tree_ok, verification_reason=reason,
+                         forced=forced, job_safe_released=job_released,
+                         termination=termination)
+        return {"exit_verified": False, "root_process_exit_verified": root_ok,
+                "job_tree_cleanup_verified": tree_ok, "job_safe_released": job_released,
+                "verification_reason": reason, "forced": forced}
 
     def _archive_stale_stop_marker(self, marker: dict) -> bool:
-        """Atomically rename an older pre-start stop.json into stale_stop_archive/ (never delete)."""
-        path = stop_path(self.root)
-        try:
-            raw_before = path.read_bytes()
-        except OSError:
-            return False
+        """Best-effort archive of an older pre-start stop.json into stale_stop_archive/ (never delete).
+
+        Uses optimistic re-read before os.replace: lowers the race window but is NOT
+        an atomic compare-and-swap. A concurrent writer replacing stop.json between
+        the second read and os.replace could still be renamed; callers must not treat
+        this function as a cross-process atomic CAS. PermissionError / missing dirs
+        are handled inside try/except and never crash the main loop.
+        """
         import hashlib
-        digest = hashlib.sha256(raw_before).hexdigest()
+        path = stop_path(self.root)
         archive_dir = supervisor_dir(self.root) / "stale_stop_archive"
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        stamp = dt_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         dest = archive_dir / f"stop_{stamp}_{os.getpid()}_{uuid4().hex[:6]}.json"
         try:
-            # Concurrency guard: re-read and ensure unchanged since read; else leave in place.
+            raw_before = path.read_bytes()
+            digest = hashlib.sha256(raw_before).hexdigest()
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            # Optimistic re-read guard (NOT an atomic CAS): skip if bytes changed.
             if path.read_bytes() != raw_before:
                 return False
             os.replace(path, dest)
@@ -1275,44 +1430,118 @@ class Supervisor:
             return False
         return True
 
+    def _clear_consumed_stop_marker(self) -> None:
+        """Clear stop.json only when bound to THIS instance; optimistic re-check (not atomic CAS).
+
+        - Non-empty target_execution_id MUST equal self._execution_id exactly.
+        - Legacy marker without target_execution_id: timestamp (created_at_epoch or at)
+          must parse and be >= self._started_wall_ts - 0.005.
+        - Re-reading raw bytes before unlink reduces race probability but is NOT an
+          atomic CAS: another writer replacing stop.json between the last read and
+          unlink remains a residual TOCTOU window (documented, never claimed atomic).
+        """
+        path = stop_path(self.root)
+        try:
+            raw_before = path.read_bytes()
+            marker = json.loads(raw_before.decode("utf-8"))
+            if not isinstance(marker, dict):
+                return
+            target_eid = str(marker.get("target_execution_id") or "")
+            if target_eid:
+                if target_eid != self._execution_id:
+                    self._safe_audit("stop_marker_clear_skipped",
+                                     reason="target_execution_id_mismatch",
+                                     marker_target_execution_id=target_eid)
+                    return
+            else:
+                ts = None
+                raw_epoch = marker.get("created_at_epoch")
+                if isinstance(raw_epoch, (int, float)) and not isinstance(raw_epoch, bool):
+                    ts = float(raw_epoch)
+                else:
+                    try:
+                        ts = datetime.fromisoformat(str(marker.get("at") or "").replace("Z", "+00:00")).timestamp()
+                    except Exception:
+                        ts = None
+                if ts is None or ts < self._started_wall_ts - 0.005:
+                    self._safe_audit("stop_marker_clear_skipped",
+                                     reason="marker_timestamp_prestart_or_unverifiable")
+                    return
+            if path.read_bytes() != raw_before:
+                self._safe_audit("stop_marker_clear_skipped", reason="marker_changed_before_clear")
+                return
+            clear_stop(self.root)
+        except Exception as exc:  # noqa: BLE001 - marker cleanup must never fail shutdown
+            self._record_diag_safe("stop_marker_clear_failed", error=f"{type(exc).__name__}: {exc}")
+
     def _shutdown(self) -> bool:
         """Decouple process cleanup from state and audit persistence (WP0). Returns cleanup_complete."""
         self._state["supervisor"]["status"] = "stopping"
         results: dict[str, dict] = {}
         # 1) Clean up EVERY child first, each isolated from state/audit write errors.
+        #    Keep proc in self._procs during _stop_child so _termination_target proves
+        #    handle ownership from the actual tracked mapping (not a self-reported flag).
         for name in COMPONENTS:
-            proc = self._procs.pop(name, None)
+            proc = self._procs.get(name)
             try:
                 if proc is not None:
                     results[name] = self._stop_child(name, proc)
                 else:
-                    # Component never spawned or already reaped.
-                    results[name] = {"exit_verified": True, "verification_reason": "NOT_SPAWNED"}
+                    # Component never spawned or already reaped; leftover Job handled below.
+                    results[name] = {"exit_verified": True, "root_process_exit_verified": True,
+                                     "job_tree_cleanup_verified": True,
+                                     "verification_reason": "NOT_SPAWNED", "forced": False}
             except Exception as exc:  # noqa: BLE001 - one component must never block the rest
                 self._record_diag_safe("component_cleanup_exception", component=name,
                                        error=f"{type(exc).__name__}: {exc}")
                 self._safe_audit("component_stop_unverified", component=name,
                                  exit_verified=False, verification_reason="CLEANUP_EXCEPTION",
                                  error=f"{type(exc).__name__}: {exc}")
-                results[name] = {"exit_verified": False, "verification_reason": "CLEANUP_EXCEPTION"}
+                results[name] = {"exit_verified": False, "root_process_exit_verified": False,
+                                 "job_tree_cleanup_verified": False,
+                                 "verification_reason": "CLEANUP_EXCEPTION", "forced": False}
             finally:
+                self._procs.pop(name, None)
                 self._close_handle(name)
-                leftover_job = self._jobs.pop(name, None)
-                if leftover_job is not None:
-                    try:
-                        leftover_job.close_job()
-                    except Exception:
-                        pass
-            row = self._state["components"][name]
-            if results.get(name, {}).get("exit_verified"):
-                row["pid"] = None
-                if self._enabled.get(name, True):
-                    row["status"] = "stopped"
+            # P0-A: leftover Job NEVER unconditionally close_job() (kill-on-close).
+            # Default to release_without_kill(); retain strong ref on failure.
+            leftover_job = self._jobs.pop(name, None)
+            if leftover_job is not None:
+                released, ltree_ok, lcount = self._safe_release_and_verify_tree(leftover_job)
+                cur = results.get(name) or {}
+                prev_exit_ok = cur.get("exit_verified") is True
+                prev_tree_ok = cur.get("job_tree_cleanup_verified", True) is True
+                merged_exit = bool(prev_exit_ok and ltree_ok)
+                if merged_exit:
+                    vreason = cur.get("verification_reason", "NOT_SPAWNED")
+                elif not prev_exit_ok:
+                    vreason = cur.get("verification_reason") or "CLEANUP_UNVERIFIED"
                 else:
-                    row["status"] = "disabled"
+                    vreason = ("LEFTOVER_JOB_SAFE_RELEASED" if released
+                               else "LEFTOVER_JOB_SAFE_RELEASE_FAILED")
+                results[name] = {
+                    **cur,
+                    "exit_verified": merged_exit,
+                    "job_tree_cleanup_verified": bool(prev_tree_ok and ltree_ok),
+                    "job_safe_released": released,
+                    "leftover_job_member_count": lcount,
+                    "verification_reason": vreason,
+                }
+            row = self._state["components"][name]
+            res = results.get(name, {})
+            if res.get("exit_verified") is True:
+                row["pid"] = None
+                row["status"] = "stopped" if self._enabled.get(name, True) else "disabled"
                 row["exit_verified"] = True
+            else:
+                row["exit_verified"] = False
+                if row.get("status") == "stopped":
+                    row["status"] = "stop_incomplete"
+            for k in ("root_process_exit_verified", "job_tree_cleanup_verified", "job_safe_released"):
+                if k in res:
+                    row[k] = res[k]
 
-        cleanup_complete = all(r.get("exit_verified") for r in results.values())
+        cleanup_complete = all(r.get("exit_verified") is True for r in results.values())
         # 2) Update in-memory state & attempt bounded best-effort state write LAST.
         self._state["supervisor"].update({
             "status": "stopped" if cleanup_complete else "stop_incomplete",
@@ -1324,23 +1553,14 @@ class Supervisor:
         if cleanup_complete:
             self._safe_audit("supervisor_stopped", reason=self._stop_reason,
                              cleanup_incomplete=False)
-            # Only clear a stop marker that belongs to this lifecycle consumption.
-            try:
-                marker = stop_requested(self.root)
-                if marker is not None:
-                    ts = None
-                    try:
-                        ts = datetime.fromisoformat(str(marker.get("at") or "").replace("Z", "+00:00")).timestamp()
-                    except Exception:
-                        ts = None
-                    if ts is None or ts >= self._started_wall_ts - 0.005:
-                        clear_stop(self.root)
-            except Exception:
-                pass
+            # Only clear a stop marker that provably belongs to this instance.
+            self._clear_consumed_stop_marker()
         else:
             self._safe_audit("supervisor_shutdown_incomplete",
                              reason=self._stop_reason, cleanup_incomplete=True,
-                             unverified=[n for n, r in results.items() if not r.get("exit_verified")])
+                             unverified=[n for n, r in results.items() if r.get("exit_verified") is not True],
+                             job_tree_unverified=[n for n, r in results.items()
+                                                  if r.get("job_tree_cleanup_verified", True) is not True])
         return cleanup_complete
 
     # ---- main loop ------------------------------------------------------- #

@@ -503,7 +503,14 @@ def test_12_identity_unknown_or_non_bool_never_tree_kills(tmp_path, monkeypatch,
     sup._jobs["wake"] = job_obj
 
     clean_ok = sup._shutdown()
-    assert clean_ok is True  # target handle-bound process exited (poll() code observed)
+    # Tightened per ChatGPT R6 P0-C: root handle exit != Job tree cleanup when Job
+    # membership cannot be verified after non-killing safe release. So overall
+    # _shutdown() must report incomplete even though handle-bound terminate succeeded.
+    assert clean_ok is False
+    wake_row = sup._state["components"]["wake"]
+    assert wake_row["root_process_exit_verified"] is True
+    assert wake_row["job_tree_cleanup_verified"] is False
+    assert wake_row["status"] != "stopped"
     assert fk_calls == [], "PID tree kill forbidden when identity is not strictly True"
     assert rel_calls == [1], "unverified target Job must be released_without_kill, never close_job"
     assert target_proc.terminated or target_proc.killed  # held-handle path per repo TASK-004
@@ -605,12 +612,32 @@ def test_14_polled_exit_and_assign_failure_close_job_handles(tmp_path):
     assert closed == [1]
     assert "wake" not in sup._jobs and "wake" not in sup._procs
 
-    # _shutdown with proc=None and stray job entry in _jobs also closes it (no dead pass leak).
+    # Tightened per ChatGPT R6 P0-A: proc=None + leftover job must NOT close_job()
+    # (which would kill members). It must release_without_kill(). When members are
+    # still alive (or unknown), shutdown is incomplete rather than faking stopped.
     stray_closed = []
-    sup._jobs["evolution"] = type("J", (), {"close_job": lambda s: stray_closed.append(1) or True})()
+    stray_released = []
+    stray_job = type("J", (), {
+        "close_job": lambda s: stray_closed.append(1) or True,
+        "release_without_kill": lambda s: stray_released.append(1) or True,
+        "active_process_ids": lambda s: [424242],  # active member still inside Job
+    })()
+    sup._jobs["evolution"] = stray_job
     sup._procs.pop("evolution", None)
+    assert sup._shutdown() is False
+    assert stray_closed == [] and stray_released == [1] and "evolution" not in sup._jobs
+    assert sup._state["components"]["evolution"]["status"] != "stopped"
+    assert sup._state["components"]["evolution"]["job_tree_cleanup_verified"] is False
+
+    # Same leftover job when pre-release query proves ZERO active members -> clean.
+    stray2_closed, stray2_released = [], []
+    sup._jobs["evolution"] = type("J2", (), {
+        "close_job": lambda s: stray2_closed.append(1) or True,
+        "release_without_kill": lambda s: stray2_released.append(1) or True,
+        "active_process_ids": lambda s: [],
+    })()
     assert sup._shutdown() is True
-    assert stray_closed == [1] and "evolution" not in sup._jobs
+    assert stray2_closed == [] and stray2_released == [1]
 
 
 def test_15_real_cross_thread_l3_lock_contention_cleanup_and_diagnostics(tmp_path):
@@ -668,3 +695,415 @@ def test_15_real_cross_thread_l3_lock_contention_cleanup_and_diagnostics(tmp_pat
     in_proc = last.get("in_process_holder") or {}
     if in_proc.get("present_in_process"):
         assert in_proc.get("owner_thread_id") == t.ident
+
+
+# --------------------------------------------------------------------------- #
+# 16-23: ChatGPT Round 6 REQUEST_CHANGES (P0-A..D, Job membership query, stop marker)
+# --------------------------------------------------------------------------- #
+import ctypes as _ctypes
+import gc as _gc
+import struct as _struct
+
+
+class _MiniBasicLimit(_ctypes.Structure):
+    # LimitFlags at byte offset 16 on x64 (two uint64 fields before DWORD)
+    _fields_ = [("a", _ctypes.c_uint64), ("b", _ctypes.c_uint64),
+                ("LimitFlags", _ctypes.c_uint32)]
+
+
+class _MiniExtLimit(_ctypes.Structure):
+    _fields_ = [("BasicLimitInformation", _MiniBasicLimit),
+                ("pad", _ctypes.c_byte * 80)]
+
+
+class _SimK32:
+    """Kernel32 simulator for REAL _ChildJob methods with an in-memory handle 0xBEEF.
+
+    close_calls records (handle, limit_flags_at_close_time) so tests can prove no
+    CloseHandle ever ran while KILL_ON_JOB_CLOSE (0x2000) was still set.
+    """
+
+    def __init__(self, members=None, *, query_ok=True, close_ok=True,
+                 clear_ok=True, readback_ok=True, truncate_list=False):
+        self.members = list(members if members is not None else [424242])
+        self.query_ok = query_ok
+        self.close_ok = close_ok
+        self.clear_ok = clear_ok
+        self.readback_ok = readback_ok
+        self.truncate_list = truncate_list
+        self.limit_flags = 0x2000
+        self.close_calls = []
+        self.pid_query_sizes = []
+
+    @staticmethod
+    def _addr(buf_or_ref):
+        return _ctypes.addressof(buf_or_ref._obj) if hasattr(buf_or_ref, "_obj") else _ctypes.addressof(buf_or_ref)
+
+    def SetInformationJobObject(self, h, cls, ptr, size):
+        if not self.clear_ok:
+            return 0
+        flags = _ctypes.c_uint32.from_address(self._addr(ptr) + 16).value
+        self.limit_flags = flags
+        return 1
+
+    def QueryInformationJobObject(self, h, cls, buf, size, needed_ptr):
+        addr = self._addr(buf)
+        if cls == 2:
+            if not self.readback_ok:
+                return 0
+            _ctypes.c_uint32.from_address(addr + 16).value = self.limit_flags
+            return 1
+        if cls == 3:
+            self.pid_query_sizes.append(int(size))
+            if not self.query_ok:
+                return 0
+            size_i = int(size)
+            cap = (size_i - 8) // 8
+            n_total = len(self.members)
+            n_write = min(n_total, max(0, cap))
+            if self.truncate_list and n_write > 0:
+                n_write -= 1
+            # Use memmove on address to support both byref and array cleanly
+            _ctypes.memmove(addr, _struct.pack("<II", n_total, n_write), 8)
+            for i in range(n_write):
+                _ctypes.memmove(addr + 8 + i * 8, _struct.pack("<Q", int(self.members[i])), 8)
+            needed_ptr._obj.value = 8 + n_total * 8
+            return 1
+        return 0
+
+    def CloseHandle(self, h):
+        self.close_calls.append((h, self.limit_flags))
+        return 1 if self.close_ok else 0
+
+
+def _make_sim_job(**kw) -> cs._ChildJob:
+    job = cs._ChildJob.__new__(cs._ChildJob)
+    job.handle = 0xBEEF
+    job.assign_ok = True
+    job.assign_error = None
+    job.close_error = None
+    job.inherit_disabled = True
+    job._keep_open_on_gc = False
+    job._limit_cls = _MiniExtLimit
+    job._basic_limit_cls = _MiniBasicLimit
+    job._wintypes = __import__("ctypes").wintypes
+    job._k32 = _SimK32(**kw)
+    return job
+
+
+def test_16_p0a_leftover_job_proc_none_never_closes_with_kill_on_close(tmp_path):
+    root = _root(tmp_path)
+    sup = _make_sup(root, tmp_path, FakePopen())
+    sup._prepare_state()
+    job = _make_sim_job(members=[90001, 90002])  # active members in leftover job, proc=None
+    sup._jobs["evolution"] = job
+    sup._procs.pop("evolution", None)
+
+    ok = sup._shutdown()
+    assert ok is False
+    # Any CloseHandle that did happen MUST have happened AFTER flag clear (flags == 0).
+    assert all((fl & 0x2000) == 0 for _h, fl in job._k32.close_calls)
+    row = sup._state["components"]["evolution"]
+    assert row["status"] != "stopped" and row["exit_verified"] is False
+    assert row["job_tree_cleanup_verified"] is False
+    assert row["job_safe_released"] is True  # flag cleared & handle closed safely
+    job.__del__()
+    assert all((fl & 0x2000) == 0 for _h, fl in job._k32.close_calls)
+
+    # Clear flag failure: CloseHandle NEVER called, handle kept open & strong-ref'd.
+    sup2 = _make_sup(_root(tmp_path / "s2"), tmp_path / "s2", FakePopen())
+    sup2._prepare_state()
+    job2 = _make_sim_job(members=[90011], clear_ok=False)
+    sup2._jobs["evolution"] = job2
+    sup2._procs.pop("evolution", None)
+    assert sup2._shutdown() is False
+    assert job2._k32.close_calls == []
+    assert job2.handle == 0xBEEF and job2 in sup2._unclosed_safe_jobs
+    assert sup2._state["components"]["evolution"]["job_safe_released"] is False
+    job2.__del__()  # GC path also never closes
+    assert job2._k32.close_calls == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object integration test")
+def test_16b_p0a_leftover_job_real_win32_child_survives_and_reports_incomplete(tmp_path):
+    """Real Win32 proof of P0-A: proc=None + leftover Job -> release_without_kill, NO kill, honest incomplete."""
+    import sys as _sys
+    import time as _time
+    root = _root(tmp_path)
+    sup = cs.Supervisor(root, workspace=tmp_path, enable_cockpit=False, enable_evolution=False,
+                        grace_seconds=0.5, stream=io.StringIO(), python=_sys.executable)
+    sup._prepare_state()
+    sup._started_wall_ts = _time.time()
+    try:
+        sup._start_component("wake", [_sys.executable, "-B", "-c", "import time; time.sleep(60)"], sup._clock())
+        proc = sup._procs["wake"]
+        job = sup._jobs["wake"]
+        assert job.assign_ok is True
+        assert proc.pid in (job.active_process_ids() or [])
+        # Simulate leftover Job with no corresponding Popen in _procs.
+        sup._procs.pop("wake")
+
+        ok = sup._shutdown()
+        assert ok is False  # tree had an active member and was NOT killed -> must report incomplete
+        assert proc.poll() is None, "P0-A regression: leftover Job with proc=None killed the live child"
+        row = sup._state["components"]["wake"]
+        assert row["status"] != "stopped" and row["job_tree_cleanup_verified"] is False
+        assert row["job_safe_released"] is True and job.handle is None  # safely released flag & closed handle
+    finally:
+        try:
+            if sup._procs.get("wake") is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
+@pytest.mark.parametrize("fault_site", [
+    "termination_target", "authorize_nonforce", "proc_poll_pre",
+    "authorize_force", "proc_poll_final",
+])
+def test_17_p0b_stop_child_exceptions_never_unauthorized_close_or_gc_kill(tmp_path, monkeypatch, fault_site):
+    root = _root(tmp_path)
+    sup, procs = _spawned_all(root, tmp_path, monkeypatch)
+    # identity=None so Job must be safe-released (never close_job) and handle terminate allowed.
+    monkeypatch.setattr(
+        "agent_evolution_protocol.coordination.timeout_recovery.verify_target_identity",
+        lambda pid, tok: None)
+    job = _make_sim_job(members=[procs[0].pid, 91009])
+    sup._jobs["wake"] = job
+
+    from agent_evolution_protocol.coordination import timeout_recovery as tr
+    orig_auth = tr.authorize_termination
+
+    def raising_auth(target, *, execution_id, force=True):
+        if (force and fault_site == "authorize_force") or (not force and fault_site == "authorize_nonforce"):
+            raise RuntimeError(f"injected authorize failure ({fault_site})")
+        return orig_auth(target, execution_id=execution_id, force=force)
+
+    if fault_site == "termination_target":
+        def boom_target(*a, **kw):
+            raise RuntimeError("injected _termination_target failure")
+        monkeypatch.setattr(sup, "_termination_target", boom_target)
+    elif fault_site in ("authorize_nonforce", "authorize_force"):
+        monkeypatch.setattr(tr, "authorize_termination", raising_auth)
+    elif fault_site == "proc_poll_pre":
+        def boom_poll():
+            raise RuntimeError("injected poll failure")
+        monkeypatch.setattr(procs[0], "poll", boom_poll)
+    elif fault_site == "proc_poll_final":
+        calls = {"n": 0}
+        orig_poll = procs[0].poll
+
+        def counting_poll():
+            calls["n"] += 1
+            if calls["n"] >= 3:
+                raise RuntimeError("injected final poll failure")
+            return None  # stay running until final poll
+
+        monkeypatch.setattr(procs[0], "poll", counting_poll)
+        procs[0].ignore_terminate = True  # ensure proc reaches final poll
+
+    # _shutdown must isolate the exception, mark component incomplete, and never kill via Job close.
+    assert sup._shutdown() is False
+    close_calls_after_shutdown = list(job._k32.close_calls)
+    assert all((fl & 0x2000) == 0 for _h, fl in close_calls_after_shutdown), (
+        f"CloseHandle ran with KILL_ON_JOB_CLOSE still set: {close_calls_after_shutdown}")
+
+    # GC / __del__ must never close a live handle afterwards either.
+    _gc.collect()
+    job.__del__()
+    assert job._k32.close_calls == close_calls_after_shutdown
+
+    # Drop an unclosed handle-carrying Job from local scope entirely -> GC must NOT CloseHandle.
+    orphan = _make_sim_job(members=[12345])
+    fk_orphan = orphan._k32
+    del orphan
+    _gc.collect()
+    assert fk_orphan.close_calls == []
+    row = sup._state["components"]["wake"]
+    assert row["exit_verified"] is False and row["status"] != "stopped"
+    wake_stopped = [r for r in cs.read_audit(root, limit=500)
+                    if r.get("event") == "component_stopped" and r.get("component") == "wake"]
+    assert wake_stopped == []
+
+
+def test_18_p0c_active_process_ids_query_failure_distinct_from_empty():
+    j_fail = _make_sim_job(query_ok=False, members=[1, 2])
+    assert j_fail.active_process_ids() is None  # unknown, NOT []
+    j_empty = _make_sim_job(query_ok=True, members=[])
+    assert j_empty.active_process_ids() == []   # verified zero members
+    j_closed = _make_sim_job(members=[1])
+    j_closed.handle = None
+    assert j_closed.active_process_ids() is None
+
+
+def test_19_p0c_active_process_ids_buffer_overflow_never_truncated():
+    many = [30000 + i for i in range(300)]  # needs 2408 bytes > initial 1024 buffer
+    job = _make_sim_job(members=many)
+    pids = job.active_process_ids()
+    assert pids == many
+    assert len(job._k32.pid_query_sizes) >= 2  # proved it resized and re-queried
+
+    # Simulated kernel consistently returning fewer in-list than assigned -> must yield None.
+    j_trunc = _make_sim_job(members=[11, 22, 33], truncate_list=True)
+    assert j_trunc.active_process_ids() is None
+
+
+@pytest.mark.parametrize("member_mode", ["descendants_alive", "query_fails"])
+def test_20_p0c_identity_none_root_exited_descendants_not_proven_gone(tmp_path, monkeypatch, member_mode):
+    root = _root(tmp_path)
+    sup, procs = _spawned_all(root, tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "agent_evolution_protocol.coordination.timeout_recovery.verify_target_identity",
+        lambda pid, tok: None)
+    job = _make_sim_job(members=[procs[0].pid, 92022],
+                        query_ok=(member_mode != "query_fails"))
+    sup._jobs["wake"] = job
+
+    ok = sup._shutdown()
+    assert ok is False
+    row = sup._state["components"]["wake"]
+    # Root handle terminated (identity=None two-tier contract preserved), but tree unverified.
+    assert row["root_process_exit_verified"] is True
+    assert row["job_tree_cleanup_verified"] is False
+    assert row["exit_verified"] is False and row["status"] != "stopped"
+    assert row["job_safe_released"] is True
+    assert all((fl & 0x2000) == 0 for _h, fl in job._k32.close_calls)
+    audit = cs.read_audit(root, limit=500)
+    assert not any(r.get("event") == "component_stopped" and r.get("component") == "wake" for r in audit)
+    assert any(r.get("event") == "component_stop_unverified" and r.get("component") == "wake" for r in audit)
+
+
+@pytest.mark.parametrize("already_exited", [False, True])
+def test_21_p0d_close_job_false_return_never_reported_as_cleaned(tmp_path, monkeypatch, already_exited):
+    root = _root(tmp_path)
+    sup, procs = _spawned_all(root, tmp_path, monkeypatch)
+    # Default autouse fixture sets verify_target_identity -> True.
+    job = _make_sim_job(members=[procs[0].pid], close_ok=False)
+    sup._jobs["wake"] = job
+    if already_exited:
+        procs[0].code = 0  # root already exited before shutdown
+
+    ok = sup._shutdown()
+    assert ok is False, "CloseHandle returning False must not be treated as cleaned"
+    row = sup._state["components"]["wake"]
+    assert row["job_tree_cleanup_verified"] is False
+    assert row["exit_verified"] is False and row["status"] != "stopped"
+    assert job in sup._unclosed_safe_jobs  # live handle retained, never lost
+
+
+def test_22_stop_marker_target_execution_id_and_timestamp_binding(tmp_path):
+    root = _root(tmp_path)
+    sup = _make_sup(root, tmp_path, FakePopen())
+    sup._prepare_state()
+    sup._started_wall_ts = cs.time.time() - 10.0
+    now_dt = dt_mod.datetime.fromtimestamp(sup._clock(), dt_mod.timezone.utc)
+
+    # (a) Fresh marker targeted at ANOTHER execution id -> must NOT be cleared by _shutdown().
+    cs.request_stop(root, actor="other", reason="target other", now=now_dt,
+                    target_execution_id="coord-supervisor:1:other-eid")
+    assert sup._shutdown() is True
+    still = cs.stop_requested(root)
+    assert still is not None and still.get("target_execution_id") == "coord-supervisor:1:other-eid"
+    skipped = [r for r in cs.read_audit(root, limit=500)
+               if r.get("event") == "stop_marker_clear_skipped"
+               and r.get("reason") == "target_execution_id_mismatch"]
+    assert skipped
+
+    # (b) Marker targeted explicitly at THIS execution id -> cleared.
+    cs.request_stop(root, actor="self", reason="target self", now=now_dt,
+                    target_execution_id=sup._execution_id)
+    sup._clear_consumed_stop_marker()
+    assert cs.stop_requested(root) is None
+
+    # (c) Legacy marker without target_execution_id, fresh at -> cleared.
+    cs.request_stop(root, actor="legacy", reason="fresh", now=now_dt)
+    sup._clear_consumed_stop_marker()
+    assert cs.stop_requested(root) is None
+
+    # (d) Legacy marker with unparseable at and no created_at_epoch -> NOT cleared.
+    cs._atomic_write(cs.stop_path(root), {
+        "schema": cs.STOP_SCHEMA, "actor": "bad", "reason": "x", "at": "not-a-time"})
+    sup._clear_consumed_stop_marker()
+    assert cs.stop_requested(root) is not None
+
+    # (e) Pre-start legacy marker (timestamp before start) -> NOT cleared at shutdown.
+    cs._atomic_write(cs.stop_path(root), {
+        "schema": cs.STOP_SCHEMA, "actor": "old", "reason": "pre",
+        "at": cs._iso(sup._started_wall_ts - 100.0)})
+    sup._clear_consumed_stop_marker()
+    assert cs.stop_requested(root) is not None
+
+
+def test_23_marker_optimistic_recheck_and_archive_permission_safety(tmp_path, monkeypatch):
+    root = _root(tmp_path)
+    sup = _make_sup(root, tmp_path, FakePopen())
+    sup._prepare_state()
+    sup._started_wall_ts = cs.time.time() - 10.0
+    now_dt = dt_mod.datetime.fromtimestamp(sup._clock(), dt_mod.timezone.utc)
+    cs.request_stop(root, actor="self", reason="self", now=now_dt,
+                    target_execution_id=sup._execution_id)
+
+    # Part A: bytes change between first read and recheck -> clear_stop NOT invoked.
+    real_read_bytes = Path.read_bytes
+    state = {"n": 0}
+
+    def changing_read_bytes(self):
+        if self.name == cs.STOP_NAME:
+            state["n"] += 1
+            if state["n"] >= 2:
+                return b'{"schema":"other-writer"}'
+        return real_read_bytes(self)
+
+    clear_calls = []
+    monkeypatch.setattr(Path, "read_bytes", changing_read_bytes)
+    monkeypatch.setattr(cs, "clear_stop", lambda r: clear_calls.append(r) or True)
+    sup._clear_consumed_stop_marker()
+    assert clear_calls == []
+    monkeypatch.setattr(Path, "read_bytes", real_read_bytes)
+    assert stop_path_exists(root) is True
+
+    # Part B: archive auto-creates stale_stop_archive and preserves bytes.
+    raw_old = cs.stop_path(root).read_bytes()
+    assert sup._archive_stale_stop_marker({"at": cs._iso(sup._started_wall_ts - 50)}) is True
+    assert not stop_path_exists(root)
+    archived = list((cs.supervisor_dir(root) / "stale_stop_archive").glob("*.json"))
+    assert len(archived) == 1 and archived[0].read_bytes() == raw_old
+    assert "NOT" in cs.Supervisor._archive_stale_stop_marker.__doc__
+    assert "atomic" in cs.Supervisor._archive_stale_stop_marker.__doc__
+
+    # Part C: PermissionError during archive_dir.mkdir -> returns False, never raises, stale marker intact.
+    stale_rec = {"schema": cs.STOP_SCHEMA, "actor": "old", "reason": "stale",
+                 "at": cs._iso(sup._started_wall_ts - 50.0)}
+    cs._atomic_write(cs.stop_path(root), stale_rec)
+    real_mkdir = Path.mkdir
+
+    def denied_mkdir(self, *a, **kw):
+        if self.name == "stale_stop_archive":
+            raise PermissionError(13, "Access is denied (simulated)")
+        return real_mkdir(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "mkdir", denied_mkdir)
+    assert sup._archive_stale_stop_marker(stale_rec) is False
+    assert sup._stop_marker_for_this_instance(stale_rec) is False
+    assert stop_path_exists(root) is True
+    monkeypatch.setattr(Path, "mkdir", real_mkdir)
+
+    # Part D: concurrent writer replaces stop.json during archive -> skip archive, keep file.
+    seq = {"n": 0}
+
+    def racing_read_bytes(self):
+        if self.name == cs.STOP_NAME:
+            seq["n"] += 1
+            if seq["n"] == 2:
+                return b'{"schema":"new-concurrent-marker"}'
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", racing_read_bytes)
+    assert sup._archive_stale_stop_marker({}) is False
+    monkeypatch.setattr(Path, "read_bytes", real_read_bytes)
+    assert stop_path_exists(root) is True
+
+
+def stop_path_exists(root: Path) -> bool:
+    return cs.stop_path(root).is_file()
