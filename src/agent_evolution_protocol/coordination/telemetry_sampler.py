@@ -35,6 +35,10 @@ from typing import Any, Iterable, Mapping
 SCHEMA = "aep-telemetry-sample-v1"
 HEALTH_SCHEMA = "aep-telemetry-sampler-health-v1"
 REPORT_SCHEMA = "aep-telemetry-report-v1"
+ELIGIBILITY_SCHEMA = "aep-baseline-eligibility-v1"
+CORE_HOST_HEARTBEAT_SCHEMA_V1 = "aep-core-host-heartbeat-v1"
+CORE_HOST_HEARTBEAT_SCHEMA_V2 = "aep-core-host-heartbeat-v2"
+NOT_ELIGIBLE = "NOT_ELIGIBLE"
 
 DEFAULT_INTERVAL_SECONDS = 60
 MIN_SMOKE_STEPS = 32
@@ -79,20 +83,94 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def parse_ts(value: Any) -> datetime | None:
-    """Parse an ISO-8601 timestamp into an aware UTC datetime, or return None."""
+def parse_ts_explicit(value: Any) -> tuple[datetime | None, str]:
+    """Parse an ISO-8601 timestamp with an explicit timezone into aware UTC.
+
+    Returns ``(datetime, "")`` on success or ``(None, reason)`` where reason is
+    ``NAIVE_TIMESTAMP`` or ``UNPARSEABLE_TIMESTAMP``.  Naive timestamps are
+    rejected rather than assumed to be UTC (DEFECT-AEP-7302 contract).
+    """
     if not isinstance(value, str) or not value.strip():
-        return None
+        return None, "UNPARSEABLE_TIMESTAMP"
     text = value.strip()
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(text)
     except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return None, "UNPARSEABLE_TIMESTAMP"
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None, "NAIVE_TIMESTAMP"
+    return dt.astimezone(timezone.utc), ""
+
+
+def parse_ts(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp with an explicit timezone, or return None."""
+    return parse_ts_explicit(value)[0]
+
+
+def resolve_heartbeat_timestamp(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve the authoritative liveness timestamp for a heartbeat snapshot.
+
+    Contract (DEFECT-AEP-7302):
+    * ``completed_at`` has explicit priority over ``started_at``; completion time
+      and start time are never conflated.  ``started_at`` is only a flagged
+      fallback when completion time is absent (e.g. STARTED record).
+    * ``process_started_at`` is process birth time, never a heartbeat instant.
+    * When both ``completed_at`` and ``started_at`` are present and parseable,
+      ``completed_at < started_at`` is a backwards conflict -> fail-closed.
+    * A present-but-invalid primary key fails closed immediately; it never
+      silently falls through to a different semantic key.
+    * Legacy ``at`` / ``timestamp`` / ``updated_at`` snapshots stay compatible;
+      schema provenance is always recorded in flags and sample fields.
+    """
+    schema = _string(data.get("schema"))
+    flags: list[str] = []
+    if schema == CORE_HOST_HEARTBEAT_SCHEMA_V2:
+        flags.append("SOURCE_SCHEMA_V2")
+        candidates = ("completed_at", "started_at")
+    elif schema == CORE_HOST_HEARTBEAT_SCHEMA_V1:
+        flags.append("SOURCE_SCHEMA_V1")
+        candidates = ("at", "timestamp", "updated_at", "completed_at", "started_at")
+    elif schema:
+        flags.append("SOURCE_SCHEMA_OTHER")
+        candidates = ("at", "timestamp", "updated_at", "completed_at", "started_at")
+    else:
+        flags.append("SOURCE_SCHEMA_MISSING")
+        candidates = ("at", "timestamp", "updated_at", "completed_at", "started_at")
+
+    chosen: datetime | None = None
+    source_key = ""
+    for key in candidates:
+        raw = data.get(key)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue
+        stamp, reason = parse_ts_explicit(raw)
+        if reason:
+            flags.extend([reason, "PRIMARY_TIMESTAMP_INVALID"])
+            return {"ts": None, "source_key": key, "schema": schema, "flags": flags}
+        source_key = key
+        chosen = stamp
+        if key == "completed_at":
+            flags.append("COMPLETION_TIME_PRIMARY")
+        elif key == "started_at":
+            flags.append("START_TIME_FALLBACK")
+        else:
+            flags.append("SNAPSHOT_TIME_PRIMARY")
+        break
+
+    if chosen is None:
+        flags.extend(["NO_LIVENESS_TIMESTAMP", "UNPARSEABLE_TIMESTAMP"])
+        return {"ts": None, "source_key": "", "schema": schema, "flags": flags}
+
+    # Conflict rule: completion time cannot precede cycle start time.
+    if "completed_at" in data and "started_at" in data:
+        started, start_reason = parse_ts_explicit(data["started_at"])
+        completed, complete_reason = parse_ts_explicit(data["completed_at"])
+        if not start_reason and not complete_reason and completed < started:
+            flags.extend(["TIMESTAMP_CONFLICT", "BACKWARDS_TIMESTAMP"])
+            return {"ts": None, "source_key": "completed_at", "schema": schema, "flags": flags}
+    return {"ts": chosen, "source_key": source_key, "schema": schema, "flags": flags}
 
 
 def iso_utc(dt: datetime) -> str:
@@ -276,6 +354,8 @@ def _make_sample(
     inactive_gap: bool = False,
     provider: str = "",
     delivery_mode: str = "",
+    source_schema: str = "",
+    timestamp_source: str = "",
 ) -> dict[str, Any]:
     flags_list = sorted(set(flags))
     regime = "|".join(part for part in (provider, delivery_mode) if part) or "default"
@@ -295,6 +375,8 @@ def _make_sample(
         "inactive_gap": inactive_gap,
         "provider": provider,
         "delivery_mode": delivery_mode,
+        "source_schema": source_schema,
+        "timestamp_source": timestamp_source,
         "regime_key": regime,
         "advisory_only": ADVISORY_ONLY,
         "execution_authorized": EXECUTION_AUTHORIZED,
@@ -366,27 +448,29 @@ def sample_bucket(
     samples: list[dict[str, Any]] = []
 
     def add(agent_id: str, metric: str, value: float | None, unit: str, flags: Iterable[str] = (),
-            *, inactive_gap: bool = False, provider: str = "", delivery_mode: str = "") -> None:
+            *, inactive_gap: bool = False, provider: str = "", delivery_mode: str = "",
+            source_schema: str = "", timestamp_source: str = "") -> None:
         samples.append(_make_sample(
             agent_id=agent_id or "global", metric=metric, bucket=bucket,
             observed_at=moment, interval_seconds=interval_seconds, value=value,
             unit=unit, watermark=watermark, flags=flags, inactive_gap=inactive_gap,
             provider=provider, delivery_mode=delivery_mode,
+            source_schema=source_schema, timestamp_source=timestamp_source,
         ))
 
     # 1. Heartbeat snapshots -> age of last valid heartbeat.
     for row in records.get("heartbeat", []):
         data = row["data"]
-        ts = parse_ts(data.get("at") or data.get("timestamp") or data.get("updated_at"))
-        flags = []
-        if ts is None:
-            flags.append("UNPARSEABLE_TIMESTAMP")
+        resolved = resolve_heartbeat_timestamp(data)
+        ts = resolved["ts"]
+        flags = list(resolved["flags"])
         age = (moment - ts).total_seconds() if ts else None
         if age is not None and age < 0:
-            flags.append("CLOCK_SKEW_SUSPECT")
+            flags.extend(["CLOCK_SKEW_SUSPECT", "BACKWARDS_TIMESTAMP"])
             age = None
         add(row["agent_id"], "heartbeat_gap_seconds", age, "seconds", flags,
-            provider=_extract_provider(data), delivery_mode=_extract_mode(data))
+            provider=_extract_provider(data), delivery_mode=_extract_mode(data),
+            source_schema=resolved["schema"], timestamp_source=resolved["source_key"])
 
     # 2. Presence snapshots -> age since observed_at / stale_at.
     for row in records.get("presence", []):
@@ -584,7 +668,9 @@ def series_status(samples: list[dict[str, Any]], *, interval_seconds: int = DEFA
                 gaps += 1
     missing_ratio = (len(missing) + gaps) / max(1, len(samples) + gaps)
     count = len(observed)
-    if count < MIN_SMOKE_STEPS:
+    if count == 0:
+        stage = NOT_ELIGIBLE
+    elif count < MIN_SMOKE_STEPS:
         stage = "INSUFFICIENT_HISTORY"
     elif count < MIN_SHADOW_STEPS:
         stage = "SMOKE_ONLY"
@@ -610,6 +696,7 @@ def series_status(samples: list[dict[str, Any]], *, interval_seconds: int = DEFA
         flags.append("DATA_QUALITY_REJECTED")
     if stage == "GO_ELIGIBLE" and cycles < MIN_GO_CYCLES:
         stage = "MORE_CYCLES_REQUIRED"
+    forecast_allowed = stage in ("SMOKE_ONLY", "SHADOW_ELIGIBLE", "COMPARISON_ELIGIBLE", "GO_ELIGIBLE")
     return {
         "schema": "aep-telemetry-series-status-v1",
         "sample_count": len(samples),
@@ -619,9 +706,46 @@ def series_status(samples: list[dict[str, Any]], *, interval_seconds: int = DEFA
         "missing_ratio": round(missing_ratio, 6),
         "active_windows": cycles,
         "stage": stage,
-        "forecast_allowed": stage in ("SMOKE_ONLY", "SHADOW_ELIGIBLE", "COMPARISON_ELIGIBLE", "GO_ELIGIBLE"),
+        "eligibility": "ELIGIBLE" if forecast_allowed else NOT_ELIGIBLE,
+        "eligibility_reason": "NO_VALID_OBSERVATIONS" if count == 0 else (
+            "" if forecast_allowed else "HISTORY_BELOW_THRESHOLD"),
+        "forecast_allowed": forecast_allowed,
         "risk_conclusion_allowed": stage in ("COMPARISON_ELIGIBLE", "GO_ELIGIBLE") and missing_ratio <= MAX_MISSING_RATIO,
         "quality_flags": flags,
+        "advisory_only": ADVISORY_ONLY,
+    }
+
+
+def baseline_eligibility(
+    samples: Iterable[Mapping[str, Any]],
+    *,
+    core_series_prefixes: tuple[str, ...] = ("aep-core-host",),
+    interval_seconds: int = DEFAULT_INTERVAL_SECONDS,
+) -> dict[str, Any]:
+    """Aggregate baseline-comparison gate; never infer health from other series.
+
+    A core series with zero valid observations forces the whole comparison to
+    ``NOT_ELIGIBLE`` even when 22 other series are ``GO_ELIGIBLE``.
+    """
+    by_series: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in samples:
+        by_series[str(row.get("series_id", ""))].append(dict(row))
+    statuses = {sid: series_status(rows, interval_seconds=interval_seconds)
+                for sid, rows in sorted(by_series.items())}
+    zero_valid = sorted(sid for sid, status in statuses.items() if status["observed_count"] == 0)
+    core_zero_valid = sorted(sid for sid in zero_valid
+                             if sid.startswith(core_series_prefixes))
+    eligible = not zero_valid
+    return {
+        "schema": ELIGIBILITY_SCHEMA,
+        "status": "ELIGIBLE" if eligible else NOT_ELIGIBLE,
+        "eligible": eligible,
+        "series_count": len(statuses),
+        "eligible_series_count": sum(1 for s in statuses.values() if s["forecast_allowed"]),
+        "not_eligible_series": zero_valid,
+        "core_zero_valid_series": core_zero_valid,
+        "healthy_from_other_series_allowed": eligible,
+        "series": statuses,
         "advisory_only": ADVISORY_ONLY,
     }
 
@@ -685,6 +809,10 @@ def segment_series(
                 boundary = "IRREGULAR_GAP"
                 flush()
                 reasons.append(boundary)
+            elif prev.get("source_schema", "") != row.get("source_schema", ""):
+                boundary = "SOURCE_SCHEMA_SHIFT"
+                flush()
+                reasons.append(boundary)
             elif prev.get("regime_key", "default") != regime:
                 boundary = "REGIME_SHIFT"
                 flush()
@@ -721,6 +849,7 @@ def audit_telemetry(
         sid: sorted({str(r.get("regime_key", "default")) for r in rows})
         for sid, rows in sorted(by_series.items())
     }
+    eligibility = baseline_eligibility(samples)
     return {
         "schema": REPORT_SCHEMA,
         "generated_at": iso_utc(moment),
@@ -731,6 +860,7 @@ def audit_telemetry(
         "sample_count": len(samples),
         "regimes": regimes,
         "series": statuses,
+        "baseline_eligibility": eligibility,
         "advisory_only": ADVISORY_ONLY,
         "execution_authorized": EXECUTION_AUTHORIZED,
         "not_observed_fact": True,

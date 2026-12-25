@@ -200,7 +200,7 @@ def rolling_origin_backtest(
     if len(values) < min_history + horizon:
         return {
             "schema": SCHEMA, "baseline": baseline, "evaluated": False,
-            "reason": stage_for_count(len(values))["stage"],
+            "reason": ts.NOT_ELIGIBLE if not values else stage_for_count(len(values))["stage"],
             "observed_count": len(values), "required": min_history + horizon,
             "advisory_only": ADVISORY_ONLY, "execution_authorized": EXECUTION_AUTHORIZED,
         }
@@ -237,14 +237,38 @@ def rolling_origin_backtest(
 
 
 def stage_for_count(count: int) -> dict[str, Any]:
-    return ts.series_status([{"is_observed": True, "sample_time": f"t{i}", "quality_flags": []} for i in range(count)])
+    return ts.series_status([
+        {"is_observed": True, "value": 0.0, "sample_time": f"t{i}", "quality_flags": []}
+        for i in range(count)
+    ])
 
 
 def evaluate_all_baselines(samples: Iterable[Mapping[str, Any]], **kwargs: Any) -> dict[str, Any]:
+    rows = list(samples)
+    observed, _ = observed_values(rows)
+    if not observed:
+        # DEFECT-AEP-7302: 0 valid observations is NOT_ELIGIBLE, never a healthy
+        # conclusion borrowed from other series in the same telemetry store.
+        return {
+            "schema": "aep-baseline-comparison-v1",
+            "eligibility": ts.NOT_ELIGIBLE,
+            "eligibility_reason": "NO_VALID_OBSERVATIONS",
+            "evaluated": False,
+            "observed_count": 0,
+            "baselines": {
+                name: {"schema": SCHEMA, "baseline": name, "evaluated": False,
+                       "reason": ts.NOT_ELIGIBLE, "advisory_only": ADVISORY_ONLY}
+                for name in BASELINES
+            },
+            "best_baseline": None,
+            "advisory_only": ADVISORY_ONLY,
+            "execution_authorized": EXECUTION_AUTHORIZED,
+            "not_observed_fact": True,
+        }
     results = {}
     for name in BASELINES:
         try:
-            results[name] = rolling_origin_backtest(samples, baseline=name, **kwargs)
+            results[name] = rolling_origin_backtest(rows, baseline=name, **kwargs)
         except BaselineError as exc:
             results[name] = {"schema": SCHEMA, "baseline": name, "evaluated": False,
                              "reason": str(exc), "advisory_only": ADVISORY_ONLY}
@@ -252,6 +276,10 @@ def evaluate_all_baselines(samples: Iterable[Mapping[str, Any]], **kwargs: Any) 
     best = min(evaluated, key=lambda k: evaluated[k]["metrics"]["mase"]) if evaluated else None
     return {
         "schema": "aep-baseline-comparison-v1",
+        "eligibility": ts.NOT_ELIGIBLE if best is None else "ELIGIBLE",
+        "eligibility_reason": "" if best is not None else "INSUFFICIENT_OBSERVATIONS",
+        "evaluated": best is not None,
+        "observed_count": len(observed),
         "baselines": results,
         "best_baseline": best,
         "advisory_only": ADVISORY_ONLY,
