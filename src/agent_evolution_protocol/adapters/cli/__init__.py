@@ -1,13 +1,15 @@
-"""CLI adapter registry (slice 0: qodercli + copilot)."""
+"""CLI adapter registry (slice 0: qodercli + copilot + gemini)."""
 from __future__ import annotations
 
 from ..base import AdapterError
 from .copilot import CopilotAdapter
+from .gemini import GeminiAdapter
 from .qodercli import QoderCliAdapter
 
 _ADAPTERS = {
     "qodercli": QoderCliAdapter,
     "copilot": CopilotAdapter,
+    "gemini": GeminiAdapter,
 }
 
 
@@ -43,6 +45,7 @@ def probe_all(**kwargs) -> dict[str, dict]:
 __all__ = [
     "AdapterError",
     "CopilotAdapter",
+    "GeminiAdapter",
     "QoderCliAdapter",
     "adapter_names",
     "get_adapter",

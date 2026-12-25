@@ -16,6 +16,9 @@ _NOISE_MARKERS = (
     "Skipped invalid MCP server",
     "NODE_EXTRA_CA_CERTS",
     "Warning: Ignoring extra certs",
+    "256-color support not detected",
+    "Ripgrep is not available",
+    "MCP issues detected",
 )
 
 #: A CLI may exit 0 on failure (codebuddy) or non-zero with no structured
@@ -34,6 +37,9 @@ _REFUSAL_MARKERS = (
     "Unauthorized",
     "unauthorized",
     "Error loading remote session",
+    "Invalid session identifier",
+    "No previous sessions found",
+    "Error when talking to Gemini API",
 )
 
 

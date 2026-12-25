@@ -1,4 +1,4 @@
-"""CLI adapter contract tests (slice 0: qodercli + copilot).
+"""CLI adapter contract tests (slice 0: qodercli + copilot + gemini).
 
 Hermetic tests drive fake CLI executables through the real subprocess path
 (``.cmd`` shim on Windows, shell script elsewhere) so parsing, receipt
@@ -26,6 +26,7 @@ from agent_evolution_protocol.adapters.base import (
 )
 from agent_evolution_protocol.adapters.cli import (
     CopilotAdapter,
+    GeminiAdapter,
     QoderCliAdapter,
     adapter_names,
     get_adapter,
@@ -179,6 +180,73 @@ if kind == "copilot":
         sys.exit(0)
     print("unexpected args", args)
     sys.exit(2)
+
+if kind == "gemini":
+    if args and args[0] == "--version":
+        if scenario == "probe_timeout":
+            sleep_forever()
+        if scenario == "probe_garbage":
+            print("nope")
+            sys.exit(1)
+        print("0.74.1")
+        sys.exit(0)
+    if "--list-sessions" in args:
+        if scenario == "list_fail":
+            sys.stderr.write("list boom\n")
+            sys.exit(3)
+        if scenario == "list_empty":
+            print("No previous sessions found for this project.")
+            sys.exit(0)
+        print("")
+        print("Available sessions for this project (2):")
+        print("  1. Fix the ledger bug (2 days ago) [11111111-1111-1111-1111-111111111111]")
+        print("  2. Empty conversation (17 days ago, current) [22222222-2222-2222-2222-222222222222]")
+        print("")
+        sys.exit(0)
+    if "-p" in args:
+        if scenario == "timeout":
+            sleep_forever()
+        if scenario == "invalid_session":
+            sys.stderr.write(
+                "Warning: 256-color support not detected. Using a terminal with at least 256-color support is recommended.\n"
+                "Error resuming session: Invalid session identifier \"00000000-0000-0000-0000-000000000000\".\n"
+            )
+            sys.exit(42)
+        if scenario == "garbage":
+            print("not json at all")
+            sys.exit(0)
+        if scenario == "error_json":
+            print(json.dumps({
+                "session_id": "33333333-3333-3333-3333-333333333333",
+                "error": {"type": "ApiError", "message": "boom", "code": 503},
+            }))
+            sys.exit(1)
+        if scenario == "empty_text":
+            print(json.dumps({"session_id": "33333333-3333-3333-3333-333333333333", "response": "", "stats": {}}))
+            sys.exit(0)
+        if scenario == "refusal":
+            sys.stderr.write(
+                "MCP issues detected. Run /mcp list for status.\n"
+                "Error when talking to Gemini API Full report available at: C:\\Temp\\report.\n"
+            )
+            sys.exit(1)
+        sid = "33333333-3333-3333-3333-333333333333"
+        if "--resume" in args:
+            sid = args[args.index("--resume") + 1]
+        prompt = args[args.index("-p") + 1]
+        print(json.dumps({
+            "session_id": sid,
+            "response": "echo:" + prompt,
+            "stats": {"models": {"gemini-2.5-flash": {"tokens": {"total": 123}}}},
+        }))
+        sys.stderr.write(
+            "Warning: 256-color support not detected. Using a terminal with at least 256-color support is recommended.\n"
+            "Ripgrep is not available. Falling back to GrepTool.\n"
+            "MCP issues detected. Run /mcp list for status.\n"
+        )
+        sys.exit(0)
+    print("unexpected args", args)
+    sys.exit(2)
 '''
 
 
@@ -203,7 +271,11 @@ def _adapter(kind: str, tmp_path: Path, scenario: str = "success", record: Path 
     env = {"FAKE_CLI_KIND": kind, "FAKE_CLI_SCENARIO": scenario}
     if record is not None:
         env["FAKE_CLI_RECORD"] = str(record)
-    factory = QoderCliAdapter if kind == "qodercli" else CopilotAdapter
+    factory = {
+        "qodercli": QoderCliAdapter,
+        "copilot": CopilotAdapter,
+        "gemini": GeminiAdapter,
+    }[kind]
     return factory(executable=exe, home=tmp_path / "home", env=env)
 
 
@@ -219,6 +291,25 @@ def _write_qoder_session(home: Path, session_id: str, records: list[dict]) -> Pa
 
 def _write_copilot_session(home: Path, session_id: str, records: list[dict]) -> Path:
     path = home / ".copilot" / "session-state" / session_id / "events.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "\n".join(json.dumps(item, ensure_ascii=False) for item in records) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _write_gemini_session(
+    home: Path, session_id: str, records: list[dict], slug: str = "demo"
+) -> Path:
+    path = (
+        home
+        / ".gemini"
+        / "tmp"
+        / slug
+        / "chats"
+        / f"session-2026-12-18T15-07-{session_id[:8]}.jsonl"
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         "\n".join(json.dumps(item, ensure_ascii=False) for item in records) + "\n",
@@ -764,14 +855,256 @@ def test_copilot_read_and_observe(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# gemini adapter
+# ---------------------------------------------------------------------------
+
+
+def test_gemini_probe_ready(tmp_path):
+    probe = _adapter("gemini", tmp_path).probe()
+    assert probe["ok"] is True
+    assert probe["status"] == "READY"
+    assert probe["version"] == "0.74.1"
+    assert probe["agent"] == "gemini"
+
+
+def test_gemini_probe_not_installed_and_failures(tmp_path):
+    missing = GeminiAdapter(executable="definitely-not-a-real-cli-xyz", home=tmp_path).probe()
+    assert missing["status"] == "BLOCKED_NOT_INSTALLED"
+    garbage = _adapter("gemini", tmp_path, scenario="probe_garbage").probe()
+    assert garbage["status"] == "BLOCKED_PROBE_FAILED"
+    timeout = _adapter("gemini", tmp_path, scenario="probe_timeout").probe(timeout=0.6)
+    assert timeout["status"] == "BLOCKED_PROBE_TIMEOUT"
+
+
+def test_gemini_list_sessions_parses_output_and_resolves_files(tmp_path):
+    adapter = _adapter("gemini", tmp_path)
+    home = tmp_path / "home"
+    first = _write_gemini_session(
+        home,
+        "11111111-1111-1111-1111-111111111111",
+        [{"sessionId": "11111111-1111-1111-1111-111111111111", "projectHash": "abc", "kind": "main"}],
+    )
+    _write_gemini_session(
+        home,
+        "22222222-2222-2222-2222-222222222222",
+        [{"sessionId": "22222222-2222-2222-2222-222222222222", "projectHash": "abc", "kind": "main"}],
+    )
+    sessions = adapter.list_sessions(cwd=tmp_path)
+    assert [item["session_id"] for item in sessions] == [
+        "11111111-1111-1111-1111-111111111111",
+        "22222222-2222-2222-2222-222222222222",
+    ]
+    assert sessions[0]["title"] == "Fix the ledger bug"
+    assert sessions[0]["when"] == "2 days ago"
+    assert sessions[0]["current"] is False
+    assert sessions[0]["updated_at"] == datetime.fromtimestamp(first.stat().st_mtime).astimezone().isoformat(
+        timespec="seconds"
+    )
+    assert sessions[0]["source"] == "gemini"
+    assert sessions[1]["title"] == "Empty conversation"
+    assert sessions[1]["when"] == "17 days ago"
+    assert sessions[1]["current"] is True
+
+
+def test_gemini_list_sessions_missing_cwd_empty_and_failure(tmp_path):
+    adapter = _adapter("gemini", tmp_path)
+    with pytest.raises(AdapterError):
+        adapter.list_sessions(cwd=tmp_path / "does-not-exist")
+    assert _adapter("gemini", tmp_path, scenario="list_empty").list_sessions(cwd=tmp_path) == []
+    failing = _adapter("gemini", tmp_path, scenario="list_fail")
+    with pytest.raises(AdapterError) as excinfo:
+        failing.list_sessions(cwd=tmp_path)
+    assert "list boom" in str(excinfo.value)
+
+
+def test_gemini_resume_new_session_success_and_argv(tmp_path):
+    record = tmp_path / "record.json"
+    adapter = _adapter("gemini", tmp_path, record=record)
+    prompt = "记住暗号 QINGJIAO-7319"
+    result = adapter.resume(None, prompt, cwd=tmp_path, timeout=30)
+    assert result["receipt"] == "VISIBLE"
+    assert result["text"] == f"echo:{prompt}"
+    assert result["session_id"] == "33333333-3333-3333-3333-333333333333"
+    assert result["exit_code"] == 0
+    assert result["tokens"] == 123
+    recorded = json.loads(record.read_text(encoding="utf-8"))
+    assert recorded["argv"] == ["-p", prompt, "--output-format", "json", "--skip-trust"]
+    assert Path(recorded["cwd"]).resolve() == tmp_path.resolve()
+
+
+def test_gemini_resume_with_session_id_argv_order(tmp_path):
+    record = tmp_path / "record.json"
+    adapter = _adapter("gemini", tmp_path, record=record)
+    sid = "55555555-5555-5555-5555-555555555555"
+    result = adapter.resume(sid, "暗号是什么？", cwd=tmp_path, timeout=30)
+    assert result["receipt"] == "VISIBLE"
+    assert result["session_id"] == sid
+    recorded = json.loads(record.read_text(encoding="utf-8"))
+    assert recorded["argv"] == [
+        "-p", "暗号是什么？", "--output-format", "json", "--skip-trust", "--resume", sid
+    ]
+
+
+def test_gemini_model_flag_from_env(tmp_path):
+    record = tmp_path / "record.json"
+    exe = _make_fake_cli(tmp_path, "gemini")
+    adapter = GeminiAdapter(
+        executable=exe,
+        home=tmp_path / "home",
+        env={
+            "FAKE_CLI_KIND": "gemini",
+            "FAKE_CLI_SCENARIO": "success",
+            "FAKE_CLI_RECORD": str(record),
+            "AEP_GEMINI_MODEL": "gemini-2.5-flash",
+        },
+    )
+    result = adapter.resume(None, "hi", cwd=tmp_path, timeout=30)
+    assert result["receipt"] == "VISIBLE"
+    argv = json.loads(record.read_text(encoding="utf-8"))["argv"]
+    assert argv == ["-p", "hi", "--output-format", "json", "--skip-trust", "--model", "gemini-2.5-flash"]
+
+
+def test_gemini_send_is_synchronous_resume(tmp_path):
+    record = tmp_path / "record.json"
+    adapter = _adapter("gemini", tmp_path, record=record)
+    sid = "55555555-5555-5555-5555-555555555555"
+    result = adapter.send(sid, "hello again", cwd=tmp_path, timeout=30)
+    assert result["receipt"] == "VISIBLE"
+    recorded = json.loads(record.read_text(encoding="utf-8"))
+    assert "--resume" in recorded["argv"]
+    assert recorded["argv"][recorded["argv"].index("-p") + 1] == "hello again"
+
+
+def test_gemini_resume_infers_cwd_from_projects_registry(tmp_path):
+    record = tmp_path / "record.json"
+    adapter = _adapter("gemini", tmp_path, record=record)
+    home = tmp_path / "home"
+    project_dir = tmp_path / "project-a"
+    project_dir.mkdir()
+    sid = "88888888-8888-8888-8888-888888888888"
+    _write_gemini_session(
+        home,
+        sid,
+        [{"sessionId": sid, "projectHash": "x", "kind": "main"}],
+        slug="project-a",
+    )
+    (home / ".gemini" / "projects.json").write_text(
+        json.dumps({"projects": {str(project_dir): "project-a"}}), encoding="utf-8"
+    )
+    result = adapter.resume(sid, "hi", timeout=30)
+    assert result["receipt"] == "VISIBLE"
+    recorded = json.loads(record.read_text(encoding="utf-8"))
+    assert Path(recorded["cwd"]).resolve() == project_dir.resolve()
+
+
+def test_gemini_resume_invalid_session_is_failed_and_noise_filtered(tmp_path):
+    adapter = _adapter("gemini", tmp_path, scenario="invalid_session")
+    result = adapter.resume("00000000-0000-0000-0000-000000000000", "hi", cwd=tmp_path, timeout=30)
+    assert result["receipt"] == "FAILED"
+    assert result["exit_code"] == 42
+    assert "Error resuming session" in result["error"]
+    assert "256-color" not in result["error"]
+
+
+def test_gemini_rejects_unresolvable_session_id_without_spawning(tmp_path):
+    record = tmp_path / "record.json"
+    adapter = _adapter("gemini", tmp_path, record=record)
+    result = adapter.resume("bad*id", "hi", cwd=tmp_path, timeout=30)
+    assert result["receipt"] == "FAILED"
+    assert "invalid session id" in result["error"]
+    assert not record.exists()
+
+
+def test_gemini_resume_error_json_is_failed(tmp_path):
+    adapter = _adapter("gemini", tmp_path, scenario="error_json")
+    result = adapter.resume(None, "hi", cwd=tmp_path, timeout=30)
+    assert result["receipt"] == "FAILED"
+    assert result["error"] == "boom"
+
+
+def test_gemini_resume_empty_text_is_delivered(tmp_path):
+    adapter = _adapter("gemini", tmp_path, scenario="empty_text")
+    result = adapter.resume(None, "hi", cwd=tmp_path, timeout=30)
+    assert result["receipt"] == "DELIVERED"
+    assert result["text"] == ""
+
+
+def test_gemini_resume_garbage_exit_zero_is_unknown(tmp_path):
+    adapter = _adapter("gemini", tmp_path, scenario="garbage")
+    result = adapter.resume(None, "hi", cwd=tmp_path, timeout=30)
+    assert result["receipt"] == "UNKNOWN"
+    assert "do not auto-retry" in result["error"]
+
+
+def test_gemini_resume_timeout_is_unknown_and_does_not_wait(tmp_path):
+    adapter = _adapter("gemini", tmp_path, scenario="timeout")
+    started = time.monotonic()
+    result = adapter.resume(None, "hi", cwd=tmp_path, timeout=0.6)
+    assert result["receipt"] == "UNKNOWN"
+    assert result["exit_code"] is None
+    assert "timed out" in result["error"]
+    assert time.monotonic() - started < 15
+
+
+def test_gemini_resume_api_error_text_is_failed(tmp_path):
+    adapter = _adapter("gemini", tmp_path, scenario="refusal")
+    result = adapter.resume(None, "hi", cwd=tmp_path, timeout=30)
+    assert result["receipt"] == "FAILED"
+    assert "Error when talking to Gemini API" in result["error"]
+    assert "MCP issues" not in result["error"]
+
+
+def test_gemini_read_and_observe_session_store(tmp_path):
+    adapter = _adapter("gemini", tmp_path)
+    sid = "66666666-6666-6666-6666-666666666666"
+    _write_gemini_session(
+        tmp_path / "home",
+        sid,
+        [
+            {"sessionId": sid, "projectHash": "abc", "kind": "main"},
+            {"id": "m1", "type": "user", "content": [{"text": "hi"}]},
+            {"id": "m2", "type": "gemini", "timestamp": "2026-12-18T07:38:23.882Z", "content": "first"},
+            {
+                "$patch": {
+                    "updates": [
+                        {
+                            "id": "m2",
+                            "content": [
+                                {"text": "thinking about the code word", "thought": True},
+                                {"text": "QINGJIAO-7319"},
+                            ],
+                        }
+                    ]
+                }
+            },
+            {"id": "m3", "type": "user", "content": [{"text": "dropped by rewind"}]},
+            {"$rewindTo": "m2"},
+        ],
+    )
+    read = adapter.read(sid)
+    assert read["found"] is True
+    assert read["text"] == "QINGJIAO-7319"
+    assert read["at"] == "2026-12-18T07:38:23.882Z"
+    missing = adapter.read("77777777-7777-7777-7777-777777777777")
+    assert missing == {"text": "", "at": None, "found": False}
+
+    observe = adapter.observe(sid)
+    assert observe["alive"] is False
+    assert observe["state"] == "idle"
+    assert observe["evidence"]["session_file"]
+    assert adapter.observe("77777777-7777-7777-7777-777777777777")["state"] == "missing"
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
 
 def test_registry_names_and_unknown_adapter(tmp_path):
-    assert adapter_names() == ["copilot", "qodercli"]
+    assert adapter_names() == ["copilot", "gemini", "qodercli"]
     assert isinstance(get_adapter("qodercli", executable="x"), QoderCliAdapter)
     assert isinstance(get_adapter("Copilot", executable="x"), CopilotAdapter)
+    assert isinstance(get_adapter("gemini", executable="x"), GeminiAdapter)
     with pytest.raises(AdapterError):
         get_adapter("no-such-agent")
 
@@ -811,3 +1144,23 @@ def test_live_copilot_marker_roundtrip(tmp_path):
     second = adapter.resume(session_id, "暗号是什么？只回复暗号本身", cwd=tmp_path, timeout=180)
     assert second["receipt"] == "VISIBLE", second
     assert marker in second["text"], second["text"]
+
+
+@pytest.mark.skipif(not LIVE, reason="set AEP_LIVE_CLI_TESTS=1 to spend real CLI credits")
+def test_live_gemini_marker_roundtrip(tmp_path):
+    # The default ``auto`` model returns HTTP 503 far more often than
+    # gemini-2.5-flash on this host; override with AEP_GEMINI_MODEL if needed.
+    adapter = GeminiAdapter(model=os.environ.get("AEP_GEMINI_MODEL", "gemini-2.5-flash"))
+    probe = adapter.probe()
+    assert probe["ok"], probe
+    marker = "QINGJIAO-7319"
+    first = adapter.resume(None, f"记住暗号 {marker}，只回复：OK", cwd=tmp_path, timeout=180)
+    assert first["receipt"] == "VISIBLE", first
+    session_id = first["session_id"]
+    assert session_id
+    second = adapter.resume(session_id, "暗号是什么？只回复暗号本身", cwd=tmp_path, timeout=180)
+    assert second["receipt"] == "VISIBLE", second
+    assert marker in second["text"], second["text"]
+    stored = adapter.read(session_id)
+    assert stored["found"] is True
+    assert marker in stored["text"], stored
