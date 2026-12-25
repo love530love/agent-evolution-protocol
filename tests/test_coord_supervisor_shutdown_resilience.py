@@ -558,8 +558,8 @@ def test_13_job_flag_clear_failure_keeps_handle_open_and_never_kills(tmp_path, m
 
     fk = FakeK32()
     job._k32 = fk
-    # Force flag clear failure (both SetInformationJobObject fail and retry budget exhausted).
-    monkeypatch.setattr(job, "_clear_kill_on_close", lambda: (False, 5))
+    # Force read-back failure (unknown flag state) -> fail closed, retry budget exhausted.
+    monkeypatch.setattr(job, "_verify_no_kill_on_close", lambda: (False, 5))
 
     sup._jobs["wake"] = job
     assert sup._shutdown() is False
@@ -579,13 +579,14 @@ def test_13_job_flag_clear_failure_keeps_handle_open_and_never_kills(tmp_path, m
 
 
 def test_13b_childjob_real_win32_clear_verify_and_noninherit(tmp_path):
-    """Real Windows _ChildJob: non-inheritable handle and verified flag clear/close."""
+    """Real Windows _ChildJob: non-inheritable handle, KILL_ON_JOB_CLOSE never armed, safe close."""
     if os.name != "nt":
         pytest.skip("Windows only")
     job = cs._ChildJob()
     assert job.handle, f"CreateJobObjectW failed: {job.assign_error}"
     assert job.inherit_disabled is True
-    ok, err = job._clear_kill_on_close()
+    assert job.kill_on_close_armed is False
+    ok, err = job._verify_no_kill_on_close()
     assert ok is True and err == 0
     assert job.release_without_kill() is True
     assert job.handle is None
@@ -724,14 +725,19 @@ class _SimK32:
     """
 
     def __init__(self, members=None, *, query_ok=True, close_ok=True,
-                 clear_ok=True, readback_ok=True, truncate_list=False):
+                 clear_ok=True, readback_ok=True, truncate_list=False,
+                 terminate_ok=True, terminate_clears_members=True):
         self.members = list(members if members is not None else [424242])
         self.query_ok = query_ok
         self.close_ok = close_ok
         self.clear_ok = clear_ok
         self.readback_ok = readback_ok
         self.truncate_list = truncate_list
-        self.limit_flags = 0x2000
+        self.terminate_ok = terminate_ok
+        self.terminate_clears_members = terminate_clears_members
+        self.terminate_calls = []
+        # R8: no KILL_ON_JOB_CLOSE is ever armed by _ChildJob.__init__.
+        self.limit_flags = 0
         self.close_calls = []
         self.pid_query_sizes = []
 
@@ -744,6 +750,14 @@ class _SimK32:
             return 0
         flags = _ctypes.c_uint32.from_address(self._addr(ptr) + 16).value
         self.limit_flags = flags
+        return 1
+
+    def TerminateJobObject(self, h, code):
+        self.terminate_calls.append(int(code))
+        if not self.terminate_ok:
+            return 0
+        if self.terminate_clears_members:
+            self.members = []
         return 1
 
     def QueryInformationJobObject(self, h, cls, buf, size, needed_ptr):
@@ -782,8 +796,11 @@ def _make_sim_job(**kw) -> cs._ChildJob:
     job.assign_ok = True
     job.assign_error = None
     job.close_error = None
+    job.terminate_error = None
+    job.kill_on_close_armed = False
     job.inherit_disabled = True
     job._keep_open_on_gc = False
+    job._pid_query_min_bytes = 1024
     job._limit_cls = _MiniExtLimit
     job._basic_limit_cls = _MiniBasicLimit
     job._wintypes = __import__("ctypes").wintypes
@@ -813,7 +830,7 @@ def test_16_p0a_leftover_job_proc_none_never_closes_with_kill_on_close(tmp_path)
     # Clear flag failure: CloseHandle NEVER called, handle kept open & strong-ref'd.
     sup2 = _make_sup(_root(tmp_path / "s2"), tmp_path / "s2", FakePopen())
     sup2._prepare_state()
-    job2 = _make_sim_job(members=[90011], clear_ok=False)
+    job2 = _make_sim_job(members=[90011], readback_ok=False)
     sup2._jobs["evolution"] = job2
     sup2._procs.pop("evolution", None)
     assert sup2._shutdown() is False
@@ -850,8 +867,10 @@ def test_16b_p0a_leftover_job_real_win32_child_survives_and_reports_incomplete(t
         assert row["status"] != "stopped" and row["job_tree_cleanup_verified"] is False
         assert row["job_safe_released"] is True and job.handle is None  # safely released flag & closed handle
     finally:
+        # R7 hygiene fix: clean up via the locally held proc object unconditionally
+        # (sup._procs no longer contains wake after the simulated leftover state).
         try:
-            if sup._procs.get("wake") is not None and proc.poll() is None:
+            if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
         except Exception:
@@ -979,6 +998,7 @@ def test_21_p0d_close_job_false_return_never_reported_as_cleaned(tmp_path, monke
     root = _root(tmp_path)
     sup, procs = _spawned_all(root, tmp_path, monkeypatch)
     # Default autouse fixture sets verify_target_identity -> True.
+    monkeypatch.setattr(cs, "_force_kill", lambda p: True)
     job = _make_sim_job(members=[procs[0].pid], close_ok=False)
     sup._jobs["wake"] = job
     if already_exited:
@@ -990,49 +1010,77 @@ def test_21_p0d_close_job_false_return_never_reported_as_cleaned(tmp_path, monke
     assert row["job_tree_cleanup_verified"] is False
     assert row["exit_verified"] is False and row["status"] != "stopped"
     assert job in sup._unclosed_safe_jobs  # live handle retained, never lost
+    # R8: tree termination went through explicit authorized TerminateJobObject,
+    # never through CloseHandle-with-kill-on-close (flag is 0 at every close).
+    assert job._k32.terminate_calls == [1]
+    assert all((fl & 0x2000) == 0 for _h, fl in job._k32.close_calls)
 
 
-def test_22_stop_marker_target_execution_id_and_timestamp_binding(tmp_path):
+def test_22_execution_scoped_stop_requests_and_legacy_binding(tmp_path):
     root = _root(tmp_path)
     sup = _make_sup(root, tmp_path, FakePopen())
     sup._prepare_state()
     sup._started_wall_ts = cs.time.time() - 10.0
     now_dt = dt_mod.datetime.fromtimestamp(sup._clock(), dt_mod.timezone.utc)
 
-    # (a) Fresh marker targeted at ANOTHER execution id -> must NOT be cleared by _shutdown().
-    cs.request_stop(root, actor="other", reason="target other", now=now_dt,
-                    target_execution_id="coord-supervisor:1:other-eid")
+    # (a) Request targeting ANOTHER execution_id lives in its own file and survives our shutdown.
+    other_eid = "coord-supervisor:1:other-eid"
+    rec_other = cs.request_stop(root, actor="other", reason="target other", now=now_dt,
+                                target_execution_id=other_eid)
+    other_path = cs.execution_stop_path(root, other_eid)
+    assert other_path.is_file() and not stop_path_exists(root)
+    assert cs.read_execution_stop(root, other_eid) == rec_other
     assert sup._shutdown() is True
-    still = cs.stop_requested(root)
-    assert still is not None and still.get("target_execution_id") == "coord-supervisor:1:other-eid"
-    skipped = [r for r in cs.read_audit(root, limit=500)
-               if r.get("event") == "stop_marker_clear_skipped"
-               and r.get("reason") == "target_execution_id_mismatch"]
-    assert skipped
+    assert other_path.is_file(), "another execution's request file must never be removed"
+    assert cs.read_execution_stop(root, sup._execution_id) is None
 
-    # (b) Marker targeted explicitly at THIS execution id -> cleared.
-    cs.request_stop(root, actor="self", reason="target self", now=now_dt,
-                    target_execution_id=sup._execution_id)
+    # (b) Exclusive-create: a second request for the same execution_id must NOT overwrite.
+    own_rec = cs.request_stop(root, actor="self", reason="target self", now=now_dt,
+                              target_execution_id=sup._execution_id)
+    with pytest.raises(FileExistsError):
+        cs.request_stop(root, actor="attacker", reason="overwrite", now=now_dt,
+                        target_execution_id=sup._execution_id)
+    assert cs.read_execution_stop(root, sup._execution_id) == own_rec
+    assert own_rec.get("actor") == "self"
+
+    # (c) A different execution instance (sup2) must NOT consume/clear sup's request file.
+    sup2 = _make_sup(root, tmp_path, FakePopen())
+    sup2._prepare_state()
+    assert sup2._shutdown() is True
+    assert cs.execution_stop_path(root, sup._execution_id).is_file()
+    # Only the owning execution clears its own file.
     sup._clear_consumed_stop_marker()
-    assert cs.stop_requested(root) is None
+    assert not cs.execution_stop_path(root, sup._execution_id).is_file()
 
-    # (c) Legacy marker without target_execution_id, fresh at -> cleared.
+    # (d) Legacy stop.json fresh but never consumed by main loop -> left untouched.
     cs.request_stop(root, actor="legacy", reason="fresh", now=now_dt)
     sup._clear_consumed_stop_marker()
+    assert cs.stop_requested(root) is not None
+
+    # (e) Legacy marker consumed in main loop (sha recorded) and unchanged -> cleared.
+    import hashlib
+    raw_legacy = cs.stop_path(root).read_bytes()
+    sup._consumed_legacy_marker_sha = hashlib.sha256(raw_legacy).hexdigest()
+    sup._clear_consumed_stop_marker()
     assert cs.stop_requested(root) is None
 
-    # (d) Legacy marker with unparseable at and no created_at_epoch -> NOT cleared.
-    cs._atomic_write(cs.stop_path(root), {
-        "schema": cs.STOP_SCHEMA, "actor": "bad", "reason": "x", "at": "not-a-time"})
+    # (f) Consumed legacy marker whose bytes changed before clear -> skipped, file kept.
+    cs.request_stop(root, actor="legacy2", reason="changed", now=now_dt)
+    raw2 = cs.stop_path(root).read_bytes()
+    sup._consumed_legacy_marker_sha = hashlib.sha256(raw2).hexdigest()
+    cs._atomic_write(cs.stop_path(root), {"schema": cs.STOP_SCHEMA, "actor": "new",
+                                          "reason": "concurrent", "at": cs._iso(now_dt)})
     sup._clear_consumed_stop_marker()
-    assert cs.stop_requested(root) is not None
+    assert cs.stop_requested(root)["actor"] == "new"
+    skipped = [r for r in cs.read_audit(root, limit=500)
+               if r.get("event") == "stop_marker_clear_skipped"
+               and r.get("reason") == "legacy_marker_changed_after_consumption"]
+    assert skipped
 
-    # (e) Pre-start legacy marker (timestamp before start) -> NOT cleared at shutdown.
-    cs._atomic_write(cs.stop_path(root), {
-        "schema": cs.STOP_SCHEMA, "actor": "old", "reason": "pre",
-        "at": cs._iso(sup._started_wall_ts - 100.0)})
-    sup._clear_consumed_stop_marker()
-    assert cs.stop_requested(root) is not None
+    # (g) Path traversal in execution_id is hashed into stop_requests/ safely.
+    weird = cs.execution_stop_path(root, "../../evil:../x")
+    assert weird.parent == cs.stop_requests_dir(root)
+    assert weird.name.startswith("sha256_") and weird.suffix == ".json"
 
 
 def test_23_marker_optimistic_recheck_and_archive_permission_safety(tmp_path, monkeypatch):
@@ -1041,17 +1089,19 @@ def test_23_marker_optimistic_recheck_and_archive_permission_safety(tmp_path, mo
     sup._prepare_state()
     sup._started_wall_ts = cs.time.time() - 10.0
     now_dt = dt_mod.datetime.fromtimestamp(sup._clock(), dt_mod.timezone.utc)
-    cs.request_stop(root, actor="self", reason="self", now=now_dt,
-                    target_execution_id=sup._execution_id)
+    cs.request_stop(root, actor="legacy", reason="legacy", now=now_dt)
 
-    # Part A: bytes change between first read and recheck -> clear_stop NOT invoked.
+    # Part A (legacy shared stop.json only): after consumption, changed bytes -> skip clear.
+    import hashlib
+    raw_before = cs.stop_path(root).read_bytes()
+    sup._consumed_legacy_marker_sha = hashlib.sha256(raw_before).hexdigest()
     real_read_bytes = Path.read_bytes
     state = {"n": 0}
 
     def changing_read_bytes(self):
         if self.name == cs.STOP_NAME:
             state["n"] += 1
-            if state["n"] >= 2:
+            if state["n"] >= 1:
                 return b'{"schema":"other-writer"}'
         return real_read_bytes(self)
 
@@ -1060,6 +1110,10 @@ def test_23_marker_optimistic_recheck_and_archive_permission_safety(tmp_path, mo
     monkeypatch.setattr(cs, "clear_stop", lambda r: clear_calls.append(r) or True)
     sup._clear_consumed_stop_marker()
     assert clear_calls == []
+    skipped = [r for r in cs.read_audit(root, limit=500)
+               if r.get("event") == "stop_marker_clear_skipped"
+               and r.get("reason") == "legacy_marker_changed_after_consumption"]
+    assert skipped
     monkeypatch.setattr(Path, "read_bytes", real_read_bytes)
     assert stop_path_exists(root) is True
 
@@ -1107,3 +1161,246 @@ def test_23_marker_optimistic_recheck_and_archive_permission_safety(tmp_path, mo
 
 def stop_path_exists(root: Path) -> bool:
     return cs.stop_path(root).is_file()
+
+
+# --------------------------------------------------------------------------- #
+# 24-28: ChatGPT Round 7 REQUEST_CHANGES (R8 structural fixes)
+# --------------------------------------------------------------------------- #
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object integration test")
+def test_24_r8_identity_true_tree_termination_verified_real_win32(tmp_path):
+    """R8 P0-C: identity=True explicit TerminateJobObject + member verification."""
+    import sys as _sys
+    import time as _time
+    root = _root(tmp_path)
+    go_file = tmp_path / "go.flag"
+    inner_pid_file = tmp_path / "inner.pid"
+    outer_code = (
+        "import os, subprocess, sys, time\n"
+        f"while not os.path.exists({str(go_file)!r}): time.sleep(0.02)\n"
+        "p = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(inner_pid_file)!r}, 'w').write(str(p.pid))\n"
+        "time.sleep(60)\n"
+    )
+    sup = cs.Supervisor(root, workspace=tmp_path, enable_cockpit=False, enable_evolution=False,
+                        grace_seconds=0.5, stream=io.StringIO(), python=_sys.executable)
+    sup._prepare_state()
+    sup._started_wall_ts = _time.time()
+    try:
+        sup._start_component("wake", [_sys.executable, "-B", "-c", outer_code], sup._clock())
+        proc = sup._procs["wake"]
+        job = sup._jobs["wake"]
+        assert job.assign_ok is True and job.kill_on_close_armed is False
+        go_file.write_text("go", encoding="utf-8")
+        deadline = _time.time() + 10.0
+        while _time.time() < deadline and not inner_pid_file.exists():
+            _time.sleep(0.05)
+        assert inner_pid_file.exists(), "outer failed to spawn inner"
+        inner_pid = int(inner_pid_file.read_text().strip())
+        assert inner_pid in (job.active_process_ids() or [])
+
+        ok = sup._shutdown()
+        assert ok is True, f"identity=True tree cleanup should verify complete, row={sup._state['components']['wake']}"
+        row = sup._state["components"]["wake"]
+        assert row["root_process_exit_verified"] is True
+        assert row["job_tree_cleanup_verified"] is True
+        assert row["status"] == "stopped"
+        _time.sleep(0.2)
+        assert proc.poll() is not None
+        assert not _pid_alive_toolhelp(inner_pid), "inner grandchild survived explicit Job termination"
+        audit = cs.read_audit(root, limit=500)
+        jt = [r for r in audit if r.get("event") == "job_tree_cleanup" and r.get("component") == "wake"]
+        assert jt and jt[-1].get("job_terminated") is True and jt[-1].get("job_tree_cleanup_verified") is True
+        assert jt[-1].get("members_after") == []
+    finally:
+        try:
+            if sup._procs.get("wake") is not None and sup._procs["wake"].poll() is None:
+                sup._procs["wake"].kill()
+        except Exception:
+            pass
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object integration test")
+def test_25_r8_real_win32_multi_member_query_resize_and_explicit_terminate(tmp_path):
+    """R8: real Win32 query with initial buffer (24B) smaller than member list (4) grows & returns all."""
+    import json as _json
+    import sys as _sys
+    import time as _time
+    go_file = tmp_path / "go2.flag"
+    kids_file = tmp_path / "kids.json"
+    root_code = (
+        "import json, os, subprocess, sys, time\n"
+        f"while not os.path.exists({str(go_file)!r}): time.sleep(0.02)\n"
+        "kids = [subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(60)']) for _ in range(3)]\n"
+        f"open({str(kids_file)!r}, 'w').write(json.dumps([p.pid for p in kids]))\n"
+        "time.sleep(60)\n"
+    )
+    job = cs._ChildJob()
+    assert job.handle and job.kill_on_close_armed is False
+    ok_flag, err_flag = job._verify_no_kill_on_close()
+    assert ok_flag is True and err_flag == 0
+    root = subprocess.Popen([_sys.executable, "-B", "-c", root_code])
+    try:
+        assert job.assign(root) is True
+        go_file.write_text("go", encoding="utf-8")
+        deadline = _time.time() + 10.0
+        while _time.time() < deadline and not kids_file.exists():
+            _time.sleep(0.05)
+        assert kids_file.exists(), "root failed to spawn children"
+        kid_pids = _json.loads(kids_file.read_text())
+        assert len(kid_pids) == 3
+        # Force initial buffer = 24 bytes -> capacity 2 PIDs; >=4 members force real resize.
+        # Note: a venv launcher/conhost wrapper may add extra descendant members, so assert
+        # all expected PIDs are present and count exceeds the un-resized capacity of 2.
+        job._pid_query_min_bytes = 24
+        members = job.active_process_ids()
+        assert members is not None, "real Win32 multi-member query returned None"
+        assert len(members) > 2, f"buffer growth not exercised; got {members}"
+        assert {root.pid, *kid_pids}.issubset(set(members)), (
+            f"expected root+3 kids in members, got {members}")
+
+        assert job.terminate_tree() is True
+        verified, after = job.wait_members_exit(timeout=5.0)
+        assert verified is True and after == []
+        assert job.close_job() is True
+        _time.sleep(0.2)
+        assert root.poll() is not None
+        assert all(not _pid_alive_toolhelp(k) for k in kid_pids)
+    finally:
+        if root.poll() is None:
+            root.kill()
+        for k in (locals().get("kid_pids") or []):
+            if _pid_alive_toolhelp(k):
+                subprocess.run(["taskkill", "/PID", str(k), "/F"], capture_output=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object integration test")
+def test_26_r8_owner_process_exit_with_open_job_handle_never_kills_members(tmp_path):
+    """R8 P0-A structural proof: owner exits WITHOUT closing Job handle -> member stays alive.
+
+    Because KILL_ON_JOB_CLOSE is never armed (read-back verified 0), OS handle
+    reclamation on Supervisor exit/crash/kill cannot terminate Job members.
+    """
+    import sys as _sys
+    import time as _time
+    src_dir = str(Path(cs.__file__).resolve().parents[2])
+    pid_file = tmp_path / "helper_child.pid"
+    helper_code = (
+        "import os, subprocess, sys\n"
+        "from agent_evolution_protocol.coordination import coord_supervisor as cs\n"
+        "job = cs._ChildJob()\n"
+        "assert job.handle and job.kill_on_close_armed is False\n"
+        "child = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(60)'],\n"
+        "                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "assert job.assign(child) is True\n"
+        "ok, err = job._verify_no_kill_on_close()\n"
+        "assert ok is True and err == 0\n"
+        "open(sys.argv[1], 'w').write(str(child.pid))\n"
+        "os._exit(0)\n"  # intentionally exit WITHOUT closing job handle
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    helper = subprocess.run([_sys.executable, "-B", "-c", helper_code, str(pid_file)],
+                            capture_output=True, text=True, timeout=20, env=env)
+    assert helper.returncode == 0, f"helper failed: {helper.stderr}"
+    child_pid = int(pid_file.read_text().strip())
+    try:
+        _time.sleep(0.5)
+        assert _pid_alive_toolhelp(child_pid), (
+            "R8 regression: OS reclaiming owner's Job handle killed the member (KILL_ON_JOB_CLOSE must never be armed)")
+    finally:
+        if _pid_alive_toolhelp(child_pid):
+            subprocess.run(["taskkill", "/PID", str(child_pid), "/F"], capture_output=True)
+
+
+@pytest.mark.parametrize("identity_mode", ["false", "none"])
+def test_26b_r8_identity_false_none_release_verify_failure_never_arms_kill(tmp_path, monkeypatch, identity_mode):
+    """R8: verify failure keeps handle open/strong-ref, no TerminateJobObject, no kill-on-close flag."""
+    root = _root(tmp_path)
+    sup, procs = _spawned_all(root, tmp_path, monkeypatch)
+    if identity_mode == "false":
+        monkeypatch.setattr(
+            "agent_evolution_protocol.coordination.timeout_recovery.verify_target_identity",
+            lambda pid, tok: False)
+    else:
+        monkeypatch.setattr(
+            "agent_evolution_protocol.coordination.timeout_recovery.verify_target_identity",
+            lambda pid, tok: None)
+    job = _make_sim_job(members=[procs[0].pid, 93001], readback_ok=False)
+    sup._jobs["wake"] = job
+
+    assert sup._shutdown() is False
+    row = sup._state["components"]["wake"]
+    assert row["job_tree_cleanup_verified"] is False
+    assert job._k32.terminate_calls == [], "no authorized tree termination for identity=False/None"
+    assert job._k32.close_calls == [], "read-back failure keeps handle open"
+    assert job in sup._unclosed_safe_jobs
+    assert job.kill_on_close_armed is False and job._k32.limit_flags == 0
+    if identity_mode == "false":
+        assert not procs[0].terminated and not procs[0].killed
+    else:
+        assert procs[0].terminated or procs[0].killed  # held-handle path only
+
+
+def test_27_r8_close_handle_exception_does_not_block_other_components(tmp_path, monkeypatch):
+    root = _root(tmp_path)
+    sup, procs = _spawned_all(root, tmp_path, monkeypatch)
+    real_close = sup._close_handle
+    calls = []
+
+    def flaky_close(name):
+        calls.append(name)
+        if name == "wake":
+            raise RuntimeError("injected _close_handle failure")
+        return real_close(name)
+
+    monkeypatch.setattr(sup, "_close_handle", flaky_close)
+    ok = sup._shutdown()  # must not raise
+    assert ok is True
+    assert all(p.terminated or p.killed for p in procs), "later components were skipped after close_handle exception"
+    assert set(calls) == {"wake", "evolution", "cockpit"}
+    diag = root / "supervisor" / "lock_contention_diagnostics.jsonl"
+    rows = [json.loads(ln) for ln in diag.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(r.get("kind") == "close_handle_exception" and r.get("component") == "wake" for r in rows)
+
+
+def test_28_r8_safe_release_exception_keeps_strong_ref_and_no_terminate(tmp_path, monkeypatch):
+    root = _root(tmp_path)
+    sup, procs = _spawned_all(root, tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "agent_evolution_protocol.coordination.timeout_recovery.verify_target_identity",
+        lambda pid, tok: None)
+
+    class RaisingJob:
+        kill_on_close_armed = False
+        terminate_calls = 0
+
+        def release_without_kill(self):
+            raise RuntimeError("injected release failure")
+
+        def terminate_tree(self):
+            RaisingJob.terminate_calls += 1
+            return True
+
+        def close_job(self):
+            raise AssertionError("close_job must never be called for identity=None")
+
+    rjob = RaisingJob()
+    sup._jobs["wake"] = rjob
+    assert sup._shutdown() is False
+    assert rjob in sup._unclosed_safe_jobs
+    assert RaisingJob.terminate_calls == 0
+    assert sup._state["components"]["wake"]["exit_verified"] is False
+
+    # Also fault _termination_target so the wrapper's own exception path must safe-release.
+    root2 = _root(tmp_path / "s2")
+    sup2, procs2 = _spawned_all(root2, tmp_path / "s2", monkeypatch)
+    monkeypatch.setattr(
+        "agent_evolution_protocol.coordination.timeout_recovery.verify_target_identity",
+        lambda pid, tok: None)
+    rjob2 = RaisingJob()
+    sup2._jobs["wake"] = rjob2
+    monkeypatch.setattr(sup2, "_termination_target",
+                        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("injected target failure")))
+    assert sup2._shutdown() is False
+    assert rjob2 in sup2._unclosed_safe_jobs
+    assert RaisingJob.terminate_calls == 0
