@@ -1,0 +1,138 @@
+# DEFECT-AEP-7303 / 7304 Supervisor 关闭韧性修复设计说明（独立修复分支）
+
+- **分支**：`feature/defect-7303-7304-supervisor-shutdown`
+- **基线**：`2da61bfca357f29fe364294a633fdd580e6e0c2c`（v0.7.29 `release: v0.7.29 read-only telemetry sampling and TimesFM 2.5 advisory`）
+- **独立工作区**：`K:\PythonProjects5\AEP-fix-7303-7304`（独立 git worktree）
+- **分支性质**：独立准备分支，用于设计评审与故障注入验收。**不改正在长跑的 v0.7.29 运行实例、不改 `AEP-v0729` worktree、不动主仓未提交 WIP（gemini adapter 等 4 个源码文件）、不合并、不 push、不打 tag、不改版本号、不发 Release。**
+- **保持不动的硬约束**：`safety_gate`、30s 锁超时默认值（`DEFAULT_LOCK_TIMEOUT` / `state_lock` 默认）、`state/.lock` 锁粒度与 fsync 策略、锁层级顺序（`LockOrderViolation`）均不放宽、不移除、不删除锁文件、不清理历史 `.tmp`。
+
+---
+
+## 1. 证据链更新（2026-12-25 白天补充，已落盘归档）
+
+1. **03:12Z 双链 traceback 实锤（原“高度可信推断”升级为 CONFIRMED）**：
+   `.local/supervisor_sched_stdout.log`（17770 字节，sha256 前缀 `58dee3510e563f07`）尾部完整保留了 `During handling of the above exception, another exception occurred:` 双段异常链，行号证实：
+   - 第一段：`cli.py:4204 coord_supervisor_cmd → coord_supervisor.py:884 run_supervisor → coord_supervisor.py:872 run → self._shutdown()`……（栈内同时可见主循环/关闭路径触发 L3 锁等待超时，以及 `wake` 自身 `watch_pass:986 save_state → state_store:752 write_json_state → state_store:322 state_lock → locking.py:137 raise LockTimeout`）。
+   - 第二段（清理路径中断的直接证据）：`coord_supervisor.py:872 self._shutdown() → coord_supervisor.py:785 self._save_state() → coord_supervisor.py:510 state_store.write_json_state(domain="state") → state_lock → locking.py:137 LockTimeout: workspace lock busy: ...\coordination\state\.lock`。
+   - 结论：`_shutdown()` 第 785 行的**首次状态写入就抛 `LockTimeout`**，导致其后的 `for name in COMPONENTS: self._stop_child(...)` 循环一行未执行，随后进程退出并伴随控制台 `^C` 字符。
+2. **同日 L3 锁竞争加剧（wake 游标写超时）**：`wake.log` 中 `LockTimeout: workspace lock busy` 累计由 1 次增至 **4 次**（第 3135、6603、9303、11608 行），对应 audit `component_exited(wake, exit_code=1)` 时间点：`03:12:25Z`、`05:29:03Z`、`07:05:23Z`、`08:26:46Z`（04:33Z 后三次 supervisor 本体均扛住并重启了 wake，只有 03:12Z 那次 supervisor 本体随之死亡）。
+3. **08:36:18Z 外部 `^C` 事件（DEFECT-AEP-7304 之外的新退出诱因）**：
+   - `supervisor_sched_stdout.log` 在 03:12:51Z 之后内容零字节增长（前 17770 字节与 03:14Z 归档逐字节一致），08:36:18Z 仅末尾**追加 1 个字节 `^C`**（`len` 17770→17772，末尾变 `^C^C`）。
+   - 同一分钟 `.local/lock_watch_evidence/observer_stdout.log` 也仅写入 2 字节 `b'^C'`，旧观测器 PID 92372（08:37:39Z 才由新实例 89844 接替）与旧 supervisor PID 98372 同时消失。
+   - 两实例均出现 `^C` 指向**外部控制台 Ctrl+C 事件传播到任务计划程序派生的进程组**，而非 98372 因新一轮 LockTimeout traceback 自爆（08:36Z 无新 traceback 写入）。
+   - 退出结果：audit **无** `supervisor_stopped` / 旧三组件 `component_stopping`，计划任务 2 分钟周期触发器于 08:37:29Z 拉起新 supervisor PID **57708**（三组件全新，wake/evolution/cockpit 后各自有一次进化循环 exit 2 的自恢复，见日志），观测器 08:37:39Z 重启为 PID 89844。**核查确认旧子进程 48168/70024/47592 均已退出，无孤儿残留**。
+4. **存储层长卡顿旁证**：观测器 `fsync_spikes.jsonl` 记录 `2026-12-25T08:25:49Z` 一次 scratch fsync 探测耗时 **55,562.69ms（55.6s）**（`SPIKE_500MS`），说明本机存储栈存在数十秒级偶发阻塞。它能解释锁等待超 30s 的物理量级，但**尚未直接证明持锁者是谁、是否正卡在 fsync**。
+5. **遥测窗口进展**：截至 `2026-12-25T08:41:35Z`，23 个序列中 22 个有效，最长连续有效步数达到 **501 步**（跨过 Google 约定的 500 步 `GO_ELIGIBLE` 标签门槛，但 `stage_label=GO_ELIGIBLE_LABEL_ONLY_NOT_PRODUCTION_GO`，`stage_d_eligible_now=false`，TimesFM 生产仍 `NO-GO`）。
+
+### 根因状态标注
+- `CONFIRMED_BY_STDERR_TRACEBACK`：清理动作被 `_shutdown` 入口处的 `_save_state()` 异常中断；同类结构风险也存在于 `_audit` 写异常（见 §3 故障注入实测）。
+- `ROOT_CAUSE_UNCONFIRMED`：L3 `state/.lock` 的具体长期持锁者身份与持锁原因（是否卡在 fsync）仍未锁定；08:36:18Z `^C` 的发送源未定位（需排查本机脚本/终端工具对共享控制台或进程组发送 Ctrl+C 的行为）。
+
+---
+
+## 2. 源码级风险点清单（v0.7.29 `coord_supervisor.py`）
+
+| 位置 | 现状代码行为 | 风险 |
+| --- | --- | --- |
+| `_shutdown():783-804` | 先改内存 `status=stopping` → `_save_state()`(L785) → 循环 `_stop_child`(L786-790) → `_save_state()`(L802) → `_audit("supervisor_stopped")` → `clear_stop` | L785 或 L802 任何一次 L3 锁超时都会中止后续清理循环；子进程未被清理即退出 |
+| `_stop_child():731-781` | L739 `_audit("component_stopping")` 在 `proc.terminate()`（L748）**之前**且无 try 保护；L780 `_audit("component_stopped")` 也无保护 | audit 磁盘写/fsync OSError 会直接跳过 `terminate()` 并中断后续所有组件清理 |
+| `_stop_child()` 后状态 | L791-796 对所有 enabled 组件无条件写 `row["status"]="stopped"` | 即使子进程顽固杀不死（`poll() is None`），也伪造 `stopped` 状态 |
+| `_termination_target():668-675` | `isinstance(proc, subprocess.Popen)` 为 False 时直接 `identity=True`，不走 `verify_target_identity` | 非标准句柄/包装对象静默获得 `identity_verified=True`（测试已实测绕过身份失败注入）；真实 shim 包装时需注意身份语义 |
+| `_force_kill():418-441` 与 `proc.terminate()` | `Popen` 指向 `.tools/agent-runtime/Scripts/python.exe` 外层进程（实测 `wake` 外层 70756 → 内层真进程 74800，`cockpit` 90964 → 45616） | `proc.terminate()` 杀掉外层后 `proc.wait()` 立即成功，**不进入 `TimeoutExpired` 强杀分支**，若内层子进程不随外层退出就会漏杀成孤儿（需 Job Object 句柄树保证） |
+| `run():842-847` + `stop_requested():326` + `_shutdown():804` | 只要 `stop.json` 存在且 schema 匹配就消费并退出；异常崩溃来不及 `clear_stop` 时 marker 残留 | 陈旧 stop marker 使 2 分钟自愈拉起的新实例启动即自杀（故障注入测试 07 实测复现） |
+| `_prepare_state():516-543` | 直接 `_empty_state` 覆盖内存，`_start` 写 `starting` | 前任未正常 shutdown（无 `supervisor_stopped`）被静默抹掉，下一轮无人知道有未清理遗留 |
+| `write_json_state():752-762`（`state_store.py`） | 在 `with state_lock(...)` **锁内**执行 `_write_with_retry(... write_json_atomic)`（含 fsync）与 `_emit_audit(audit_sink...)` | L3 临界区内包含磁盘原子写与 fsync；若 `audit_sink` 有 I/O 也会拉长持锁时间（仅作观测设计，不改锁粒度/不移 fsync） |
+
+---
+
+## 3. 8 项故障注入验收测试与基线实测结果
+
+新增文件：`tests/test_coord_supervisor_shutdown_resilience.py`（独立分支内，**未修改任何产品源码，未修改或放宽任何既有测试**）。
+
+运行命令（在独立 worktree 根目录）：
+```
+PYTHONPATH=src K:/PythonProjects5/AEP-v0729/.tools/agent-runtime/Scripts/python.exe -m pytest \
+  tests/test_coord_supervisor_shutdown_resilience.py tests/test_coord_supervisor.py -q
+```
+
+基线（`2da61bf`）实测结果：**新 8 项中 6 FAILED、2 PASSED；既有 `test_coord_supervisor.py` 18 项全部 PASSED（合计 6 failed, 20 passed，7.16s）**。
+
+| # | ChatGPT 验收契约 | 测试用例 | 基线实测 | 基线失败表现（缺陷证据） |
+| --- | --- | --- | --- | --- |
+| 1 | Shutdown 时 L3 锁被占用仍能清理 | `test_01_shutdown_cleans_children_when_l3_lock_busy` | **FAIL** | `_shutdown` L785 抛 `LockTimeout` 逃逸，`run()` 未完成正常退出，子进程未被全部清理 |
+| 2 | 状态写失败不阻断清理 | `test_02_state_write_failure_never_blocks_process_cleanup` | **FAIL** | `write_json_state` 持续抛 `LockTimeout` 时，直接调用 `sup._shutdown()` 在 L785 抛出，3 个子进程未清理 |
+| 3 | 审计写失败不扩大权限也不阻断清理 | `test_03_audit_write_failure_neither_skips_stop_nor_expands_kill` | **FAIL** | `_stop_child` L739 `component_stopping` 审计抛 `OSError` 在 `terminate()` 之前逃逸，清理循环中断 |
+| 4 | 身份验证失败不按名/PID 强杀 | `test_04_identity_mismatch_no_pid_tree_kill_and_keeps_denial_reason` | **PASS** | 现有白名单有效：拒绝 `_force_kill`（`taskkill` 树杀），记录 `reason_code=PROCESS_IDENTITY_MISMATCH` |
+| 5 | 清理期间被强杀，下次可识别残留 | `test_05_killed_mid_shutdown_next_start_records_unclean_predecessor` | **FAIL** | 新实例静默覆盖前任 `status=stopping` 状态，无任何前任未干净退出/残留记录证据 |
+| 6 | 部分退出逐一核验不伪造全部停止 | `test_06_partial_exit_verified_individually_no_fake_all_stopped` | **FAIL** | 对 `poll()` 仍存活的顽固组件也写入 `component_stopped` 并把组件状态标为 `stopped` |
+| 7 | 旧 stop marker 存在不自我关闭 | `test_07_stale_stop_marker_does_not_self_shutdown` | **FAIL** | 1 小时前的旧 `stop.json` 被新实例第 1 个循环消费，`_stop_reason == "stop-file"` 自杀 |
+| 8 | 新旧 supervisor 交叠不重复接管/强杀 | `test_08_overlapping_supervisor_no_double_takeover_and_scoped_cleanup` | **PASS** | `SingleInstanceLock` 返回 `EXIT_ALREADY_RUNNING(3)` 不 spawn；清理只作用于 `_procs` 自有句柄 |
+
+测试编写过程中的一个额外教训（写入 §5 设计约束）：最初 `FakeProc` 不继承 `subprocess.Popen`，导致测试 4 进入 `_termination_target` 的 `else: identity=True` 分支，错误地让测试看起来绕过了身份验证。修正 `FakeProc(subprocess.Popen)`（不调父类构造器）后，测试才真实走到 `verify_target_identity` 分支。这印证了 §2 中 `isinstance` 分支绕过身份核验是测试与真实语义的混淆点。
+
+---
+
+## 4. 最小修复设计（P0 / P1 / P2 工作包，本分支评审通过前不改实现）
+
+### WP0 / P0：Shutdown 进程清理与状态写入彻底解耦
+1. **清理顺序倒置 + 每一步异常隔离**：
+   `_shutdown()` 新顺序：
+   - 设置内存 `status="stopping"`、记录停止开始墙钟（不再把“先写 state.json 成功”当作任何后续动作的前置条件）。
+   - **先执行子进程清理循环**：对每个组件 `name` 独立包 `try...except Exception`（仅捕获 `Exception`，`KeyboardInterrupt`/`SystemExit` 的处理按 §4.6 信号协议）逐个执行 `_stop_child`；清理循环结束后再关闭日志句柄 `_close_handle`。
+   - 清理全部完成后，再**尽力写一次**最终 state（`try: self._save_state() except Exception as exc: self._record_state_write_failure(...)`）与审计（`supervisor_stopped` 或 `supervisor_shutdown_incomplete`）；最后 `clear_stop` 与单实例锁释放放在 `run()` 的 `finally` 最内层确保执行（`lock.release()` 已在外层 `finally`，保持不动）。
+2. **“尽力写 state”使用独立短超时，不改全局 30s**：
+   - `_save_state` 增加关键字参数 `timeout: float | None = None`（仅 `_save_state` 内部透传给 `state_store.write_json_state(..., timeout=...)`，不传时行为与现在完全一致，主循环默认仍走原默认 30s）。
+   - 仅在 `_shutdown` 的“非阻断尽力写”调用点传入有界短超时（建议 `shutdown_state_write_timeout=2.0s`，作为 `Supervisor.__init__` 可选参数默认值，不改锁本身常量）；超时失败只记独立诊断与 stderr，不影响已完成的清理结果。
+3. **安全审计包装器 `_safe_audit`**：
+   - 所有 shutdown/停止路径的 `self._audit` 包在 `_safe_audit(event, **fields)` 内：失败（`OSError` 等）写入 `sys.stderr` 单行摘要和独立诊断追加文件（见 WP1 的无锁追加器），**绝不抛出中断进程清理**。
+4. **逐一核验退出、绝不伪造全部停止**：
+   - `_stop_child` 结束后以 `proc.poll() is not None`（对真实 `Popen`）作为唯一“已退出”判据（FakeProc 同样按 `poll()` 判据）。
+   - 已确认退出：写 `component_stopped`（含 `exit_code`、`termination`、`verified_exited=True`），组件状态 `stopped`。
+   - 未确认退出：写 `component_stop_unverified`（含 `deny_reason`、`poll_result`），组件状态 `exit_unverified`（新状态值需同步评估 cockpit/消费方兼容性——若状态值受守线约束则保留字符串白名单：使用既有 `status` 允许值集合并另设布尔 `exit_verified: false`，见 §6 待裁决项 Q5）。
+   - 只要任一组件 `exit_verified` 为 False，就不写 `status="stopped"` 成功态；写 `supervisor.status="stopped"` 但附带 `cleanup_incomplete: true` 或直接 `supervisor_stopped` 携带 `cleanup_incomplete: true` 且 `run()` 返回非 0（建议返回退出码 `4 = EXIT_SHUTDOWN_INCOMPLETE`）。绝不静默伪造成功。
+5. **进程句柄树与 shim 双层（Job Object 方案，Windows）**：
+   - `_start_component` 在 Windows 下为本实例新建组件创建专用 Job Object，设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，并用 `AssignProcessToJobObject` 绑定**自己刚 `Popen` 返回的子进程句柄**（`proc._handle` / `HANDLE(proc.pid)` 打开仅限 PROCESS_SET_QUOTA|PROCESS_TERMINATE，优先直接用 Popen 持有句柄句柄值）。
+   - 清理时：`proc.terminate()` 后若超过 `grace_seconds` 未退出，或需要确保整棵 shim 树退出时，**关闭本实例持有的 Job 句柄**（句柄操作，不做 PID 查找，不读 state.json，天然限定本实例创建的进程树）。
+   - 若 Job 创建/分配失败（例如外层进程已退出导致分配失败），退回现有 `_force_kill` 路径，且严格保留 `authorize_termination(force=True)` 白名单闸门（`identity_verified=True` + `grace_elapsed=True` + `handle_source` 白名单 + `execution_id` 匹配）。
+   - 该方案只作用于 `_start_component` 为本实例创建的进程句柄及其所属 Job，**绝不扫描全表按名字杀进程、绝不根据旧 state.json 里的 PID 去杀前任残留进程**。
+6. **陈旧 stop marker 与前任未干净退出**：
+   - **陈旧 stop marker**（修复测试 07）：
+     - `request_stop` 保留现有 schema 兼容字段（不改 STOP_SCHEMA 名称以防旧客户端拒绝），新增可选字段 `created_at_epoch` 与可选 `target_execution_id`。
+     - 新实例启动时：记录 `self._started_epoch_wall = time.time()`（与 `self._clock()` 对齐）。主循环检测到 marker 时，若 `target_execution_id` 存在且不等于 `self._execution_id` → 视为非本实例请求，忽略并记审计；若无 `target_execution_id`，解析 marker `at` 时间戳，**早于本实例启动时间** → 视为陈旧 marker：将其**原子重命名**（`os.replace`，不删除、不丢字节）到 `coordination/supervisor/stale_stop_archive/stop.<utc>.json` 并写审计 `stale_stop_marker_archived`，继续正常运行（不自杀）。若 marker 时间不可解析，保守忽略本次并记 `UNKNOWN` 不直接自杀（需裁决 Q4）。
+     - 崩溃退出前即使没跑到 `clear_stop`（`_shutdown` 中途被杀），因为 marker 已被改名归档或下次启动时被时间判陈旧，也不会形成“每 2 分钟拉起自杀一次”的死循环。
+   - **前任未干净退出识别**（修复测试 05）：
+     - `_prepare_state()` 覆盖前先调用只读 `read_state(self.root)` 读取旧快照：若旧 `supervisor.pid` 非空且 `status in ("running","starting","stopping","backoff")`（或旧 `updated_at` 无对应 `supervisor_stopped` 审计事件）→ 在初始化后立即写审计 `prior_unclean_shutdown_detected`（含旧 pid、旧 execution_id、旧 status、旧 `updated_at`、前任声称 `running` 的组件 pid 清单），并在新 state `supervisor.prior_instance` 中记录该摘要。
+     - 这仅是**识别与入账**，不授予对前任残留 PID 的任何强杀权限；如需后续接管清理，另行走授权白名单流程。
+
+### WP1 / P1：锁竞争诊断（不改 30s 超时、不改锁粒度）
+1. **诊断写盘绝不重入 L3 锁**：
+   - 独立追加器 `_append_lock_diagnostic(payload)`：只写 `coordination/supervisor/lock_contention_diagnostics.jsonl`（独立新文件，**不碰 `audit.jsonl`、不碰 `state/.lock`、不写 `state.json`**），使用普通 `open("a", encoding="utf-8")` 追加 + `flush()`（不额外 fsync 以防在 I/O 卡顿现场再次卡死；记录字段 `fsync_skipped: true`）。
+2. **记录点与字段**：
+   - 在 `_save_state` 捕获到 `LockTimeout` 时（抛出前或捕获后）记录一条诊断：`domain="state"`、`lock_path`、`acquire_started_at_utc` / `timeout_seconds` / `elapsed_wait_seconds`（由 monotonic 计算或至少记录等待预算）、`pid`、`thread_id`、`thread_name`、`caller`（调用栈最内 3 帧 `file:line:func`）、`exit_path`（枚举：`main_loop_save` / `shutdown_pre_stop_best_effort` / `shutdown_post_stop_best_effort` / `startup_save` / `wake_watch_save_state`）。
+   - **进程内持有者快照**：只读读取 `federation.locking._HELD`（在 `_REGISTRY` 上用非阻塞 `acquire(blocking=False)` 拿锁保护字典遍历，拿不到就直接标记 `registry_busy=True` 立即返回，绝不阻塞在 `_REGISTRY` 上造成二次等待）→ 输出 `in_process_holder_thread_id`、`in_process_holder_depth`、`in_process_acquiring`，回答“是不是本进程内另一个线程持锁超过 30s”。
+   - **跨进程持锁者候选（只读辅助，不在故障现场强依赖）**：可选通过 Windows Restart Manager（`RmStartSession`/`RmRegisterResources`/`RmGetList`）查询当前打开 `.lock` 文件句柄的进程 PID 列表（设总预算 ≤300ms，超时或失败写 `cross_process_holders: "UNKNOWN"`，绝不因查持锁者而阻塞清理）。
+   - 同样应用于 `wake_daemon.save_state` 的 LockTimeout（Google 最小修复第②点）：在独立分支后续阶段对 `wake_daemon.py` 另列变更说明；wake 遇 LockTimeout **跳过本轮游标保存**而不是 `exit 1`（保持 `inbox_gate` 等语义不变，下一轮重读游标或从 state 恢复——需确保跳过游标保存不会导致信箱重复 ACK 或重复派发：由于游标未写成功而内存已推进，若跳过写盘后继续使用内存游标继续派发，会导致**实际已派发但未持久化游标**，重启后重放派发；正确做法应是**跳过本轮后续派发动作或将本轮标为未完成并重试**，不能简单“吞掉 LockTimeout 当成功”。详见 §6 待裁决 Q3——这是与 Google 建议交互的重要实现细节）。
+
+### WP2 / P2：L3 临界区观测（先测量，不改粒度/不移 fsync）
+- 设计在 `state_store.state_lock` 内可选挂接只读计时（默认关闭，通过环境变量 `AEP_L3_HOLD_TIMING=1` 开启）：记录每次持锁 `acquire_wait_ms`、`hold_ms`（临界区总耗时）、`caller_domain`、`path` 到独立的环形缓冲/周期性聚合统计文件（绝不每写一次就在锁内再写一次别的锁）。
+- 目的：用数据验证“持锁者在锁内卡在 fsync/audit I/O”的假设，以及锁等待超时（30s）与外部 fsync 55.5s 尖峰的相关性，而不预先改锁粒度。
+
+---
+
+## 5. 与两位 AI 第 3 轮裁决的对照
+
+| 裁决来源 | 要求 | 本设计映射 |
+| --- | --- | --- |
+| Google R3（冻结 v0.7.29 + v0.7.30 P0 最小三点） | `_shutdown` 先清理再尽力写状态；wake 遇 LockTimeout 处理并降低空闲刷盘；7302 时间戳解析 | WP0 覆盖第①点；wake 游标“安全跳过”语义见 WP1.2 与 Q3（防重放）；主循环 `_save_state` 频率调整（如空闲期合并写）可在后续单独提案，不改锁粒度；7302 属采样器独立修复不在本分支混入 |
+| ChatGPT R3（独立分支、不改 v0.7.29/不合并） | WP0 shutdown 解耦、WP1 锁诊断、WP2 L3 观测 + 8 项测试 | 本文件与 `test_coord_supervisor_shutdown_resilience.py` 完整对齐 |
+
+---
+
+## 6. 提交两位 AI 评审的裁决问题（第 4 轮同步）
+
+- **Q1**：当 `verify_target_identity` 明确返回 `False`（身份不匹配，存在 PID 复用嫌疑）时，现有代码在 `authorize_termination(force=True)` 拒绝后仍会 fallback 到句柄 `proc.kill()`。本设计建议：`identity is False` 时**连 `proc.kill()` 也不执行**，仅记录 `identity_mismatch_no_kill`（句柄虽未按 PID 查找，但指向对象身份已证伪）。是否认可收紧？
+- **Q2**：Windows shim 双层（外层 `Scripts\python.exe` + 内层真子进程）清理采用“本实例创建句柄绑定的 Job Object（`KILL_ON_JOB_CLOSE`）+ 白名单失败兜底原路径”是否认可？
+- **Q3**：Google 建议“wake 游标保存遇 LockTimeout 捕获跳过本轮”。为避免“内存游标推进但磁盘未保存导致后续信箱重放/重复派发”，独立分支建议改为“捕获 LockTimeout 后**将本轮游标标记为未持久化并放弃基于新游标的后续动作/保持旧游标重试下一轮**，绝不 `exit 1`”。请确认语义口径（跳过的究竟是‘写盘失败’还是‘本轮处理事务’）。
+- **Q4**：陈旧 stop marker（无 `target_execution_id` 且 `at < 本实例启动时间`）采用**重命名归档到 `stale_stop_archive/`（不删除）+ 写审计 + 继续运行**是否认可？marker 时间不可解析时按保守忽略处理是否合适？
+- **Q5**：`component` 状态字段若存在外部守线枚举（例如只认 `running/stopped/backoff/pending/disabled`），“未确认退出”是否采用 `status` 保持既有枚举之一 + 显式布尔 `exit_verified: false`（并由 `cleanup_incomplete` 汇总），以免触发状态机拒绝？（本分支实现前先跑守线检索 `COMPONENT_STATUS` 或状态枚举断言。）
+- **Q6**：WP1.2 中 wake 组件的 LockTimeout 捕获与诊断，以及 Google 提到的“supervisor 空闲期降低 `state.json` 刷盘频率”是否纳入本独立分支的下一批 commit，还是继续保持本分支只做 supervisor shutdown 单一职责？
