@@ -323,3 +323,29 @@ def test_core_zero_valid_points_is_not_eligible_even_with_22_other_healthy_serie
     assert comparison["best_baseline"] is None
     assert all(not row["evaluated"] and row["reason"] == ts.NOT_ELIGIBLE
                for row in comparison["baselines"].values())
+
+
+def test_present_but_blank_primary_key_fails_closed_without_fallback(tmp_path):
+    """R11 P1-B: blank/null completed_at is present-but-invalid, never absent."""
+    import json
+    from datetime import timedelta
+
+    root = tmp_path / "coordination"
+    for bad, expected_flag in (("", "EMPTY_TIMESTAMP"), ("   ", "EMPTY_TIMESTAMP"),
+                               (None, "NULL_TIMESTAMP")):
+        payload = {
+            "schema": ts.CORE_HOST_HEARTBEAT_SCHEMA_V2,
+            "completed_at": bad,
+            "started_at": _iso(MOMENT - timedelta(seconds=5)),
+            "status": "CYCLE_COMPLETED",
+            "pid": 3460,
+        }
+        (root / "runtime").mkdir(parents=True, exist_ok=True)
+        (root / "runtime" / "aep-core-host.heartbeat.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        row = _core_sample(_sample(root))
+        assert row["is_observed"] is False and row["value"] is None
+        assert {"PRIMARY_TIMESTAMP_INVALID", expected_flag}.issubset(set(row["quality_flags"]))
+        assert row["timestamp_source"] == "completed_at"
+        assert "START_TIME_FALLBACK" not in row["quality_flags"]

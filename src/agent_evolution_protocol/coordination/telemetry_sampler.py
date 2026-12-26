@@ -142,9 +142,16 @@ def resolve_heartbeat_timestamp(data: Mapping[str, Any]) -> dict[str, Any]:
     chosen: datetime | None = None
     source_key = ""
     for key in candidates:
-        raw = data.get(key)
-        if raw is None or (isinstance(raw, str) and not raw.strip()):
+        # R11 P1-B: distinguish *absent* from *present-but-invalid*.  A blank,
+        # whitespace-only or null primary key is a broken claim, never a reason
+        # to silently fall through to a different semantic key (e.g. started_at).
+        if key not in data:
             continue
+        raw = data[key]
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            flags.extend([("NULL_TIMESTAMP" if raw is None else "EMPTY_TIMESTAMP"),
+                          "PRIMARY_TIMESTAMP_INVALID"])
+            return {"ts": None, "source_key": key, "schema": schema, "flags": flags}
         stamp, reason = parse_ts_explicit(raw)
         if reason:
             flags.extend([reason, "PRIMARY_TIMESTAMP_INVALID"])
