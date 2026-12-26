@@ -155,15 +155,17 @@ class GraphFixture(unittest.TestCase):
         }
 
     def graph(self, *, argus_ok: bool = True, job_known: bool = True, **kwargs):
-        # Leases must be live relative to the snapshot's `now`.
-        now = kwargs.get("now", datetime.now(timezone.utc))
+        # Leases must be live at snapshot `now` AND claimed before process starts
+        # (R11 P1-A created_at monotonicity check against synthetic BASE starts).
+        now = kwargs.setdefault("now", BASE + timedelta(seconds=120))
+        claim_at = now - timedelta(seconds=130)  # BASE - 10s
         process_census.write_lease(self.root, agent="aep", task="resident",
-                                   nonce="live1", now=now)
+                                   nonce="live1", now=claim_at)
         process_census.write_lease(self.root, agent="aep", task="agentd",
-                                   nonce="live2", now=now)
+                                   nonce="live2", now=claim_at)
         process_census.write_lease(self.root, agent="aep", task="worker",
                                    nonce="expired1", ttl_seconds=1,
-                                   now=now - timedelta(seconds=10))
+                                   now=claim_at)
         return apg.build_snapshot(self.root, providers=self.providers(
             argus_ok=argus_ok, job_known=job_known), **kwargs)
 
@@ -213,7 +215,39 @@ class GraphStructureTests(GraphFixture):
             graph = apg.build_snapshot(empty, providers=providers)
             nodes = self.nodes(graph)
             self.assertEqual(nodes[400]["verdict"], process_census.ATTRIBUTED_NO_LEASE)
-            self.assertEqual(nodes[400]["evidence"], apg.EVIDENCE_ARGV_LEASE)
+            # R11 P1-A: an argv stamp without a live, bound lease is NOT lease evidence.
+            self.assertEqual(nodes[400]["evidence"], apg.EVIDENCE_NONE)
+            self.assertEqual(nodes[400]["provenance"]["unverified_reason"], "lease_not_live")
+
+    def test_argv_stamp_binding_rejects_forged_or_mismatched_lease(self):
+        """R11 P1-A: stamp alone never grants EVIDENCE_ARGV_LEASE."""
+        import json
+        for mutate, expected_reason in (
+            (lambda p: p.update({"agent": "evil"}), "lease_agent_mismatch"),
+            (lambda p: p.update({"nonce": "other"}), "lease_nonce_mismatch"),
+            (lambda p: p.update({"token": "--aep-owner=forged"}), "lease_token_mismatch"),
+            (lambda p: p.update({"pid": 999999}), "lease_pid_mismatch"),
+            (lambda p: p.update({"created_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()}),
+             "process_born_before_lease"),
+        ):
+            now = datetime.now(timezone.utc)
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                process_census.write_lease(root, agent="aep", task="resident",
+                                           nonce="live1", pid=200, now=now)
+                lease_file = root / process_census.LEASE_DIR / "live1.lease"
+                payload = json.loads(lease_file.read_text(encoding="utf-8"))
+                mutate(payload)
+                lease_file.write_text(json.dumps(payload), encoding="utf-8")
+                providers = self.providers()
+                providers["processes"] = lambda: [entry(200, 1)]
+                providers["command_line"] = lambda pid: "python.exe --aep-owner=aep:resident:live1"
+                providers["started_at"] = lambda pid: now
+                graph = apg.build_snapshot(root, providers=providers, now=now)
+                nodes = self.nodes(graph)
+                self.assertEqual(nodes[200]["evidence"], apg.EVIDENCE_NONE, expected_reason)
+                self.assertEqual(nodes[200]["provenance"]["unverified_reason"], expected_reason)
+                self.assertNotEqual(nodes[200]["verdict"], process_census.KEEP)
 
     def test_ledger_exact_match_and_stale_identity(self):
         nodes = self.nodes(self.graph())
@@ -384,7 +418,7 @@ class GovernanceAdvisoryAndCliTests(GraphFixture):
 
     def test_cli_coord_agent_processes_json_tree_and_utilization(self):
         process_census.write_lease(self.root, agent="aep", task="resident",
-                                   nonce="live1", now=datetime.now(timezone.utc))
+                                   nonce="live1", now=BASE - timedelta(seconds=10))
         with mock.patch.object(apg, "process_census", apg.process_census), \
                 mock.patch.object(cli, "coord_root", lambda args: self.root), \
                 mock.patch.object(apg.process_census, "processes", lambda: list(self.listing)), \

@@ -523,6 +523,69 @@ def build_snapshot(
         set(job_members) if job_members is not None else None)
 
     # Ownership evidence, strongest first; parent chain propagates along edges.
+    def _read_lease_payload(nonce: str) -> dict | None:
+        """Read the specific lease file for *nonce* (R11 P1-A).
+
+        The nonce comes from an untrusted process command line, so only the
+        strict charset emitted by ``process_census.stamp()`` is ever joined to
+        a path.  ``read_lease()`` intentionally returns only state/owner, so the
+        full payload is needed to prove agent/task/nonce/token/pid/created_at
+        binding before an argv stamp may be treated as lease evidence.
+        """
+        import re
+        if not isinstance(nonce, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", nonce):
+            return None
+        path = (root / process_census.LEASE_DIR) / f"{nonce}.lease"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _stamp_lease_binding(node: dict) -> tuple[bool, str]:
+        """Prove an argv stamp is bound to a live, unforgeable lease (R11 P1-A)."""
+        stamp, lease = node["stamp"], node["lease"]
+        if not isinstance(stamp, dict) or not isinstance(lease, dict):
+            return False, "missing_stamp_or_lease"
+        if lease.get("state") != "LIVE":
+            return False, "lease_not_live"
+        nonce = str(stamp.get("nonce") or "")
+        payload = _read_lease_payload(nonce)
+        if not isinstance(payload, dict):
+            return False, "lease_payload_unreadable"
+        for field in ("agent", "task", "nonce"):
+            if str(payload.get(field) or "") != str(stamp.get(field) or ""):
+                return False, f"lease_{field}_mismatch"
+        expected_owner = f"{stamp.get('agent')}:{stamp.get('task')}:{nonce}"
+        if payload.get("owner") != expected_owner:
+            return False, "lease_owner_mismatch"
+        try:
+            expected_token = process_census.stamp(
+                str(stamp.get("agent") or ""),
+                task=str(stamp.get("task") or ""),
+                nonce=nonce,
+            )
+        except (TypeError, ValueError):
+            return False, "stamp_token_invalid"
+        if payload.get("token") != expected_token:
+            return False, "lease_token_mismatch"
+        lease_pid = payload.get("pid")
+        if lease_pid is not None and lease_pid != node["pid"]:
+            return False, "lease_pid_mismatch"
+        created = _parse_iso_or_none(payload.get("created_at"))
+        started = node["aep_started"]
+        if created is not None and started is not None \
+                and (started - created).total_seconds() < -DRIFT_TOLERANCE_SECONDS:
+            return False, "process_born_before_lease"
+        for entry in ledger_by_pid.get(node["pid"], []):
+            entry_nonce = entry.get("nonce")
+            execution_id = str(entry.get("execution_id") or "")
+            if entry_nonce and str(entry_nonce) != nonce:
+                return False, "ledger_nonce_mismatch"
+            if execution_id and nonce and nonce not in execution_id and not entry_nonce:
+                return False, "ledger_execution_id_mismatch"
+        return True, ""
+
     def _direct_evidence(node: dict) -> tuple[str, dict | None, dict]:
         stamp = node["stamp"]
         lease = node["lease"]
@@ -537,10 +600,19 @@ def build_snapshot(
                 provenance["argv_stamp"] = stamp
             return EVIDENCE_JOB, owner, provenance
         if stamp is not None:
-            owner = dict(stamp)
-            provenance = {"source": "argv_stamp", "command_line_read": True,
-                          "lease": lease}
-            return EVIDENCE_ARGV_LEASE, owner, provenance
+            bound, reason = _stamp_lease_binding(node)
+            if bound:
+                owner = dict(stamp)
+                provenance = {"source": "argv_stamp_bound_to_live_lease",
+                              "command_line_read": True, "lease": lease,
+                              "lease_binding": "agent/task/nonce/token/pid/created_at/ledger"}
+                return EVIDENCE_ARGV_LEASE, owner, provenance
+            # An unverified argv stamp is NEVER lease ownership evidence; keep
+            # process_census's ATTRIBUTED_NO_LEASE/REAP_CANDIDATE semantics.
+            return EVIDENCE_NONE, None, {
+                "source": "argv_stamp_unverified", "unverified_reason": reason,
+                "argv_stamp": stamp, "lease": lease,
+            }
         matches = ledger_by_pid.get(node["pid"], [])
         for entry in matches:
             claimed = _parse_iso_or_none(entry.get("started_at"))
@@ -626,8 +698,18 @@ def build_snapshot(
             if coarse_ledger and node["confidence"] == "high":
                 node["confidence"] = "medium"
         else:
+            effective_lease = node["lease"]
+            if (node["stamp"] is not None
+                    and (node["lease"] or {}).get("state") == "LIVE"
+                    and node["provenance"].get("unverified_reason")):
+                # A tampered/unbound lease payload reported as LIVE must not be
+                # trusted for verdict purposes; keep raw lease in provenance.
+                # EXPIRED/NO_STORE keep process_census's REAP_CANDIDATE /
+                # ATTRIBUTED_NO_LEASE semantics instead.
+                effective_lease = {"store": bool((node["lease"] or {}).get("store")),
+                                   "state": "UNREADABLE"}
             judged = process_census._verdict(
-                {"pid": node["pid"], "exe": node["exe"]}, None, node["lease"],
+                {"pid": node["pid"], "exe": node["exe"]}, node["stamp"], effective_lease,
                 roots=roots.get(node["exe"].lower(), 1))
             node["verdict"] = judged["verdict"]
             if judged["verdict"] == process_census.REDUNDANT_SUSPECT:
