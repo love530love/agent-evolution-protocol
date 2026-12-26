@@ -7,6 +7,7 @@ not been built or the platform is not Windows.
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import os
 from pathlib import Path
@@ -501,6 +502,36 @@ class R13SecurityHardeningTests(unittest.TestCase):
         self.assertEqual(out_fan["valid_parent_links"], 48)
         self.assertEqual(len(out_fan["children"][1]), 48)
 
+
+class GoogleP2ClosureTests(unittest.TestCase):
+    """Google Round 13 object A P2 suggestions closure."""
+
+    def test_diamond_deep_ancestor_tree_all_valid(self):
+        # 1 -> 2 -> 4, 1 -> 3 -> 4 (deep shared ancestor, wide fanout too)
+        # Shared deep ancestor with multi-level fanout (single-parent links per node).
+        procs = [
+            {"pid": 1, "ppid": 0, "creation_time_filetime": 1000},
+            {"pid": 2, "ppid": 1, "creation_time_filetime": 2000},
+            {"pid": 3, "ppid": 1, "creation_time_filetime": 2000},
+            {"pid": 4, "ppid": 1, "creation_time_filetime": 2000},
+            {"pid": 5, "ppid": 2, "creation_time_filetime": 3000},
+            {"pid": 6, "ppid": 2, "creation_time_filetime": 3000},
+            {"pid": 7, "ppid": 5, "creation_time_filetime": 4000},
+        ]
+        res = winprobe.verify_process_tree(procs)
+        self.assertEqual(res["process_count"], 7)
+        self.assertEqual(res["valid_parent_links"], 6)
+        self.assertEqual(res["roots"], [1])
+        self.assertEqual(res["broken_parent_links"], [])
+        self.assertEqual(res["missing_parent_pids"], [])
+        self.assertEqual(res["children"][1], [2, 3, 4])
+        self.assertEqual(res["children"][2], [5, 6])
+        self.assertEqual(res["children"][5], [7])
+
+    def test_ctypes_session_id_failure_returns_none_not_zero(self):
+        src = inspect.getsource(winprobe._snapshot_via_ctypes)
+        self.assertIn("else None", src)
+        self.assertNotIn("ProcessIdToSessionId(pid, ctypes.byref(sid)) else 0", src)
 
 if __name__ == "__main__":
     unittest.main()

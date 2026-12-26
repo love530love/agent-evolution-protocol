@@ -364,6 +364,8 @@ def _snapshot_via_ctypes() -> dict:
         ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
         while ok:
             pids.append((int(entry.th32ProcessID), int(entry.th32ParentProcessID)))
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
             ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
     finally:
         kernel32.CloseHandle(snap)
@@ -371,7 +373,7 @@ def _snapshot_via_ctypes() -> dict:
     procs: list[dict] = []
     for pid, ppid in pids:
         sid = wintypes.DWORD(0)
-        session_id = int(sid.value) if kernel32.ProcessIdToSessionId(pid, ctypes.byref(sid)) else 0
+        session_id = int(sid.value) if kernel32.ProcessIdToSessionId(pid, ctypes.byref(sid)) else None
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
             reason = _classify_win32_error(ctypes.get_last_error())
