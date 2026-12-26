@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.7.30 — Supervisor Resilience, Process Governance, Advisory Shadow & Read-only Rust Sidecar
+
+Six branches integrated on `origin/main` (`25758da`). Every branch received dual-AI
+independent review (ChatGPT + Google AI Mode, fresh background sessions, no cross-AI
+stance sharing). P0-A (`1c3fb88`) and P0-B (`4ad748b`) closed all Round 13 P0/P1 findings
+and reached **unanimous dual-AI APPROVE (P0=0, P1=0, MERGE_TO_MAIN: APPROVED)** in Round 14
+closure review (evidence archived in `longrun_issues` outside release tag).
+
+Unchanged production red lines: model output is never ACK, quota proof, task success or
+`safety_gate` passage; production auto-dispatch stays OFF; Stage D, TimesFM production
+use and IRAC calibration remain NO-GO; port `52741` is `EXTERNAL_OWNED_DO_NOT_TOUCH`.
+
+- **Supervisor shutdown decoupling & WP1 lock diagnostics (WP0/WP1, `3bf5dce`, DEFECT-AEP-7303/7304)**:
+  decouple shutdown from L3 state writes; injective execution-scoped stop paths; explicit
+  verified `TerminateJobObject` (kill-on-close flag removed); cross-process `stop.lock`
+  for legacy markers; hardened Job lifecycle/release and tristate identity verification.
+- **WP2 exit-3 singleton lock & console isolation (`ec2efe4`)**: singleton lock semantics,
+  interpreter PID evidence, and console isolation flags for supervisor black-window avoidance.
+- **DEFECT-AEP-7302 heartbeat timestamp contract (`e1c9930`)**: fix upstream timestamp
+  contract on core-host heartbeats and fail closed on present-but-blank primary key.
+- **Argus read-only process governance fusion (R12, `b8fb8f6`)**: read-only Argus MCP
+  bridge and agent process graph; bound argv lease evidence to advisory scope with
+  mandatory identity fields (`b8fb8f6` R12 trust boundary). Skill manifest regenerated.
+- **P0-A read-only Rust `aep-winprobe` sidecar + Python adapter (`1c3fb88`)**:
+  - Zero third-party crates, static MSVC build (`native/aep-winprobe`, excluded from core
+    wheel); short-lived read-only child process (`PROCESS_QUERY_LIMITED_INFORMATION`),
+    zero residency, automatic ctypes fallback on failure. Never packaged in core wheel.
+  - Mandatory SHA-256 verification before execution (`sha256_required` / `sha256_mismatch`),
+    no `PATH` search, explicit empty/missing `binary` never falls back to another binary.
+  - Rust & Python `UNICODE_STRING` bounds helper (rejects offset `<16`, odd length,
+    unaligned, `length > max_length`, `>65536`, `checked_add` overflow/out-of-bounds).
+  - `verify_process_tree` O(n) iterative three-color cycle-safe verification.
+  - Note on release asset: `aep-winprobe.exe` attached to GitHub Release is built locally
+    with MSVC/rustup (`--locked`) and is **not Authenticode code-signed** (host has no code
+    signing certificate); `SHA256SUMS` and mandatory runtime `AEP_WINPROBE_SHA256` check
+    provide the integrity anchor. Operators must explicitly supply path + SHA-256.
+- **P0-B advisory shadow replay, span extraction & endpoint policy (`4ad748b`)**:
+  - `endpoint_policy.py`: loopback-only default, port `52741` hard-denied (override-proof),
+    userinfo rejected, pure stdlib `ipaddress` IPv6 validation (Zone IDs `%` rejected,
+    IPv4-mapped loopback recognized, canonical compressed form). Zero network imports
+    (AST guard test unchanged).
+  - `no_redirect_http.py`: dedicated LM Studio transport refusing all HTTP 3xx redirects
+    (`RedirectRefusedError` on first 3xx, zero second-hop connection verified against
+    real loopback redirector+sink servers for 301/302/303/307/308 to public, private and
+    `127.0.0.1:52741` targets), environment proxies disabled, response <=4 MiB JSON object.
+  - `advisory_shadow.py`: offline-first replay (`--live-lms` explicit opt-in); shared CLI
+    `--timeout-seconds` / `--ttl-seconds` aligned with HTTP transport timeout and post-hoc
+    batch latency budget (`timeout_semantics="post_hoc_latency_budget_not_hard_cancellation"`);
+    `EphemeralModelSession` `--gpu off --ttl` with exact `--identifier` unload (never `--all`).
+  - `span_extractor.py`: verbatim quote evidence; semantic token/compact blacklist for
+    ACK/authorization/completion/alive/quota/safety-gate fields in both `field_specs` and
+    model output; int64 bounds and digit-length limits; regex pattern length (<=256) +
+    nested-quantifier guard and matched-text length (<=2000) limits. Output remains
+    `advisory_only=True`, `action="report"`.
+- **Non-blocking P2 follow-ups (explicitly deferred by dual-AI reviewers, not merged here)**:
+  valid-return-length refinement for `NtQueryInformationProcess` ReturnLength; hash-to-exec
+  TOCTOU hardening; bounded stdout read on sidecar; heuristic semantic blacklist regression
+  expansion; regex overlapping-alternation subset tightening.
+
 ## 0.7.29 — Read-only Telemetry Sampling & TimesFM 2.5 Advisory
 
 Conditional GO from Google AI Mode and ChatGPT (2026-12-24): first accumulate real,
