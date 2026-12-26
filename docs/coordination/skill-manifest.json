@@ -7146,6 +7146,17 @@
           "help": "with stop: optional reason stored in the stop marker",
           "kind": "option",
           "required": false
+        },
+        {
+          "default": false,
+          "dest": "detached_process",
+          "flags": [
+            "--detached-process"
+          ],
+          "help": "opt-in DETACHED_PROCESS for children (blocks same-console broadcast, loses console semantics; default CREATE_NEW_PROCESS_GROUP)",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
         }
       ],
       "documented": true,
@@ -9981,7 +9992,7 @@
     }
   ],
   "count": 148,
-  "digest": "sha256:1bae80254026d52cd1c90face78c39721b30f1b2fab759276911f43e6af0e9ce",
+  "digest": "sha256:cb907e6e838e64c1ca7febc7feaa36b43b71e831e3fea71a52aceba9c231dd82",
   "documented": 112,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
