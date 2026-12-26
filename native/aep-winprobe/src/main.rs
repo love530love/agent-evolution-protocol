@@ -146,6 +146,36 @@ fn query_image_path(h: HANDLE) -> (Option<String>, &'static str) {
     (None, classify_open_error(err))
 }
 
+/// Validate a returned UNICODE_STRING against our owned buffer layout.
+///
+/// Returns the byte offset of the string data within `buf` on success, or a
+/// stable error status on failure. The string data must never overlap the
+/// 16-byte UNICODE_STRING header at bytes [0, 16) of our buffer, must be
+/// UTF-16 aligned, and must fit completely inside the allocated buffer.
+fn cmd_string_offset(buf_len: usize, length: usize, max_length: usize, ptr_addr: usize, base: usize) -> Result<usize, &'static str> {
+    if length == 0 {
+        return Err("empty");
+    }
+    if length > max_length || length % 2 != 0 || length > 65_536 {
+        return Err("invalid_string");
+    }
+    if ptr_addr == 0 || ptr_addr < base {
+        return Err("invalid_string");
+    }
+    let offset = ptr_addr - base;
+    if offset < 16 || offset % 2 != 0 {
+        return Err("invalid_string");
+    }
+    let end = match offset.checked_add(length) {
+        Some(e) => e,
+        None => return Err("invalid_string"),
+    };
+    if offset >= buf_len || end > buf_len {
+        return Err("invalid_string");
+    }
+    Ok(offset)
+}
+
 /// Query ProcessCommandLineInformation (class 60) with strict bounds checks.
 ///
 /// Unlike naive ctypes readers, we NEVER dereference a pointer outside the
@@ -197,26 +227,13 @@ fn query_command_line(h: HANDLE) -> (Option<String>, &'static str, Option<u32>) 
         ptr_bytes.copy_from_slice(&buf[8..16]);
         let ptr_addr = usize::from_le_bytes(ptr_bytes);
 
-        if length == 0 {
-            return (None, "empty", None);
-        }
-        // Max Unicode_STRING byte length is u16::MAX; Windows command lines <= 32767 UTF-16 units.
-        if length > max_length || length % 2 != 0 || length > 65_536 {
-            return (None, "invalid_string", None);
-        }
         let base = buf.as_ptr() as usize;
-        if ptr_addr == 0 || ptr_addr < base || (ptr_addr - base) % 2 != 0 {
-            return (None, "invalid_string", None);
-        }
-        let offset = ptr_addr - base;
-        let end = match offset.checked_add(length) {
-            Some(e) => e,
-            None => return (None, "invalid_string", None),
+        let offset = match cmd_string_offset(buf.len(), length, max_length, ptr_addr, base) {
+            Ok(off) => off,
+            Err("empty") => return (None, "empty", None),
+            Err(reason) => return (None, reason, None),
         };
-        if offset >= buf.len() || end > buf.len() {
-            // Refuse to chase a pointer outside our owned buffer.
-            return (None, "invalid_string", None);
-        }
+        let end = offset + length;
         let mut units = Vec::with_capacity(length / 2);
         for pair in buf[offset..end].chunks_exact(2) {
             units.push(u16::from_le_bytes([pair[0], pair[1]]));
@@ -658,6 +675,25 @@ mod tests {
         // 1900 was NOT a leap year: 1900-01-01 is day -25567.
         assert_eq!(civil_from_days(-25567), (1900, 1, 1));
         assert_eq!(civil_from_days(-25567 + 59), (1900, 3, 1));
+    }
+
+    #[test]
+    fn cmd_string_bounds_reject_header_pointer_and_overflow_and_odd_lengths() {
+        let base = 0x1000;
+        // Valid string at offset 16, length 4 bytes.
+        assert_eq!(cmd_string_offset(256, 4, 4, base + 16, base), Ok(16));
+        // Pointer into the 16-byte UNICODE_STRING header must be refused.
+        assert_eq!(cmd_string_offset(256, 4, 4, base, base), Err("invalid_string"));
+        assert_eq!(cmd_string_offset(256, 4, 4, base + 14, base), Err("invalid_string"));
+        // Odd byte length, length > max_length, and out-of-buffer end must fail.
+        assert_eq!(cmd_string_offset(256, 3, 4, base + 16, base), Err("invalid_string"));
+        assert_eq!(cmd_string_offset(256, 4, 2, base + 16, base), Err("invalid_string"));
+        assert_eq!(cmd_string_offset(256, 4, 4, base + 254, base), Err("invalid_string"));
+        assert_eq!(cmd_string_offset(256, 4, 4, base - 16, base), Err("invalid_string"));
+        // usize overflow in offset + length must not panic.
+        assert_eq!(cmd_string_offset(usize::MAX, 64, 64, usize::MAX - 8, 0), Err("invalid_string"));
+        // Zero length is reported distinctly as empty.
+        assert_eq!(cmd_string_offset(256, 0, 0, base + 16, base), Err("empty"));
     }
 
     #[test]

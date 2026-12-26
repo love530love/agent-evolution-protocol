@@ -72,15 +72,18 @@ class FaultInjectionFallbackTests(unittest.TestCase):
 
     def _check_fallback(self, reason: str, *, run_side_effect=None, binary=None,
                         sha256=None):
-        with mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")):
-            if run_side_effect is not None:
-                with mock.patch.object(winprobe.subprocess, "run", side_effect=run_side_effect):
-                    result = winprobe.snapshot_processes(binary=binary, sha256=sha256)
-                    with self.assertRaises(winprobe.WinprobeError) as ctx:
-                        winprobe.snapshot_processes(binary=binary, sha256=sha256, fallback=False)
-                    self.assertEqual(ctx.exception.reason, reason)
-            else:
-                result = winprobe.snapshot_processes(binary=binary, sha256=sha256)
+        sha = sha256 or ("a" * 64)
+        with mock.patch.dict(os.environ, {winprobe.ENV_SHA256: ""}):
+            with mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")):
+                with mock.patch.object(winprobe, "sha256_file", return_value=sha):
+                    if run_side_effect is not None:
+                        with mock.patch.object(winprobe.subprocess, "run", side_effect=run_side_effect):
+                            result = winprobe.snapshot_processes(binary=binary, sha256=sha)
+                            with self.assertRaises(winprobe.WinprobeError) as ctx:
+                                winprobe.snapshot_processes(binary=binary, sha256=sha, fallback=False)
+                            self.assertEqual(ctx.exception.reason, reason)
+                    else:
+                        result = winprobe.snapshot_processes(binary=binary, sha256=sha)
         self.assertEqual(result["source"], "ctypes")
         self.assertEqual(result["fallback_reason"], reason)
         self.assertGreater(result["process_count"], 0)
@@ -91,11 +94,11 @@ class FaultInjectionFallbackTests(unittest.TestCase):
     def test_missing_binary_falls_back_and_strict_raises(self):
         if not IS_WIN:
             self.skipTest("Windows only")
-        result = winprobe.snapshot_processes(binary="missing_probe_abc.exe")
+        result = winprobe.snapshot_processes(binary="missing_probe_abc.exe", sha256="a" * 64)
         self.assertEqual(result["source"], "ctypes")
         self.assertEqual(result["fallback_reason"], "binary_not_found")
         with self.assertRaises(winprobe.WinprobeError) as ctx:
-            winprobe.snapshot_processes(binary="missing_probe_abc.exe", fallback=False)
+            winprobe.snapshot_processes(binary="missing_probe_abc.exe", sha256="a" * 64, fallback=False)
         self.assertEqual(ctx.exception.reason, "binary_not_found")
 
     def test_sha256_mismatch_rejected(self):
@@ -175,8 +178,9 @@ class FaultInjectionFallbackTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_envelope()).encode(), stderr=b"")
 
         with mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")):
-            with mock.patch.object(winprobe.subprocess, "run", side_effect=fake_run):
-                out = winprobe.snapshot_processes()
+            with mock.patch.object(winprobe, "sha256_file", return_value="a" * 64):
+                with mock.patch.object(winprobe.subprocess, "run", side_effect=fake_run):
+                    out = winprobe.snapshot_processes(sha256="a" * 64)
         self.assertEqual(out["source"], "winprobe")
         self.assertIs(captured["shell"], False)
         self.assertIs(captured["check"], False)
@@ -194,11 +198,12 @@ class AccessDeniedSemanticsTests(unittest.TestCase):
         })
         d = _envelope(processes=[item])
         with mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")):
-            with mock.patch.object(
-                winprobe.subprocess, "run",
-                return_value=subprocess.CompletedProcess(["x"], 0, stdout=json.dumps(d).encode(), stderr=b""),
-            ):
-                out = winprobe.snapshot_processes()
+            with mock.patch.object(winprobe, "sha256_file", return_value="a" * 64):
+                with mock.patch.object(
+                    winprobe.subprocess, "run",
+                    return_value=subprocess.CompletedProcess(["x"], 0, stdout=json.dumps(d).encode(), stderr=b""),
+                ):
+                    out = winprobe.snapshot_processes(sha256="a" * 64)
         self.assertEqual(out["source"], "winprobe")
         p = out["processes"][0]
         self.assertIsNone(p["command_line"])
@@ -214,22 +219,25 @@ class RestartManagerTests(unittest.TestCase):
                       restart_manager_status=5, error=None),
         ):
             with mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")):
-                with mock.patch.object(
-                    winprobe.subprocess, "run",
-                    return_value=subprocess.CompletedProcess(["x"], 0, stdout=json.dumps(payload).encode(), stderr=b""),
-                ):
-                    with self.assertRaises(winprobe.WinprobeError) as ctx:
-                        winprobe.restart_manager_locks(r"C:\some\file.lock")
-                    self.assertEqual(ctx.exception.reason, "restart_manager_failed")
+                with mock.patch.object(winprobe, "sha256_file", return_value="a" * 64):
+                    with mock.patch.object(
+                        winprobe.subprocess, "run",
+                        return_value=subprocess.CompletedProcess(["x"], 0, stdout=json.dumps(payload).encode(), stderr=b""),
+                    ):
+                        with self.assertRaises(winprobe.WinprobeError) as ctx:
+                            winprobe.restart_manager_locks(r"C:\some\file.lock", sha256="a" * 64)
+                        self.assertEqual(ctx.exception.reason, "restart_manager_failed")
 
     def test_rm_nonzero_exit_raises(self):
         with mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")):
-            with mock.patch.object(
-                winprobe.subprocess, "run",
-                return_value=subprocess.CompletedProcess(["x"], 1, stdout=b"", stderr=b"bad"),
-            ):
-                with self.assertRaises(winprobe.WinprobeError):
-                    winprobe.restart_manager_locks(r"C:\some\file.lock")
+            with mock.patch.object(winprobe, "sha256_file", return_value="a" * 64):
+                with mock.patch.object(
+                    winprobe.subprocess, "run",
+                    return_value=subprocess.CompletedProcess(["x"], 1, stdout=b"", stderr=b"bad"),
+                ):
+                    with self.assertRaises(winprobe.WinprobeError) as ctx:
+                        winprobe.restart_manager_locks(r"C:\some\file.lock", sha256="a" * 64)
+                    self.assertEqual(ctx.exception.reason, "nonzero_exit")
 
     @unittest.skipUnless(HAS_BINARY, "requires built binary on Windows")
     def test_rm_real_holder_pid_and_creation_time(self):
@@ -249,8 +257,9 @@ class RestartManagerTests(unittest.TestCase):
                 self.assertEqual(child.stdout.readline().strip(), "READY")
                 deadline = time.monotonic() + 8.0
                 matched = None
+                sha = winprobe.sha256_file(EXE_PATH)
                 while time.monotonic() < deadline:
-                    rm = winprobe.restart_manager_locks(str(target))
+                    rm = winprobe.restart_manager_locks(str(target), sha256=sha)
                     self.assertEqual(rm["status"], "ok")
                     for h in rm["holders"]:
                         if h["pid"] == child.pid:
@@ -265,14 +274,17 @@ class RestartManagerTests(unittest.TestCase):
             finally:
                 child.terminate()
                 child.wait(timeout=10)
-            released = winprobe.restart_manager_locks(str(target))
+            released = winprobe.restart_manager_locks(str(target), sha256=sha)
             self.assertEqual(released["holders"], [])
 
 
 @unittest.skipUnless(HAS_BINARY, "requires built binary on Windows")
 class GoldenComparisonTests(unittest.TestCase):
+    def _sha(self) -> str:
+        return winprobe.sha256_file(EXE_PATH)
+
     def test_self_process_present_and_consistent(self):
-        out = winprobe.snapshot_processes()
+        out = winprobe.snapshot_processes(sha256=self._sha())
         self.assertEqual(out["source"], "winprobe")
         self.assertIsNone(out["fallback_reason"])
         me = [p for p in out["processes"] if p["pid"] == os.getpid()]
@@ -285,7 +297,7 @@ class GoldenComparisonTests(unittest.TestCase):
         self.assertEqual(len(tree["children"]), tree["process_count"])
 
     def test_golden_winprobe_vs_ctypes_overlap_and_exact_cmdlines(self):
-        rust_out = winprobe.snapshot_processes()
+        rust_out = winprobe.snapshot_processes(sha256=self._sha())
         ctypes_out = winprobe._snapshot_via_ctypes()
         winprobe._validate_snapshot(ctypes_out)
         rust_by = {p["pid"]: p for p in rust_out["processes"]}
@@ -383,6 +395,111 @@ class SafetyGuardTests(unittest.TestCase):
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         # Native crate lives outside src/ and is never packaged into the core wheel.
         self.assertFalse(str(CRATE_DIR).startswith(str(REPO_ROOT / "src")))
+
+
+class R13SecurityHardeningTests(unittest.TestCase):
+    """Regression tests for Round 13 reviewer findings (P1-1, P2-1..P2-4)."""
+
+    def test_missing_sha256_never_executes_binary(self):
+        clean_env = {k: v for k, v in os.environ.items() if k != winprobe.ENV_SHA256}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with mock.patch.object(winprobe.subprocess, "run", wraps=winprobe.subprocess.run) as spy:
+                res = winprobe.snapshot_processes(binary=str(EXE_PATH) if HAS_BINARY else "x.exe")
+                self.assertEqual(res["source"], "ctypes")
+                self.assertEqual(res["fallback_reason"], "sha256_required")
+                spy.assert_not_called()
+            with self.assertRaises(winprobe.WinprobeError) as ctx:
+                winprobe.restart_manager_locks(r"C:\some\file.lock")
+            self.assertEqual(ctx.exception.reason, "sha256_required")
+            with self.assertRaises(winprobe.WinprobeError):
+                winprobe.snapshot_processes(fallback=False)
+
+    def test_path_decoy_binary_is_never_discovered_or_started(self):
+        with tempfile.TemporaryDirectory() as td:
+            decoy_dir = Path(td)
+            decoy = decoy_dir / "aep-winprobe.exe"
+            decoy.write_bytes(b"MZ decoy not a real binary")
+            clean_env = {k: v for k, v in os.environ.items() if k not in (winprobe.ENV_BINARY, winprobe.ENV_SHA256)}
+            clean_env["PATH"] = str(decoy_dir) + os.pathsep + clean_env.get("PATH", "")
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                found = winprobe.find_binary()
+                if found is not None:
+                    self.assertNotEqual(found, decoy.resolve())
+                # Even explicit decoy path is never executed when hash is missing/wrong.
+                with mock.patch.object(winprobe.subprocess, "run", wraps=winprobe.subprocess.run) as spy:
+                    r1 = winprobe.snapshot_processes(binary=str(decoy))
+                    r2 = winprobe.snapshot_processes(binary=str(decoy), sha256="0" * 64)
+                    self.assertEqual(r1["source"], "ctypes")
+                    self.assertEqual(r2["source"], "ctypes")
+                    self.assertEqual(r2["fallback_reason"], "sha256_mismatch")
+                    spy.assert_not_called()
+
+    def test_explicit_empty_binary_string_never_falls_through(self):
+        with mock.patch.dict(os.environ, {winprobe.ENV_BINARY: str(EXE_PATH)}):
+            self.assertIsNone(winprobe.find_binary(""))
+            self.assertIsNone(winprobe.find_binary("   "))
+        res = winprobe.snapshot_processes(binary="", sha256="a" * 64)
+        self.assertEqual(res["source"], "ctypes")
+        self.assertEqual(res["fallback_reason"], "binary_not_found")
+
+    def test_unhashable_or_wrong_type_status_fields_fall_back_not_typeerror(self):
+        for field, bad_val in (
+            ("status", []), ("status", {}), ("status", None), ("status", 123),
+            ("command_line_status", []), ("command_line_status", {}),
+            ("command_line_status", None),
+        ):
+            item = dict(_envelope()["processes"][0])
+            item[field] = bad_val
+            if field == "status":
+                # keep other fields consistent so only status type is wrong
+                pass
+            d = _envelope(processes=[item])
+            with mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")):
+                with mock.patch.object(winprobe, "sha256_file", return_value="a" * 64):
+                    with mock.patch.object(
+                        winprobe.subprocess, "run",
+                        return_value=subprocess.CompletedProcess(["x"], 0, stdout=json.dumps(d).encode(), stderr=b""),
+                    ):
+                        res = winprobe.snapshot_processes(sha256="a" * 64)
+                        self.assertEqual(res["source"], "ctypes", (field, bad_val))
+                        with self.assertRaises(winprobe.WinprobeError) as ctx:
+                            winprobe.snapshot_processes(sha256="a" * 64, fallback=False)
+                        self.assertEqual(ctx.exception.reason, "invalid_process_entry")
+
+    def test_cmd_string_offset_bounds_rules(self):
+        base = 0x10000
+        self.assertEqual(winprobe._cmd_string_offset(256, 4, 4, base + 16, base), (16, "ok"))
+        for off in (0, 8, 14, 255):
+            got_off, status = winprobe._cmd_string_offset(256, 4, 4, base + off, base)
+            self.assertIsNone(got_off)
+            self.assertEqual(status, "invalid_string")
+        self.assertEqual(winprobe._cmd_string_offset(256, 3, 4, base + 16, base)[1], "invalid_string")
+        self.assertEqual(winprobe._cmd_string_offset(256, 4, 2, base + 16, base)[1], "invalid_string")
+        self.assertEqual(winprobe._cmd_string_offset(256, 0, 0, base + 16, base)[1], "empty")
+
+    def test_tree_long_chain_and_long_cycle_linear_stress(self):
+        n = 10000
+        chain = [{"pid": i, "ppid": i - 1, "creation_time_filetime": 1000 + i} for i in range(1, n + 1)]
+        t0 = time.perf_counter()
+        out = winprobe.verify_process_tree(chain)
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(out["valid_parent_links"], n - 1)
+        self.assertEqual(out["broken_parent_links"], [])
+        self.assertEqual(out["roots"], [1])
+        self.assertLess(elapsed, 3.0, f"chain tree verification too slow: {elapsed:.3f}s")
+        # Long cycle (3000 nodes pointing in a ring): must be O(n), no recursion error.
+        m = 3000
+        ring = [{"pid": i, "ppid": (i % m) + 1, "creation_time_filetime": 5000} for i in range(1, m + 1)]
+        out_ring = winprobe.verify_process_tree(ring)
+        self.assertEqual(out_ring["valid_parent_links"], 0)
+        self.assertEqual(len(out_ring["broken_parent_links"]), m)
+        # Multiple children sharing one parent (diamond-like fan-out) all valid.
+        fan = [{"pid": 1, "ppid": 0, "creation_time_filetime": 1}] + [
+            {"pid": i, "ppid": 1, "creation_time_filetime": 2} for i in range(2, 50)
+        ]
+        out_fan = winprobe.verify_process_tree(fan)
+        self.assertEqual(out_fan["valid_parent_links"], 48)
+        self.assertEqual(len(out_fan["children"][1]), 48)
 
 
 if __name__ == "__main__":
