@@ -11,6 +11,7 @@ exact normalized URL.
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 
 EXTERNAL_OWNED_ENDPOINTS = {
@@ -47,16 +48,17 @@ def validate_model_endpoint(base_url: str, *, allow_non_loopback: bool = False) 
     Rules:
       * scheme must be ``http`` or ``https``;
       * userinfo (``@`` in authority, including passwords) is rejected;
-      * host is required; bracketed IPv6 is accepted, unbracketed multi-colon hosts
-        are rejected as malformed;
+      * host is required; bracketed IPv6 must parse via ``ipaddress.ip_address``
+        (pure stdlib parser, no DNS/socket), RFC 6874 Zone IDs (``%``) are
+        rejected, and unbracketed multi-colon hosts are rejected as malformed;
       * missing port defaults to 80 (http) / 443 (https), explicit port must be an
         ASCII decimal integer in 1..65535;
       * port in ``DEFAULT_DENIED_PORTS`` or normalized URL in
         ``EXTERNAL_OWNED_ENDPOINTS`` -> ``ok=False`` with
         ``reason="EXTERNAL_OWNED_DO_NOT_TOUCH"``;
-      * non-loopback host (exact match against ``{"127.0.0.1", "localhost", "::1"}``,
-        which also blocks decimal/hex IP encodings) requires
-        ``allow_non_loopback=True``.
+      * non-loopback host (exact match against ``{"127.0.0.1", "localhost", "::1"}``
+        plus IPv6 loopback / IPv4-mapped loopback, which also blocks decimal/hex
+        IP encodings) requires ``allow_non_loopback=True``.
     """
     if not isinstance(base_url, str) or not base_url or any(ch.isspace() for ch in base_url):
         return _result(False, base_url, "INVALID_URL", "DENIED")
@@ -73,18 +75,30 @@ def validate_model_endpoint(base_url: str, *, allow_non_loopback: bool = False) 
         return _result(False, base_url, "USERINFO_FORBIDDEN" if "@" in authority else "INVALID_URL", "DENIED")
 
     port_str = None
+    ipv6_mapped_loopback = False
+    ipv6_loopback = False
     if authority.startswith("["):
         close = authority.find("]")
         if close == -1:
             return _result(False, base_url, "INVALID_URL", "DENIED")
-        host = authority[1:close].lower()
+        raw_host = authority[1:close]
         remainder = authority[close + 1:]
         if remainder:
             if not remainder.startswith(":"):
                 return _result(False, base_url, "INVALID_URL", "DENIED")
             port_str = remainder[1:]
-        if not host or ":" not in host:
+        if not raw_host or ":" not in raw_host or "%" in raw_host:
             return _result(False, base_url, "INVALID_URL", "DENIED")
+        try:
+            ip_obj = ipaddress.ip_address(raw_host)
+        except ValueError:
+            return _result(False, base_url, "INVALID_URL", "DENIED")
+        if not isinstance(ip_obj, ipaddress.IPv6Address):
+            return _result(False, base_url, "INVALID_URL", "DENIED")
+        host = str(ip_obj)
+        ipv6_loopback = bool(ip_obj.is_loopback)
+        mapped = ip_obj.ipv4_mapped
+        ipv6_mapped_loopback = mapped is not None and bool(mapped.is_loopback)
     else:
         if authority.count(":") > 1:
             return _result(False, base_url, "INVALID_URL", "DENIED")
@@ -113,7 +127,7 @@ def validate_model_endpoint(base_url: str, *, allow_non_loopback: bool = False) 
         tag = EXTERNAL_OWNED_ENDPOINTS.get(origin, EXTERNAL_OWNED_ENDPOINTS.get(normalized, "EXTERNAL_OWNED_DO_NOT_TOUCH"))
         return _result(False, normalized, "EXTERNAL_OWNED_DO_NOT_TOUCH", tag)
 
-    is_loopback = host in LOOPBACK_HOSTS
+    is_loopback = host in LOOPBACK_HOSTS or ipv6_loopback or ipv6_mapped_loopback
     if not is_loopback and not allow_non_loopback:
         return _result(False, normalized, "NON_LOOPBACK_HOST_NOT_ALLOWED", "DENIED")
 

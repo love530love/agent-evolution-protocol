@@ -271,5 +271,39 @@ class SemanticBlacklistAndIntBoundsTests(unittest.TestCase):
             self.assertEqual(reasons[k], "invalid_int")
 
 
+class RegexResourceBoundsTests(unittest.TestCase):
+    """Round 13 Google review P2: regex pattern and input length bounds."""
+
+    def test_nested_quantifier_and_long_pattern_rejected(self):
+        long_src = "code=" + ("a" * 120) + "!"
+        for spec in ("regex:^(a+)+$", "regex:^(\\d+)*$", "regex:" + ("a" * 257)):
+            with self.subTest(spec=spec[:40]):
+                res = extract_advisory_fields(
+                    long_src, {"code": spec},
+                    propose_fn=lambda _p: _payload([
+                        {"name": "code", "value": "a" * 120, "quote": "a" * 120},
+                    ]))
+                self.assertNotIn("code", res["fields"])
+                self.assertEqual(res["rejected_fields"][0]["reason"], "unsupported_field_type")
+
+    def test_regex_value_over_2000_chars_rejected(self):
+        text_val = "a" * 2001
+        src = "payload=" + text_val
+        res = extract_advisory_fields(
+            src, {"payload": "regex:^a+$"},
+            propose_fn=lambda _p: _payload([
+                {"name": "payload", "value": text_val, "quote": text_val},
+            ]))
+        self.assertNotIn("payload", res["fields"])
+        self.assertEqual(res["rejected_fields"][0]["reason"], "value_too_long")
+
+    def test_legitimate_regex_still_passes(self):
+        res = extract_advisory_fields(
+            SOURCE, {"exit_line": r"regex:^exited with code \d+$"},
+            propose_fn=lambda _p: _payload([
+                {"name": "exit_line", "value": "exited with code 7", "quote": "exited with code 7"},
+            ]))
+        self.assertEqual(res["fields"]["exit_line"]["value"], "exited with code 7", res)
+
 if __name__ == "__main__":
     unittest.main()

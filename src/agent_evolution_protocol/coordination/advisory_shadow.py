@@ -553,6 +553,8 @@ def build_ephemeral_lmstudio_proposer(*, model: str = "qwen3-0.6b", ttl_seconds:
             return None
 
     propose.identifier = identifier  # type: ignore[attr-defined]
+    propose.timeout_seconds = float(timeout_seconds)  # type: ignore[attr-defined]
+    propose.ttl_seconds = int(ttl_seconds)  # type: ignore[attr-defined]
     return propose
 
 
@@ -575,6 +577,10 @@ def main(argv: list[str] | None = None) -> int:
     rep_p.add_argument("--live-lms", action="store_true",
                        help="explicitly allow loading local Qwen3-0.6B via LM Studio")
     rep_p.add_argument("--base-url", default="http://127.0.0.1:1234")
+    rep_p.add_argument("--timeout-seconds", type=float, default=15.0,
+                       help="shared HTTP socket timeout and post-hoc latency budget (seconds)")
+    rep_p.add_argument("--ttl-seconds", type=int, default=60,
+                       help="LM Studio ephemeral model TTL in seconds")
 
     args = parser.parse_args(argv)
     if args.command == "record":
@@ -583,17 +589,25 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result.get("recorded") else 1
 
+    if args.timeout_seconds <= 0 or args.ttl_seconds <= 0:
+        print(json.dumps({"ok": False, "reason": "timeout-seconds and ttl-seconds must be positive"}))
+        return 2
+
     if not args.live_lms:
         summary = evaluate_shadow_batch(args.log, args.out, propose_fn=None,
-                                        model_label="NO_MODEL_CONFIGURED", limit=args.limit)
+                                        model_label="NO_MODEL_CONFIGURED", limit=args.limit,
+                                        timeout_seconds=args.timeout_seconds)
         summary["mode"] = "NO_MODEL_CONFIGURED"
         summary["hint"] = "offline dry-run: pass --live-lms explicitly to query local LM Studio; no network was used"
         print(json.dumps(summary, ensure_ascii=False))
         return 0
 
-    propose = build_ephemeral_lmstudio_proposer(model=args.model_label, base_url=args.base_url)
+    propose = build_ephemeral_lmstudio_proposer(model=args.model_label, base_url=args.base_url,
+                                                ttl_seconds=args.ttl_seconds,
+                                                timeout_seconds=args.timeout_seconds)
     summary = evaluate_shadow_batch(args.log, args.out, propose_fn=propose,
-                                    model_label=args.model_label, limit=args.limit)
+                                    model_label=args.model_label, limit=args.limit,
+                                    timeout_seconds=args.timeout_seconds)
     summary["mode"] = "LIVE_LMS_ADVISORY"
     print(json.dumps(summary, ensure_ascii=False))
     return 0

@@ -30,6 +30,7 @@ ALLOWED_FIELD_TYPES = frozenset({"nonempty_text", "iso8601", "int", "snake_case_
 
 _SNAKE_CASE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _INT_RE = re.compile(r"^[+-]?[0-9]+$")
+_NESTED_QUANTIFIER_RE = re.compile(r"(\([^()]*[+*][^()]*\)|\[[^\]]+\][+*])\s*[+*{]")
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
 _CAMEL_SPLIT_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
@@ -88,11 +89,15 @@ def _reject(rejected: list[dict], seen: set[str], name: str, reason: str) -> Non
 def _validate_value(value, type_spec: str) -> tuple[bool, object, str]:
     if type_spec.startswith("regex:"):
         pattern = type_spec[len("regex:"):]
+        if len(pattern) > 256 or _NESTED_QUANTIFIER_RE.search(pattern):
+            return False, None, "unsupported_field_type"
         try:
             compiled = re.compile(pattern)
         except re.error:
             return False, None, "unsupported_field_type"
         text = value if isinstance(value, str) else ("" if value is None or isinstance(value, bool) else str(value))
+        if len(text) > 2000:
+            return False, None, "value_too_long"
         return (True, text, "ok") if text and compiled.fullmatch(text) else (False, None, "regex_mismatch")
 
     if type_spec not in ALLOWED_FIELD_TYPES:

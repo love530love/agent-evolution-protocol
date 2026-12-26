@@ -501,5 +501,70 @@ class ModuleCliTests(unittest.TestCase):
             self.assertTrue(rows[0]["advisory_only"])
 
 
+class TimeoutAlignmentCliTests(unittest.TestCase):
+    """Round 13 Google review P1: shared timeout budget and CLI TTL passthrough."""
+
+    def test_proposer_exposes_transport_timeout_and_passes_to_backend(self):
+        seen_timeouts = []
+
+        class FakeEphemeral:
+            def __init__(self, plan=None, **_kwargs):
+                self.plan = plan
+                self.asserted_ttl = plan.ttl_seconds
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def ok_post(url, payload, timeout):
+            seen_timeouts.append(timeout)
+            return {"choices": [{"message": {"content": json.dumps({"scenario": "bug_fix"})}}]}
+
+        with patch.object(lms_mod, "EphemeralModelSession", FakeEphemeral), \
+                patch("agent_evolution_protocol.coordination.no_redirect_http.post_json_no_redirect", ok_post):
+            propose = shadow.build_ephemeral_lmstudio_proposer(timeout_seconds=7.5, ttl_seconds=33)
+            self.assertEqual(propose.timeout_seconds, 7.5)
+            self.assertEqual(propose.ttl_seconds, 33)
+            # Call once; result may be scenario or None depending on KEYWORDS membership.
+            propose("fix crash")
+        self.assertEqual(seen_timeouts, [7.5])
+
+    def test_cli_passes_same_timeout_to_proposer_and_batch_and_ttl_to_proposer(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "in.jsonl"
+            out_p = Path(td) / "out.jsonl"
+            log_p.write_text("", encoding="utf-8")
+            sentinel_propose = object()
+            summary = {"evaluated": 0}
+            with patch.object(shadow, "build_ephemeral_lmstudio_proposer", return_value=sentinel_propose) as m_build, \
+                    patch.object(shadow, "evaluate_shadow_batch", return_value=summary) as m_eval, \
+                    patch("builtins.print"):
+                rc = shadow.main([
+                    "replay", "--log", str(log_p), "--out", str(out_p),
+                    "--live-lms", "--timeout-seconds", "3.5", "--ttl-seconds", "42",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(m_build.call_args.kwargs["timeout_seconds"], 3.5)
+            self.assertEqual(m_build.call_args.kwargs["ttl_seconds"], 42)
+            self.assertEqual(m_eval.call_args.kwargs["timeout_seconds"], 3.5)
+            self.assertIs(m_eval.call_args.kwargs["propose_fn"], sentinel_propose)
+
+    def test_cli_rejects_non_positive_timeout_and_ttl(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "in.jsonl"
+            out_p = Path(td) / "out.jsonl"
+            log_p.write_text("", encoding="utf-8")
+            with patch.object(shadow, "build_ephemeral_lmstudio_proposer") as m_build, patch("builtins.print"):
+                rc = shadow.main([
+                    "replay", "--log", str(log_p), "--out", str(out_p),
+                    "--live-lms", "--timeout-seconds", "0",
+                ])
+            self.assertEqual(rc, 2)
+            m_build.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()
