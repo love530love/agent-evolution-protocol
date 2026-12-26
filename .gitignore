@@ -73,3 +73,6 @@ src/agent_evolution_protocol/coordination/messages/
 /.ci-acceptance/
 # Machine-local scratch: probe dumps, one-off scripts, captured output.
 /.local/
+
+# Rust native probe build artifacts
+native/aep-winprobe/target/

@@ -1,0 +1,17 @@
+# Licensed under the Apache License, Version 2.0 (Apache-2.0).
+[package]
+name = "aep-winprobe"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "aep-winprobe"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1
