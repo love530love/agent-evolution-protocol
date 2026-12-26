@@ -76,9 +76,12 @@ class ModelUnavailable(RuntimeError):
 
 
 def _run(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
+    extra = {}
+    if os.name == "nt":
+        extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     return subprocess.run(argv, shell=False, capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=timeout,
-                          check=False)
+                          check=False, **extra)
 
 
 class EphemeralModelSession:

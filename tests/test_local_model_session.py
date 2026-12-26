@@ -156,5 +156,23 @@ class ProposerBackendTests(unittest.TestCase):
             proposer.local_model_proposer(backend="cuda")
 
 
+class SubprocessWindowFlagTests(unittest.TestCase):
+    def test_run_sets_create_no_window_on_nt_and_omits_on_posix(self):
+        import subprocess
+
+        completed = type("Completed", (), {"returncode": 0})()
+        with patch.object(session.subprocess, "run", return_value=completed) as run_mock:
+            with patch.object(session.os, "name", "nt"):
+                session._run(["lms", "unload", "abc"], 5.0)
+            kwargs = run_mock.call_args.kwargs
+            self.assertEqual(kwargs.get("creationflags"), getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+            self.assertFalse(kwargs.get("shell", False))
+
+            run_mock.reset_mock()
+            with patch.object(session.os, "name", "posix"):
+                session._run(["lms", "unload", "abc"], 5.0)
+            self.assertNotIn("creationflags", run_mock.call_args.kwargs)
+
+
 if __name__ == "__main__":
     unittest.main()
