@@ -172,6 +172,7 @@ class EvaluateShadowBatchTests(unittest.TestCase):
                 log_path, out_path, propose_fn=slow, timeout_seconds=0.01)
             self.assertEqual(summary["applied_count"], 0)
             self.assertEqual(summary["latency_budget_exceeded_count"], 1)
+            self.assertEqual(summary["timeout_semantics"], "post_hoc_latency_budget_not_hard_cancellation")
             row = json.loads(out_path.read_text(encoding="utf-8").splitlines()[0])
             self.assertTrue(row["latency_budget_exceeded"])
             self.assertFalse(row["proposal_accepted_by_rules"])
@@ -304,7 +305,7 @@ class BuildEphemeralLmStudioProposerTests(unittest.TestCase):
             return {"choices": [{"message": {"content": '{"scenario": "review-only", "unknown": false}'}}]}
 
         with patch.object(lms_mod, "EphemeralModelSession", FakeEphemeral), \
-                patch("agent_evolution_protocol.coordination.insight_proposer._post_json", fake_post):
+                patch("agent_evolution_protocol.coordination.no_redirect_http.post_json_no_redirect", fake_post):
             propose = shadow.build_ephemeral_lmstudio_proposer()
             self.assertEqual(entered, [], "lazy proposer must not load model at factory creation")
             result = propose("shipping improvement")
@@ -336,10 +337,147 @@ class BuildEphemeralLmStudioProposerTests(unittest.TestCase):
             raise OSError("connection refused (offline test)")
 
         with patch.object(lms_mod, "EphemeralModelSession", FakeEphemeral), \
-                patch("agent_evolution_protocol.coordination.insight_proposer._post_json", dead_post):
+                patch("agent_evolution_protocol.coordination.no_redirect_http.post_json_no_redirect", dead_post):
             propose = shadow.build_ephemeral_lmstudio_proposer()
             self.assertIsNone(propose("shipping improvement"))
         self.assertEqual(exited, [1])
+
+
+class HttpRedirectRefusalTests(unittest.TestCase):
+    """Real loopback HTTP servers prove LM Studio proposer never follows 3xx."""
+
+    def setUp(self):
+        import http.server
+        import threading
+
+        self.http_server_mod = http.server
+        self.sink_hits: list[str] = []
+        self.redirect_hits: list[tuple[str, str]] = []
+        test_self = self
+
+        class SinkHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                test_self.sink_hits.append(self.path)
+                body = b'{"choices":[{"message":{"content":"{\\"scenario\\":\\"review-only\\"}"}}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body_bytes = self.rfile.read(length) if length else b""
+                # Store query-encoded target from path /r/<code>/<urlencoded target>
+                from urllib.parse import unquote
+                parts = self.path.split("/r/", 1)[-1].split("/", 1)
+                code = int(parts[0])
+                target = unquote(parts[1]) if len(parts) > 1 else f"http://127.0.0.1:{test_self.sink_port}/sink"
+                test_self.redirect_hits.append((self.path, body_bytes.decode("utf-8", "replace")))
+                self.send_response(code)
+                self.send_header("Location", target)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.sink = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SinkHandler)
+        self.sink_port = self.sink.server_address[1]
+        self.redirector = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        self.redirect_port = self.redirector.server_address[1]
+        self.threads = []
+        for srv in (self.sink, self.redirector):
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            self.threads.append(t)
+
+    def tearDown(self):
+        for srv in (self.redirector, self.sink):
+            srv.shutdown()
+            srv.server_close()
+
+    def _propose_with_real_http(self):
+        class FakeEphemeral:
+            def __init__(self, plan=None, **_kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        from urllib.parse import quote
+        target = f"http://127.0.0.1:{self.sink_port}/v1/chat/completions"
+        base_url = f"http://127.0.0.1:{self.redirect_port}"
+
+        results = {}
+        for code in (301, 302, 303, 307, 308):
+            # Build a dedicated base_url per code by rewriting query endpoint path
+            # through a per-code base path supported by validate_model_endpoint.
+            code_base = f"{base_url}/r/{code}/{quote(target, safe='')}"
+            with patch.object(lms_mod, "EphemeralModelSession", FakeEphemeral):
+                propose = shadow.build_ephemeral_lmstudio_proposer(base_url=code_base)
+                results[code] = propose("shipping improvement")
+        return results
+
+    def test_all_redirect_codes_never_reach_second_hop_sink(self):
+        results = self._propose_with_real_http()
+        self.assertEqual(results, {c: None for c in (301, 302, 303, 307, 308)})
+        self.assertEqual(self.sink_hits, [], f"redirect target received {len(self.sink_hits)} requests!")
+        self.assertEqual(len(self.redirect_hits), 5, "each initial loopback URL was hit once, then stopped")
+
+    def test_redirect_to_public_internal_and_port_52741_never_opens_second_connection(self):
+        import socket as real_socket
+        from urllib.parse import quote
+
+        attempted: list = []
+        real_connect = real_socket.socket.connect
+
+        def spy_connect(sock_self, address):
+            attempted.append(address)
+            if isinstance(address, tuple) and address[1] == self.redirect_port:
+                return real_connect(sock_self, address)
+            raise AssertionError(f"forbidden second-hop connect attempted to {address!r}")
+
+        targets = [
+            "http://127.0.0.1:52741/v1/chat/completions",
+            "http://localhost:52741/v1/chat/completions",
+            "http://192.168.250.10/v1/chat/completions",
+            "http://10.23.45.67:8080/v1/chat/completions",
+            "http://203.0.113.9/v1/chat/completions",
+        ]
+        with patch("socket.socket.connect", new=spy_connect):
+            for target in targets:
+                before = len(self.redirect_hits)
+                url = f"http://127.0.0.1:{self.redirect_port}/r/307/{quote(target, safe='')}"
+                with patch.object(lms_mod, "EphemeralModelSession", _NullSession):
+                    propose = shadow.build_ephemeral_lmstudio_proposer(base_url=url)
+                    self.assertIsNone(propose("shipping improvement"))
+                self.assertEqual(len(self.redirect_hits), before + 1)
+
+        for addr in attempted:
+            self.assertEqual(addr[0], "127.0.0.1", f"non-loopback connect attempted: {addr}")
+            self.assertEqual(addr[1], self.redirect_port, f"connect went to wrong port: {addr}")
+
+
+class _NullSession:
+    def __init__(self, plan=None, **_kw):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 class ModuleCliTests(unittest.TestCase):

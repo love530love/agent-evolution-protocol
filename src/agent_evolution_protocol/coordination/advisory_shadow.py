@@ -154,7 +154,14 @@ def evaluate_shadow_batch(log_path, out_path, *, propose_fn, model_label="qwen3-
     ``propose_fn(intent)`` is wrapped by ``guarded_propose``: exceptions, latency
     over ``timeout_seconds`` (post-hoc measured via ``time.monotonic()`` and
     flagged ``latency_budget_exceeded``), and non-``str``/``None`` returns all
-    collapse to ``None`` (abstention). Rule vetoes run before ``guarded_propose``,
+    collapse to ``None`` (abstention). ``timeout_seconds`` here is strictly a
+    **post-hoc latency budget**, NOT hard cancellation or preemption: a slow
+    proposer is allowed to finish its call, and its result is then discarded as
+    over-budget. This function never uses ``Future.result(timeout=...)`` or
+    thread/process killing to pretend a call was cancelled. Hard wall-clock
+    bounds for subprocess execution belong to ``local_model_session`` (TTL +
+    timeout) and HTTP socket timeouts belong to the transport layer.
+    Rule vetoes run before ``guarded_propose``,
     so vetoed intents never reach ``propose_fn``.
 
     ``proposal_accepted_by_rules`` mirrors ``proposal.applied``;
@@ -287,6 +294,7 @@ def evaluate_shadow_batch(log_path, out_path, *, propose_fn, model_label="qwen3-
         "skipped_lines": skipped_lines,
         "proposer_unavailable": proposer_unavailable,
         "latency_budget_exceeded_count": budget_exceeded_count,
+        "timeout_semantics": "post_hoc_latency_budget_not_hard_cancellation",
         "applied_count": applied_count,
         "abstain_count": evaluated - applied_count,
         "p50_latency_ms": _percentile(latencies, 50),
@@ -447,7 +455,11 @@ def build_ephemeral_lmstudio_proposer(*, model: str = "qwen3-0.6b", ttl_seconds:
     object exposing ``.propose(intent)``), or a plain callable directly. Default
     (``session_factory=None``) loads through ``EphemeralModelSession`` and queries
     LM Studio's OpenAI-compatible ``/v1/chat/completions`` endpoint via
-    ``insight_proposer``. Failures and abstentions return ``None``.
+    ``no_redirect_http.post_json_no_redirect``, which NEVER follows HTTP 3xx
+    redirects and never uses environment proxies. Any redirect attempt (to a
+    public IP, non-loopback host, or forbidden port) raises ``RedirectRefusedError``
+    and is caught below as failure -> ``None`` with zero second-hop request.
+    Failures and abstentions return ``None``.
     """
     check = endpoint_policy.validate_model_endpoint(base_url)
     if not check["ok"]:
@@ -531,11 +543,12 @@ def build_ephemeral_lmstudio_proposer(*, model: str = "qwen3-0.6b", ttl_seconds:
                     return raw if raw in routing.KEYWORDS else None
                 return None
 
-            from . import insight_proposer
+            from . import no_redirect_http
 
             # `with` guarantees __exit__ -> unload by exact identifier in finally.
+            # Transport never follows 3xx redirects and ignores env proxies.
             with lms_mod.EphemeralModelSession(plan=plan) as _session:
-                return query(intent, insight_proposer._post_json)
+                return query(intent, no_redirect_http.post_json_no_redirect)
         except Exception:
             return None
 
