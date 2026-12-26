@@ -4211,6 +4211,9 @@ def coord_supervisor_cmd(args: argparse.Namespace) -> int:
             enable_evolution=not bool(getattr(args, "no_evolution", False)),
             evolution_apply=bool(getattr(args, "evolution_apply", False)),
             threshold=int(args.threshold),
+            console_isolation=(
+                "detached" if getattr(args, "detached_process", False)
+                else "new_process_group"),
         )
     except (OSError, ValueError) as exc:
         raise ProtocolError(str(exc)) from exc
@@ -6202,6 +6205,8 @@ def build_parser() -> argparse.ArgumentParser:
     supervisor_cmd.add_argument("--no-cockpit", action="store_true", help="do not start the cockpit child")
     supervisor_cmd.add_argument("--no-evolution", action="store_true", help="do not start the evolution-loop child")
     supervisor_cmd.add_argument("--reason", default="", help="with stop: optional reason stored in the stop marker")
+    supervisor_cmd.add_argument("--detached-process", action="store_true",
+                                help="opt-in DETACHED_PROCESS for children (blocks same-console broadcast, loses console semantics; default CREATE_NEW_PROCESS_GROUP)")
     supervisor_cmd.set_defaults(func=coord_supervisor_cmd)
 
     federate_cmd = commands.add_parser(

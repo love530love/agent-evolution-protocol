@@ -12,7 +12,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 - 命令总数：**148**
 - 风险分布：read-only 31、mutating 101、irreversible 16
 - 用途已记录：**112** / 148（未记录 36，只允许减少）
-- 清单摘要：`sha256:1bae80254026d52cd1c90face78c39721b30f1b2fab759276911f43e6af0e9ce`
+- 清单摘要：`sha256:cb907e6e838e64c1ca7febc7feaa36b43b71e831e3fea71a52aceba9c231dd82`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。

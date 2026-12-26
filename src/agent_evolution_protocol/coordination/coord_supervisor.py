@@ -49,7 +49,7 @@ import traceback
 from typing import Any, Callable
 from uuid import uuid4
 
-from . import state_store, wake_daemon
+from . import coord_supervisor_identity, state_store, wake_daemon
 
 SCHEMA = "aep-coord-supervisor-v1"
 STATE_SCHEMA = "aep-coord-supervisor-state-v1"
@@ -78,6 +78,30 @@ EXIT_ALREADY_RUNNING = 3
 EXIT_SHUTDOWN_INCOMPLETE = 4
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUPS = 3
+CONSOLE_ISOLATION_NEW_PROCESS_GROUP = "new_process_group"
+CONSOLE_ISOLATION_DETACHED = "detached"
+CONSOLE_ISOLATION_CHOICES = (CONSOLE_ISOLATION_NEW_PROCESS_GROUP, CONSOLE_ISOLATION_DETACHED)
+COMPONENT_LOCK_FILES = {"wake": wake_daemon.DAEMON_LOCK_NAME}
+EXIT3_UNKNOWN_MAX_FAILURES = 6
+
+
+def child_creationflags(*, os_name: str | None = None,
+                        console_isolation: str = CONSOLE_ISOLATION_NEW_PROCESS_GROUP) -> int:
+    """Win32 creationflags for spawned components (WP2c).
+
+    Default ``CREATE_NEW_PROCESS_GROUP`` (0x200) blocks group-directed control
+    events but NOT same-console broadcast; ``DETACHED_PROCESS`` (0x8) is the
+    explicitly opt-in alternative that also blocks broadcast at the cost of
+    losing console semantics.  Neither mode uses a cmd.exe wrapper shell.
+    """
+    if console_isolation not in CONSOLE_ISOLATION_CHOICES:
+        raise ValueError(f"console_isolation must be one of {CONSOLE_ISOLATION_CHOICES}")
+    if (os_name or os.name) != "nt":
+        return 0
+    import subprocess
+    if console_isolation == CONSOLE_ISOLATION_DETACHED:
+        return int(getattr(subprocess, "DETACHED_PROCESS", 0x8))
+    return int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200))
 
 
 # --------------------------------------------------------------------------- #
@@ -287,8 +311,19 @@ def _empty_state(root: Path, *, workspace: str | None = None) -> dict:
                 "last_error": "",
                 "next_restart_at": "",
                 "log_file": str(log_path(root, name)),
+                "interpreter_pid": None,
+                "interpreter_started_at": "",
+                "creationflags": None,
+                "console_isolation": CONSOLE_ISOLATION_NEW_PROCESS_GROUP,
+                "already_running_recognized": False,
+                "exit3_holder_verification": "",
             }
             for name in COMPONENTS
+        },
+        "console_isolation": {
+            "default": CONSOLE_ISOLATION_NEW_PROCESS_GROUP,
+            "effective": CONSOLE_ISOLATION_NEW_PROCESS_GROUP,
+            "detached_opt_in": False,
         },
         "cockpit": {
             "enabled": True,
@@ -325,7 +360,7 @@ def read_state(root: str | os.PathLike) -> dict:
             cockpit_row["url"] = (
                 f"http://{cockpit_row.get('host') or DEFAULT_HOST}:"
                 f"{cockpit_row.get('port') or DEFAULT_PORT}/")
-        for key in ("workspace", "updated_at"):
+        for key in ("workspace", "updated_at", "console_isolation"):
             if key in data:
                 state[key] = data[key]
     return state
@@ -915,7 +950,8 @@ class Supervisor:
                  python: str | None = None,
                  env: dict | None = None,
                  shutdown_state_write_timeout: float = 2.0,
-                 enable_job_objects: bool = True):
+                 enable_job_objects: bool = True,
+                 console_isolation: str = CONSOLE_ISOLATION_NEW_PROCESS_GROUP):
         self.root = _root(root).resolve()
         self.workspace = str(Path(workspace).resolve()) if workspace else str(self.root.parent)
         self.interval = float(interval)
@@ -948,6 +984,9 @@ class Supervisor:
         self._job_member_exit_timeout = min(2.0, max(0.25, float(grace_seconds)))
         self.shutdown_state_write_timeout = float(shutdown_state_write_timeout)
         self.enable_job_objects = bool(enable_job_objects)
+        self.console_isolation = str(console_isolation)
+        self._creationflags = child_creationflags(console_isolation=self.console_isolation)
+        self._recognized_holders: dict[str, dict] = {}
         self._prior_unclean: dict | None = None
         self._started_wall_ts = float(clock())
         self._started_epoch: dict[str, float] = {}
@@ -996,7 +1035,8 @@ class Supervisor:
             return
 
     def _record_lock_diagnostic(self, exc: BaseException, *, exit_path: str,
-                                timeout_seconds: float | None = None) -> None:
+                                timeout_seconds: float | None = None,
+                                **extra: Any) -> None:
         holder: dict[str, Any] = {}
         try:
             from agent_evolution_protocol.federation import locking as _fl
@@ -1027,7 +1067,23 @@ class Supervisor:
             error=f"{type(exc).__name__}: {exc}", caller=caller, in_process_holder=holder,
             external_holder="UNKNOWN", holder_identity_verified=False,
             diagnostic_completeness=("IN_PROCESS_UNAVAILABLE" if holder.get("registry_busy")
-                                     or "unavailable" in holder else "IN_PROCESS_ONLY"))
+                                     or "unavailable" in holder else "IN_PROCESS_ONLY"),
+            **extra)
+
+    def _save_state_cycle(self) -> bool:
+        """WP2a: periodic state write tolerates L3 LockTimeout and skips this cycle.
+
+        Uses the existing 30s default timeout / fsync policy / L3 lock granularity;
+        only isolates the failure, records diagnostics and lets the watchdog continue.
+        """
+        try:
+            self._save_state()
+            return True
+        except Exception as exc:  # noqa: BLE001 - L3 lock busy must not kill supervisor
+            self._record_lock_diagnostic(exc, exit_path="main_loop_save", skipped_cycle=True)
+            self._safe_audit("state_persist_failed", exit_path="main_loop_save",
+                             skipped_cycle=True, error=f"{type(exc).__name__}: {exc}")
+            return False
 
     def _save_state_best_effort(self, *, exit_path: str) -> bool:
         try:
@@ -1086,11 +1142,17 @@ class Supervisor:
                 "cockpit disabled or no token recorded"
             ),
         })
+        self._state["console_isolation"] = {
+            "default": CONSOLE_ISOLATION_NEW_PROCESS_GROUP,
+            "effective": self.console_isolation,
+            "detached_opt_in": self.console_isolation == CONSOLE_ISOLATION_DETACHED,
+        }
         for name in COMPONENTS:
             row = self._state["components"][name]
             row["enabled"] = self._enabled[name]
             row["status"] = "pending" if self._enabled[name] else "disabled"
             row["log_file"] = str(log_path(self.root, name))
+            row["console_isolation"] = self.console_isolation
 
     # ---- child management ------------------------------------------------ #
     def _commands(self) -> dict[str, list[str]]:
@@ -1118,7 +1180,7 @@ class Supervisor:
             "env": self._env,
         }
         if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            kwargs["creationflags"] = self._creationflags
         else:
             kwargs["start_new_session"] = True
         try:
@@ -1147,14 +1209,28 @@ class Supervisor:
         restart = name in self._ever_started
         self._ever_started.add(name)
         row = self._state["components"][name]
+        command_line = _command_line(cmd)
         started_token = _process_started_token(getattr(proc, "pid", None))
+        interpreter = coord_supervisor_identity.resolve_interpreter_child(
+            getattr(proc, "pid", None),
+            expected_command_line=command_line,
+            launcher_started_at=started_token)
+        interpreter_pid = interpreter["interpreter_pid"] if interpreter else None
+        interpreter_started_at = interpreter["interpreter_started_at"] if interpreter else ""
+        self._recognized_holders.pop(name, None)
         row.update({
             "status": "running",
             "pid": getattr(proc, "pid", None),
             "started_at": _iso(now),
             "last_error": "",
-            "command_line": _command_line(cmd),
+            "command_line": command_line,
             "process_started_at": started_token,
+            "interpreter_pid": interpreter_pid,
+            "interpreter_started_at": interpreter_started_at,
+            "creationflags": self._creationflags,
+            "console_isolation": self.console_isolation,
+            "already_running_recognized": False,
+            "exit3_holder_verification": "",
             "handle_source": "supervisor_process_handle",
             "job_backed": bool(self._jobs.get(name) and self._jobs[name].assign_ok),
             "exit_verified": True,
@@ -1165,6 +1241,10 @@ class Supervisor:
         self._audit("component_started", component=name, pid=row["pid"],
                     restart=restart, command=cmd,
                     process_started_at=started_token,
+                    interpreter_pid=interpreter_pid,
+                    interpreter_started_at=interpreter_started_at,
+                    creationflags=self._creationflags,
+                    console_isolation=self.console_isolation,
                     handle_source="supervisor_process_handle")
 
     def _close_handle(self, name: str) -> None:
@@ -1177,12 +1257,16 @@ class Supervisor:
                                        error=f"{type(exc).__name__}: {exc}")
 
     def _record_exit(self, name: str, code: int | None, now: float, *,
-                     error: str = "", uptime: float = 0.0) -> None:
+                     error: str = "", uptime: float = 0.0,
+                     max_failures: int | None = None,
+                     extra_audit: dict | None = None) -> None:
         row = self._state["components"][name]
         if uptime >= self.healthy_seconds:
             failures = 1
         else:
             failures = int(row.get("failures") or 0) + 1
+        if max_failures is not None:
+            failures = min(failures, int(max_failures))
         backoff = min(self.backoff_max, self.backoff_base * (2 ** (failures - 1)))
         self._next_restart[name] = now + backoff
         row.update({
@@ -1197,12 +1281,94 @@ class Supervisor:
         self._audit("component_exited", component=name, exit_code=code,
                     uptime_seconds=round(uptime, 3), failures=failures,
                     backoff_seconds=backoff, next_restart_at=_iso(now + backoff),
-                    error=error)
+                    error=error, **(extra_audit or {}))
+
+    # ---- WP2a: exit-3 singleton lock semantics (read-only verification) ---- #
+    def _component_lock_path(self, name: str) -> Path | None:
+        filename = COMPONENT_LOCK_FILES.get(name)
+        return self.root / filename if filename else None
+
+    def _recognize_exit3(self, name: str, now: float, cmd: list[str]) -> bool:
+        """Return True only when a healthy same-component holder is proven.
+
+        Never terminates any process; missing or ambiguous evidence stays UNKNOWN.
+        """
+        row = self._state["components"][name]
+        verdict = coord_supervisor_identity.inspect_exit3_holder(
+            component=name,
+            expected_command_line=_command_line(cmd),
+            lock_path=self._component_lock_path(name),
+            expected_started_at=row.get("process_started_at") or None)
+        if verdict.get("verification") != "CONFIRMED":
+            row["exit3_holder_verification"] = "UNKNOWN"
+            self._safe_audit("exit3_holder_unknown", component=name,
+                             reason_code=verdict.get("reason_code", ""),
+                             lock_path=verdict.get("lock_path", ""),
+                             lock_present=verdict.get("lock_present", False),
+                             restart_manager_holders=verdict.get("restart_manager_holders"))
+            self._record_diag_safe("exit3_holder_unknown", component=name,
+                                   reason_code=verdict.get("reason_code", ""))
+            return False
+        self._recognized_holders[name] = dict(verdict)
+        self._next_restart[name] = 0.0
+        row.update({
+            "status": "already_running",
+            "pid": None,
+            "exited_at": _iso(now),
+            "last_exit_code": EXIT_ALREADY_RUNNING,
+            "last_error": "",
+            "next_restart_at": "",
+            "already_running_recognized": True,
+            "exit3_holder_verification": "CONFIRMED",
+            "interpreter_pid": verdict.get("interpreter_pid"),
+            "interpreter_started_at": verdict.get("interpreter_started_at") or "",
+        })
+        self._safe_audit(
+            "already_running_recognized", component=name,
+            exit_code=EXIT_ALREADY_RUNNING,
+            recognition_reason=verdict.get("reason_code", "component_healthy_external_lock"),
+            holder_pid=verdict.get("holder_pid"),
+            holder_started_at=verdict.get("holder_started_at", ""),
+            holder_command_line=verdict.get("holder_command_line", ""),
+            interpreter_pid=verdict.get("interpreter_pid"),
+            interpreter_started_at=verdict.get("interpreter_started_at") or "",
+            lock_path=verdict.get("lock_path", ""),
+            lock_present=verdict.get("lock_present", False),
+            restart_manager_holders=verdict.get("restart_manager_holders"),
+            match_basis=verdict.get("match_basis", ""),
+            failures=row.get("failures", 0),
+            restarts=row.get("restarts", 0))
+        return True
+
+    def _verify_recognized_holder(self, name: str) -> bool:
+        """Cheap read-only liveness + creation-time check on a recognized holder."""
+        holder = self._recognized_holders.get(name)
+        if not isinstance(holder, dict):
+            return False
+        pid = holder.get("holder_pid")
+        started = str(holder.get("holder_started_at") or "")
+        try:
+            from . import process_identity
+            return (process_identity.alive(pid) is True
+                    and process_identity.verify_precise(pid, started) is True)
+        except Exception:  # noqa: BLE001 - unknown holder means re-check next cycle
+            return False
 
     def _poll_component(self, name: str, now: float) -> None:
         proc = self._procs.get(name)
         if proc is None:
             row = self._state["components"][name]
+            if name in self._recognized_holders:
+                if self._verify_recognized_holder(name):
+                    row["status"] = "already_running"
+                    return
+                holder = self._recognized_holders.pop(name)
+                row["already_running_recognized"] = False
+                row["exit3_holder_verification"] = ""
+                row["status"] = "stopped"
+                self._safe_audit("already_running_holder_gone", component=name,
+                                 holder_pid=holder.get("holder_pid"))
+                return  # defer spawn to the next cycle
             due = self._next_restart.get(name, 0.0)
             if now < due:
                 row["status"] = "backoff"
@@ -1239,7 +1405,15 @@ class Supervisor:
                 if members:
                     row["job_residual_members"] = members[:16]
             self._close_job_checked(exited_job)
-        self._record_exit(name, code, now, uptime=max(0.0, now - started))
+        uptime = max(0.0, now - started)
+        if (code == EXIT_ALREADY_RUNNING
+                and self._recognize_exit3(name, now, self._commands().get(name, []))):
+            return
+        self._record_exit(
+            name, code, now, uptime=uptime,
+            max_failures=(EXIT3_UNKNOWN_MAX_FAILURES if code == EXIT_ALREADY_RUNNING else None),
+            extra_audit=({"exit3_holder_verification": "UNKNOWN"}
+                         if code == EXIT_ALREADY_RUNNING else None))
 
     def _termination_target(self, name: str, proc: Any,
                             row: dict[str, Any]) -> dict[str, Any]:
@@ -2040,12 +2214,7 @@ class Supervisor:
                                                error=f"{type(poll_exc).__name__}: {poll_exc}")
                 self._state["supervisor"]["cycle"] = cycles
                 self._state["supervisor"]["updated_at"] = _iso(now)
-                try:
-                    self._save_state()
-                except Exception as exc:  # noqa: BLE001 - L3 lock busy must not kill supervisor itself
-                    self._record_lock_diagnostic(exc, exit_path="main_loop_save")
-                    self._safe_audit("state_persist_failed", exit_path="main_loop_save",
-                                     error=f"{type(exc).__name__}: {exc}")
+                self._save_state_cycle()
                 if self.max_cycles is not None and cycles >= self.max_cycles:
                     self._stop_reason = self._stop_reason or "max-cycles"
                     break
@@ -2137,6 +2306,10 @@ def render_status(report: dict) -> str:
             f"pid={row.get('pid')} restarts={row.get('restarts', 0)} "
             f"failures={row.get('failures', 0)}"
         )
+        if row.get("interpreter_pid"):
+            detail += f" interpreter_pid={row['interpreter_pid']}"
+        if row.get("creationflags") is not None:
+            detail += f" creationflags=0x{int(row['creationflags']):x}"
         if row.get("next_restart_at"):
             detail += f" next_restart_at={row['next_restart_at']}"
         if row.get("last_error"):
@@ -2155,6 +2328,7 @@ def render_status(report: dict) -> str:
 __all__ = [
     "SCHEMA", "STATE_SCHEMA", "AUDIT_SCHEMA", "STOP_SCHEMA", "COMPONENTS",
     "EXIT_ALREADY_RUNNING", "EXIT_SHUTDOWN_INCOMPLETE", "LOG_MAX_BYTES", "LOG_BACKUPS", "supervisor_dir",
+    "CONSOLE_ISOLATION_NEW_PROCESS_GROUP", "CONSOLE_ISOLATION_DETACHED", "child_creationflags",
     "STOP_REQUESTS_DIR", "STOP_LOCK_NAME", "stop_requests_dir", "stop_lock_path",
     "stop_file_lock", "execution_stop_path", "read_execution_stop",
     "clear_execution_stop",
