@@ -1,20 +1,25 @@
 """Tests for the optional read-only Rust ``aep-winprobe`` sidecar adapter.
 
-Fault-injection tests run everywhere (mocking ``subprocess.run``).  Real-binary
-golden and Restart Manager tests are skipped automatically when the binary has
+Fault-injection tests run everywhere (mocking ``_execute_sidecar`` / ``Popen``
+and the ``_locked_hash`` handle-lock context).  Real-binary golden, file-lock
+TOCTOU and Restart Manager tests are skipped automatically when the binary has
 not been built or the platform is not Windows.
 """
 from __future__ import annotations
 
 import ast
+import contextlib
 import inspect
+import io
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 try:
     import tomllib
@@ -55,6 +60,19 @@ def _envelope(**overrides):
     return base
 
 
+def _locked_hash_cm(sha: str):
+    @contextlib.contextmanager
+    def _cm(_exe):
+        yield sha
+    return _cm
+
+
+def _exec_cm_returning(rc: int, payload: bytes):
+    def _fake(argv, timeout_s):
+        return rc, payload
+    return _fake
+
+
 class FindBinaryTests(unittest.TestCase):
     def test_explicit_missing_binary_does_not_silently_substitute(self):
         with mock.patch.dict(os.environ, {winprobe.ENV_BINARY: ""}):
@@ -83,9 +101,12 @@ class FaultInjectionFallbackTests(unittest.TestCase):
                 mock.patch.object(winprobe, "WIN32_PLATFORM", True), \
                 mock.patch.object(winprobe, "_snapshot_via_ctypes", side_effect=fake_ctypes):
             with mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")):
-                with mock.patch.object(winprobe, "sha256_file", return_value=sha):
+                with mock.patch.object(winprobe, "_locked_hash", _locked_hash_cm(sha)):
                     if run_side_effect is not None:
-                        with mock.patch.object(winprobe.subprocess, "run", side_effect=run_side_effect):
+                        def _exec_adapter(argv, timeout_s):
+                            res = run_side_effect(argv, timeout=timeout_s)
+                            return res.returncode, res.stdout
+                        with mock.patch.object(winprobe, "_execute_sidecar", side_effect=_exec_adapter):
                             result = winprobe.snapshot_processes(binary=binary, sha256=sha)
                             with self.assertRaises(winprobe.WinprobeError) as ctx:
                                 winprobe.snapshot_processes(binary=binary, sha256=sha, fallback=False)
@@ -179,18 +200,36 @@ class FaultInjectionFallbackTests(unittest.TestCase):
 
     def test_subprocess_invocation_is_no_window_and_no_shell(self):
         captured = {}
+        payload = json.dumps(_envelope()).encode()
 
-        def fake_run(cmd, **kwargs):
-            captured["cmd"] = cmd
-            captured.update(kwargs)
-            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_envelope()).encode(), stderr=b"")
+        class FakePopen:
+            def __init__(self, cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured.update(kwargs)
+                captured["check"] = kwargs.get("check", False)
+                self.stdout = io.BytesIO(payload)
+                self.stderr = io.BytesIO(b"")
+                self.returncode = 0
 
-        with mock.patch.object(winprobe, "WIN32_PLATFORM", True),                 mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")),                 mock.patch.object(winprobe, "sha256_file", return_value="a" * 64):
-            with mock.patch.object(winprobe.subprocess, "run", side_effect=fake_run):
-                out = winprobe.snapshot_processes(sha256="a" * 64)
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def kill(self):
+                self.returncode = -9
+
+        with mock.patch.object(winprobe, "WIN32_PLATFORM", True), \
+                mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")), \
+                mock.patch.object(winprobe, "_locked_hash", _locked_hash_cm("a" * 64)), \
+                mock.patch.object(winprobe.subprocess, "Popen", FakePopen):
+            out = winprobe.snapshot_processes(sha256="a" * 64)
         self.assertEqual(out["source"], "winprobe")
         self.assertIs(captured["shell"], False)
         self.assertIs(captured["check"], False)
+        self.assertIs(captured["stdout"], subprocess.PIPE)
+        self.assertIs(captured["stderr"], subprocess.PIPE)
         if IS_WIN:
             self.assertTrue(captured["creationflags"] & 0x08000000)
             self.assertEqual(captured["startupinfo"].wShowWindow, 0)
@@ -206,10 +245,9 @@ class AccessDeniedSemanticsTests(unittest.TestCase):
         d = _envelope(processes=[item])
         with mock.patch.object(winprobe, "WIN32_PLATFORM", True), \
                 mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")), \
-                mock.patch.object(winprobe, "sha256_file", return_value="a" * 64):
+                mock.patch.object(winprobe, "_locked_hash", _locked_hash_cm("a" * 64)):
             with mock.patch.object(
-                winprobe.subprocess, "run",
-                return_value=subprocess.CompletedProcess(["x"], 0, stdout=json.dumps(d).encode(), stderr=b""),
+                winprobe, "_execute_sidecar", side_effect=_exec_cm_returning(0, json.dumps(d).encode()),
             ):
                 out = winprobe.snapshot_processes(sha256="a" * 64)
         self.assertEqual(out["source"], "winprobe")
@@ -232,10 +270,9 @@ class RestartManagerTests(unittest.TestCase):
                       restart_manager_status=5, error=None),
         ):
             with mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")):
-                with mock.patch.object(winprobe, "sha256_file", return_value="a" * 64):
+                with mock.patch.object(winprobe, "_locked_hash", _locked_hash_cm("a" * 64)):
                     with mock.patch.object(
-                        winprobe.subprocess, "run",
-                        return_value=subprocess.CompletedProcess(["x"], 0, stdout=json.dumps(payload).encode(), stderr=b""),
+                        winprobe, "_execute_sidecar", side_effect=_exec_cm_returning(0, json.dumps(payload).encode()),
                     ):
                         with self.assertRaises(winprobe.WinprobeError) as ctx:
                             winprobe.restart_manager_locks(r"C:\some\file.lock", sha256="a" * 64)
@@ -243,10 +280,9 @@ class RestartManagerTests(unittest.TestCase):
 
     def test_rm_nonzero_exit_raises(self):
         with mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")):
-            with mock.patch.object(winprobe, "sha256_file", return_value="a" * 64):
+            with mock.patch.object(winprobe, "_locked_hash", _locked_hash_cm("a" * 64)):
                 with mock.patch.object(
-                    winprobe.subprocess, "run",
-                    return_value=subprocess.CompletedProcess(["x"], 1, stdout=b"", stderr=b"bad"),
+                    winprobe, "_execute_sidecar", side_effect=_exec_cm_returning(1, b""),
                 ):
                     with self.assertRaises(winprobe.WinprobeError) as ctx:
                         winprobe.restart_manager_locks(r"C:\some\file.lock", sha256="a" * 64)
@@ -375,11 +411,26 @@ class TreeVerificationTests(unittest.TestCase):
 
 class SafetyGuardTests(unittest.TestCase):
     def test_adapter_has_no_kill_or_network_capability(self):
+        # R16 dual-approved scope: the ONLY permitted process-kill call in the
+        # adapter is proc.kill() on the owned Popen handle inside
+        # _kill_own_sidecar (reaping our own sidecar on timeout/overflow).
+        # Every target/external process termination API stays hard-banned.
         src_path = Path(winprobe.__file__)
         text = src_path.read_text(encoding="utf-8")
         tree = ast.parse(text)
+        parents = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                parents[child] = parent
+
+        def enclosing_func(node):
+            cur = parents.get(node)
+            while cur is not None and not isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                cur = parents.get(cur)
+            return cur.name if cur is not None else None
+
         banned_imports = {"socket", "urllib", "http", "requests", "ftplib", "smtplib", "asyncio"}
-        banned_calls = {"kill", "terminate", "send_signal", "TerminateProcess", "killpg", "system", "popen"}
+        always_banned_calls = {"terminate", "send_signal", "TerminateProcess", "killpg", "system", "popen"}
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -390,7 +441,28 @@ class SafetyGuardTests(unittest.TestCase):
                 func = node.func
                 name = func.attr if isinstance(func, ast.Attribute) else (
                     func.id if isinstance(func, ast.Name) else None)
-                self.assertNotIn(name, banned_calls)
+                self.assertNotIn(name, always_banned_calls)
+                if name == "kill":
+                    self.assertEqual(enclosing_func(node), "_kill_own_sidecar")
+                    self.assertIsInstance(func, ast.Attribute)
+                    self.assertIsInstance(func.value, ast.Name)
+                    self.assertEqual(func.value.id, "proc")
+                    self.assertEqual(node.args, [])
+                    self.assertEqual(node.keywords, [])
+                if name == "_kill_own_sidecar":
+                    self.assertEqual(enclosing_func(node), "_execute_sidecar")
+                    self.assertEqual(len(node.args), 1)
+                    self.assertIsInstance(node.args[0], ast.Name)
+                    self.assertEqual(node.args[0].id, "proc")
+                if name == "Popen":
+                    self.assertEqual(enclosing_func(node), "_execute_sidecar")
+                    kw = {k.arg: k.value for k in node.keywords}
+                    self.assertIsInstance(kw.get("shell"), ast.Constant)
+                    self.assertIs(kw["shell"].value, False)
+        # Popen may ONLY be invoked from _execute_sidecar; subprocess.run banned.
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "run" and isinstance(node.value, ast.Name):
+                self.assertNotEqual(node.value.id, "subprocess")
         for token in ("TerminateProcess", "taskkill", "Stop-Process", "PROCESS_TERMINATE", "RmShutdown"):
             self.assertNotIn(token, text)
 
@@ -434,7 +506,7 @@ class R13SecurityHardeningTests(unittest.TestCase):
     def test_missing_sha256_never_executes_binary(self):
         clean_env = {k: v for k, v in os.environ.items() if k != winprobe.ENV_SHA256}
         with mock.patch.dict(os.environ, clean_env, clear=True):
-            with mock.patch.object(winprobe.subprocess, "run", wraps=winprobe.subprocess.run) as spy:
+            with mock.patch.object(winprobe, "_execute_sidecar", wraps=winprobe._execute_sidecar) as spy:
                 res = winprobe.snapshot_processes(binary=str(EXE_PATH) if HAS_BINARY else "x.exe")
                 self.assertEqual(res["source"], "ctypes")
                 self.assertEqual(res["fallback_reason"], "sha256_required")
@@ -457,7 +529,7 @@ class R13SecurityHardeningTests(unittest.TestCase):
                 if found is not None:
                     self.assertNotEqual(found, decoy.resolve())
                 # Even explicit decoy path is never executed when hash is missing/wrong.
-                with mock.patch.object(winprobe.subprocess, "run", wraps=winprobe.subprocess.run) as spy:
+                with mock.patch.object(winprobe, "_execute_sidecar", wraps=winprobe._execute_sidecar) as spy:
                     r1 = winprobe.snapshot_processes(binary=str(decoy))
                     r2 = winprobe.snapshot_processes(binary=str(decoy), sha256="0" * 64)
                     self.assertEqual(r1["source"], "ctypes")
@@ -486,10 +558,9 @@ class R13SecurityHardeningTests(unittest.TestCase):
                 pass
             d = _envelope(processes=[item])
             with mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")):
-                with mock.patch.object(winprobe, "sha256_file", return_value="a" * 64):
+                with mock.patch.object(winprobe, "_locked_hash", _locked_hash_cm("a" * 64)):
                     with mock.patch.object(
-                        winprobe.subprocess, "run",
-                        return_value=subprocess.CompletedProcess(["x"], 0, stdout=json.dumps(d).encode(), stderr=b""),
+                        winprobe, "_execute_sidecar", side_effect=_exec_cm_returning(0, json.dumps(d).encode()),
                     ):
                         res = winprobe.snapshot_processes(sha256="a" * 64)
                         self.assertEqual(res["source"], "ctypes", (field, bad_val))
@@ -577,6 +648,273 @@ class GoogleP2ClosureTests(unittest.TestCase):
         src = inspect.getsource(winprobe._snapshot_via_ctypes)
         self.assertIn("else None", src)
         self.assertNotIn("ProcessIdToSessionId(pid, ctypes.byref(sid)) else 0", src)
+
+class R16VersionAndProvenanceTests(unittest.TestCase):
+    def test_tool_version_three_way_sync_and_schema_unchanged(self):
+        main_rs = (CRATE_DIR / "src" / "main.rs").read_text(encoding="utf-8")
+        cargo_toml = (CRATE_DIR / "Cargo.toml").read_text(encoding="utf-8")
+        cargo_lock = (CRATE_DIR / "Cargo.lock").read_text(encoding="utf-8")
+        toolchain = (CRATE_DIR / "rust-toolchain.toml").read_text(encoding="utf-8")
+        m_rust = re.search(r'const\s+TOOL_VERSION:\s*&str\s*=\s*"([^"]+)"', main_rs)
+        self.assertIsNotNone(m_rust)
+        self.assertEqual(m_rust.group(1), winprobe.EXPECTED_TOOL_VERSION)
+        self.assertEqual(winprobe.EXPECTED_TOOL_VERSION, "0.2.0")
+        if tomllib is not None:
+            self.assertEqual(tomllib.loads(cargo_toml)["package"]["version"], winprobe.EXPECTED_TOOL_VERSION)
+        else:
+            m_cargo = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml)
+            self.assertIsNotNone(m_cargo)
+            self.assertEqual(m_cargo.group(1), winprobe.EXPECTED_TOOL_VERSION)
+        self.assertIn(f'name = "aep-winprobe"\nversion = "{winprobe.EXPECTED_TOOL_VERSION}"', cargo_lock)
+        self.assertIn('channel = "1.101.0"', toolchain)
+        self.assertEqual(winprobe.SCHEMA, "aep-winprobe-v1")
+        self.assertIn('const SCHEMA: &str = "aep-winprobe-v1"', main_rs)
+
+    def test_main_rs_uses_effective_return_len_not_min_clamp(self):
+        main_rs = (CRATE_DIR / "src" / "main.rs").read_text(encoding="utf-8")
+        self.assertIn("fn effective_return_len(ret_len: u32, buf_len: usize) -> Option<usize>", main_rs)
+        self.assertIn("cmd_string_offset(effective_len, length, max_length, ptr_addr, base)", main_rs)
+        fn_body = main_rs.split("fn effective_return_len", 1)[1].split("\n}", 1)[0]
+        self.assertIn("reported > buf_len", fn_body)
+        self.assertIn("effective < 16", fn_body)
+        self.assertNotIn(".min(", fn_body)
+        self.assertIn("let effective = if reported == 0 { buf_len } else { reported };", fn_body)
+
+    def test_verify_script_hash_sum_and_tamper_detection(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "verify_winprobe_release", REPO_ROOT / "scripts" / "verify_winprobe_release.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        report = mod.check_versions(REPO_ROOT)
+        self.assertEqual(report["schema"], "aep-winprobe-v1")
+        self.assertEqual(report["rust_channel"], "1.101.0")
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+            exe = Path(td) / "aep-winprobe.exe"
+            exe.write_bytes(b"MZ fake binary for hash test" * 100)
+            digest = mod.write_and_verify_sums(exe, Path(td) / "SHA256SUMS")
+            self.assertEqual(digest, winprobe.sha256_file(exe))
+            self.assertEqual(mod.main(["--repo-root", str(REPO_ROOT), "--exe", str(exe)]), 0)
+            exe.write_bytes(exe.read_bytes() + b"tampered")
+            with self.assertRaises(SystemExit):
+                mod.main(["--repo-root", str(REPO_ROOT), "--exe", str(exe)])
+            # Rewriting sums fixes legitimately rebuilt file, and --expect-sha256 mismatch fails closed.
+            mod.write_and_verify_sums(exe, Path(td) / "SHA256SUMS")
+            with self.assertRaises(SystemExit):
+                mod.main(["--repo-root", str(REPO_ROOT), "--exe", str(exe), "--expect-sha256", "0" * 64])
+
+    def test_workflow_pins_actions_and_attests_exact_binary(self):
+        wf = (REPO_ROOT / ".github" / "workflows" / "winprobe-sidecar-release.yml").read_text(encoding="utf-8")
+        self.assertIn("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", wf)
+        self.assertIn("actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6", wf)
+        self.assertIn("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", wf)
+        self.assertNotRegex(wf, r"uses:\s*[^\s]+@v\d")
+        self.assertIn("attestations: write", wf)
+        self.assertIn("id-token: write", wf)
+        self.assertRegex(wf, r"(?m)^permissions:\n  contents: read$")
+        self.assertIn("subject-path: native/aep-winprobe/target/x86_64-pc-windows-msvc/release/aep-winprobe.exe", wf)
+        self.assertIn("cargo +1.101.0 build --release --locked --offline", wf)
+        self.assertIn("--signer-workflow", wf)
+        self.assertIn("--source-digest", wf)
+        # Existing general test workflow must NOT gain attestation/id-token scopes.
+        test_wf = (REPO_ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        self.assertNotIn("attestations: write", test_wf)
+        self.assertNotIn("id-token: write", test_wf)
+
+
+class BoundedOutputUnitTests(unittest.TestCase):
+    """T1-T6 bounded pipe reader tests (run cross-platform via fake Popen)."""
+
+    class _FakePopen:
+        def __init__(self, out=b"", err=b"", rc=0, hang=False, out_stream=None):
+            self.stdout = out_stream if out_stream is not None else io.BytesIO(out)
+            self.stderr = io.BytesIO(err)
+            self.returncode = rc
+            self._hang = hang
+            self._killed = False
+            self.kill_calls = 0
+            self.wait_timeouts = []
+
+        def poll(self):
+            if self._hang and not self._killed:
+                return None
+            return self.returncode
+
+        def wait(self, timeout=None):
+            self.wait_timeouts.append(timeout)
+            if self._hang and not self._killed:
+                raise subprocess.TimeoutExpired("fake", timeout)
+            return self.returncode
+
+        def kill(self):
+            self.kill_calls += 1
+            self._killed = True
+
+    def _run_with_fake(self, fake, timeout=2.0):
+        with mock.patch.object(winprobe.subprocess, "Popen", return_value=fake):
+            return winprobe._execute_sidecar(["fake-sidecar"], timeout)
+
+    def test_t1_normal_json_via_run_winprobe(self):
+        fake = self._FakePopen(out=json.dumps(_envelope()).encode())
+        with mock.patch.object(winprobe, "WIN32_PLATFORM", True), \
+                mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")), \
+                mock.patch.object(winprobe, "_locked_hash", _locked_hash_cm("a" * 64)), \
+                mock.patch.object(winprobe.subprocess, "Popen", return_value=fake):
+            out = winprobe.run_winprobe(["process-snapshot"], sha256="a" * 64)
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["tool_version"], winprobe.EXPECTED_TOOL_VERSION)
+        self.assertEqual(fake.kill_calls, 0)
+
+    def test_t2_exact_stdout_and_stderr_limits_pass(self):
+        out_payload = b"A" * winprobe.MAX_STDOUT_BYTES
+        fake = self._FakePopen(out=out_payload, err=b"E" * winprobe.MAX_STDERR_BYTES)
+        rc, got = self._run_with_fake(fake)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(got), winprobe.MAX_STDOUT_BYTES)
+        self.assertEqual(fake.kill_calls, 0)
+
+    def test_t3_stdout_limit_plus_one_overflow_kills_own_proc_once(self):
+        fake = self._FakePopen(out=b"A" * (winprobe.MAX_STDOUT_BYTES + 1))
+        t0 = time.monotonic()
+        with self.assertRaises(winprobe.WinprobeError) as ctx:
+            self._run_with_fake(fake, timeout=5.0)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(ctx.exception.reason, "output_too_large")
+        self.assertEqual(ctx.exception.detail, "stdout")
+        self.assertEqual(fake.kill_calls, 1)
+        self.assertLess(elapsed, 4.0)
+        self.assertTrue(fake.wait_timeouts and fake.wait_timeouts[0] <= 2.0)
+
+    def test_t4_stderr_overflow_and_priority_over_nonzero_exit(self):
+        fake_err = self._FakePopen(err=b"E" * (winprobe.MAX_STDERR_BYTES + 1))
+        with self.assertRaises(winprobe.WinprobeError) as ctx:
+            self._run_with_fake(fake_err)
+        self.assertEqual(ctx.exception.reason, "output_too_large")
+        self.assertEqual(ctx.exception.detail, "stderr")
+        self.assertEqual(fake_err.kill_calls, 1)
+
+        # Overflow must beat nonzero_exit even when child exits rc=3.
+        fake_rc3 = self._FakePopen(out=b"A" * (winprobe.MAX_STDOUT_BYTES + 1), rc=3)
+        with mock.patch.object(winprobe, "WIN32_PLATFORM", True), \
+                mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")), \
+                mock.patch.object(winprobe, "_locked_hash", _locked_hash_cm("a" * 64)), \
+                mock.patch.object(winprobe.subprocess, "Popen", return_value=fake_rc3):
+            with self.assertRaises(winprobe.WinprobeError) as ctx2:
+                winprobe.run_winprobe(["process-snapshot"], sha256="a" * 64)
+        self.assertEqual(ctx2.exception.reason, "output_too_large")
+
+    def test_t5_wall_timeout_kills_own_proc_and_reports_timeout(self):
+        fake = self._FakePopen(hang=True)
+        t0 = time.monotonic()
+        with self.assertRaises(winprobe.WinprobeError) as ctx:
+            self._run_with_fake(fake, timeout=0.25)
+        self.assertEqual(ctx.exception.reason, "timeout")
+        self.assertEqual(fake.kill_calls, 1)
+        self.assertLess(time.monotonic() - t0, 3.0)
+
+        fake2 = self._FakePopen(hang=True)
+        with mock.patch.object(winprobe, "WIN32_PLATFORM", True), \
+                mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")), \
+                mock.patch.object(winprobe, "_snapshot_via_ctypes", side_effect=lambda: _envelope()), \
+                mock.patch.object(winprobe, "_locked_hash", _locked_hash_cm("a" * 64)), \
+                mock.patch.object(winprobe.subprocess, "Popen", return_value=fake2):
+            res = winprobe.snapshot_processes(sha256="a" * 64)
+            self.assertEqual(res["source"], "ctypes")
+            self.assertEqual(res["fallback_reason"], "timeout")
+
+    def test_t6_inherited_pipe_delayed_eof_never_deadlocks_or_reports_success(self):
+        release = threading.Event()
+
+        class BlockingStream:
+            def read(self, _n=-1):
+                release.wait(timeout=30)
+                return b""
+
+            def close(self):
+                pass
+
+        fake = self._FakePopen(rc=0, out_stream=BlockingStream())
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(winprobe.WinprobeError) as ctx:
+                self._run_with_fake(fake, timeout=2.0)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(ctx.exception.reason, "reader_timeout")
+            self.assertLess(elapsed, 4.0, f"delayed EOF blocked too long: {elapsed:.2f}s")
+            self.assertEqual(fake.kill_calls, 0)
+        finally:
+            release.set()
+            time.sleep(0.05)
+
+    def test_module_has_no_subprocess_run_call_and_only_one_popen_site(self):
+        tree = ast.parse(Path(winprobe.__file__).read_text(encoding="utf-8"))
+        popen_calls = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr == "Popen":
+                    popen_calls.append(node)
+                if node.func.attr == "run" and isinstance(node.func.value, ast.Name):
+                    self.assertNotEqual(node.func.value.id, "subprocess")
+        self.assertEqual(len(popen_calls), 1)
+
+
+@unittest.skipUnless(IS_WIN and HAS_BINARY, "requires built binary on Windows")
+class WindowsLockAndRealPipeIntegrationTests(unittest.TestCase):
+    def test_real_v020_sidecar_and_toctou_handle_lock_rename_delete_block(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            copy_exe = tmp / "probe-copy.exe"
+            moved_exe = tmp / "probe-moved.exe"
+            shutil.copy2(EXE_PATH, copy_exe)
+            sha = winprobe.sha256_file(copy_exe)
+
+            with winprobe._locked_hash(copy_exe) as locked_sha:
+                self.assertEqual(locked_sha, sha)
+                # T2: rename while lock held must fail (sharing violation WinError 32).
+                with self.assertRaises(OSError):
+                    os.rename(str(copy_exe), str(moved_exe))
+                # T3: delete while lock held must fail.
+                with self.assertRaises(OSError):
+                    os.remove(str(copy_exe))
+                # T1: real Rust sidecar spawns and runs while lock handle is open.
+                out = winprobe.run_winprobe(["process-snapshot", "--format", "json"],
+                                            binary=copy_exe, sha256=sha)
+                self.assertEqual(out["tool_version"], "0.2.0")
+                self.assertEqual(out["schema"], "aep-winprobe-v1")
+                self.assertEqual(out["status"], "ok")
+                self.assertGreater(out["process_count"], 0)
+
+            # Handle released: rename and delete now succeed (no handle leak).
+            self.assertTrue(copy_exe.is_file())
+            os.rename(str(copy_exe), str(moved_exe))
+            self.assertTrue(moved_exe.is_file())
+            os.remove(str(moved_exe))
+            self.assertFalse(moved_exe.exists())
+
+    def test_real_child_timeout_overflow_and_inherited_pipe_reaped(self):
+        t0 = time.monotonic()
+        with self.assertRaises(winprobe.WinprobeError) as ctx:
+            winprobe._execute_sidecar(
+                [sys.executable, "-I", "-B", "-c", "import time; time.sleep(30)"], 0.4
+            )
+        self.assertEqual(ctx.exception.reason, "timeout")
+        self.assertLess(time.monotonic() - t0, 6.0)
+
+        code_out = "import sys; sys.stdout.buffer.write(b'A'*(18*1024*1024)); sys.stdout.flush()"
+        t0 = time.monotonic()
+        with self.assertRaises(winprobe.WinprobeError) as ctx2:
+            winprobe._execute_sidecar([sys.executable, "-I", "-B", "-c", code_out], 15.0)
+        self.assertEqual(ctx2.exception.reason, "output_too_large")
+        self.assertEqual(ctx2.exception.detail, "stdout")
+        self.assertLess(time.monotonic() - t0, 12.0)
+
+        code_err = "import sys; sys.stderr.buffer.write(b'B'*(70*1024)); sys.stderr.flush()"
+        with self.assertRaises(winprobe.WinprobeError) as ctx3:
+            winprobe._execute_sidecar([sys.executable, "-I", "-B", "-c", code_err], 15.0)
+        self.assertEqual(ctx3.exception.reason, "output_too_large")
+        self.assertEqual(ctx3.exception.detail, "stderr")
+
 
 if __name__ == "__main__":
     unittest.main()

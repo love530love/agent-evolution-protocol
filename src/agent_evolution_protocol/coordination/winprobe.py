@@ -11,13 +11,21 @@ handshakes back JSON with schema ``aep-winprobe-v1``.
 
 Trust & failure contract
 ------------------------
-* Strictly read-only.  This module never terminates or signals a process and
-  never writes to the target system; it only opens processes with
-  ``PROCESS_QUERY_LIMITED_INFORMATION``.
+* Strictly read-only toward targets.  This module never terminates or signals
+  any target or external process and never writes to the target system; it only
+  opens processes with ``PROCESS_QUERY_LIMITED_INFORMATION``.  Sole exception:
+  if the sidecar child process spawned by this very call exceeds its wall-clock
+  deadline or its bounded stdout/stderr pipe cap, that exact child process handle
+  is reaped via ``proc.kill()`` on the owned ``Popen`` object (never by name,
+  never by PID lookup, never by process-tree kill or shell utilities).
 * Binary trust is enforced in code, not left to deployment hygiene: the
   sidecar is NEVER executed without an expected SHA-256 (argument or
-  ``AEP_WINPROBE_SHA256``) matching the executable file.  Missing hash,
-  mismatched hash, or missing binary all fall back to the ctypes reader
+  ``AEP_WINPROBE_SHA256``) matching the executable file.  On Windows the binary
+  is opened with ``CreateFileW`` (``GENERIC_READ``, ``FILE_SHARE_READ`` only —
+  no write/delete sharing) and hashed through that locked handle, which stays
+  open across the spawn so a verified binary cannot be renamed/deleted/replaced
+  before launch.  Missing hash, mismatched hash, lock open failure, or missing
+  binary all fall back to the ctypes reader
   (``source="ctypes"``, ``fallback_reason=...``).  No ``PATH`` lookup is done.
 * The sidecar is an *optimisation/isolation*, not a dependency of correctness:
   non-zero exit, timeout, garbage/truncated JSON, wrong schema/version or
@@ -34,6 +42,7 @@ Trust & failure contract
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -42,12 +51,20 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import time
 
 SCHEMA = "aep-winprobe-v1"
-EXPECTED_TOOL_VERSION = "0.1.0"
+EXPECTED_TOOL_VERSION = "0.2.0"
 ENV_BINARY = "AEP_WINPROBE_PATH"
 ENV_SHA256 = "AEP_WINPROBE_SHA256"
 DEFAULT_TIMEOUT = 5.0
+MAX_STDOUT_BYTES = 16 * 1024 * 1024
+MAX_STDERR_BYTES = 64 * 1024
+GENERIC_READ = 0x80000000
+FILE_SHARE_READ = 0x1
+OPEN_EXISTING = 3
+FILE_ATTRIBUTE_NORMAL = 0x80
 
 # Module-level platform flag (patched in unit tests; never patch os.name).
 WIN32_PLATFORM = os.name == "nt"
@@ -198,6 +215,187 @@ def _expected_sha256(sha256: str | None) -> str:
     return text.lower()
 
 
+@contextlib.contextmanager
+def _locked_hash(exe: Path):
+    """Yield the SHA-256 of ``exe`` while holding an anti-replace file lock.
+
+    On Windows the file is opened with ``GENERIC_READ`` and ``FILE_SHARE_READ``
+    ONLY (no ``FILE_SHARE_WRITE``/``FILE_SHARE_DELETE``, and never the invalid
+    ``0x8`` share bit).  Holding this handle open blocks external rename and
+    delete of ``exe`` while still permitting ``CreateProcess`` to execute it.
+    The handle remains open for the duration of the ``with`` body so the caller
+    can hash-verify and spawn inside the same critical section.
+
+    Off Windows (only reachable in cross-platform unit tests that patch
+    ``WIN32_PLATFORM``) falls back to plain read-only hashing.
+    """
+    if os.name != "nt":
+        yield sha256_file(exe)
+        return
+    import msvcrt  # stdlib, Windows-only; never imported at module top level
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = k32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    close_handle = k32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+
+    raw_h = create_file(
+        str(exe), GENERIC_READ, FILE_SHARE_READ, None,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None,
+    )
+    if raw_h is None or int(raw_h) in (0, INVALID_HANDLE_VALUE):
+        raise WinprobeError("lock_open_failed", f"CreateFileW err={ctypes.get_last_error()}")
+    h = int(raw_h)
+    fd = None
+    fh = None
+    try:
+        fd = msvcrt.open_osfhandle(h, os.O_RDONLY)
+        fh = os.fdopen(fd, "rb")
+        fd = None  # file object now owns fd and underlying HANDLE
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+        yield digest.hexdigest()
+    finally:
+        if fh is not None:
+            fh.close()
+        elif fd is not None:
+            os.close(fd)
+        else:
+            close_handle(h)
+
+
+def _kill_own_sidecar(proc) -> None:
+    """Kill ONLY the exact sidecar child handle spawned by this call.
+
+    Never called on a PID/name lookup and never on a process tree.
+    """
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _pipe_reader(stream, buf: bytearray, limit: int, channel: str,
+                 overflow: threading.Event, overflow_channel: list) -> None:
+    """Drain ``stream`` into bounded ``buf``; flag and stop on limit overflow."""
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                return
+            remaining = limit - len(buf)
+            if len(chunk) > remaining:
+                if remaining > 0:
+                    buf.extend(chunk[:remaining])
+                overflow_channel.append(channel)
+                overflow.set()
+                return
+            buf.extend(chunk)
+    except Exception:
+        # Broken pipe / closed handle: main loop decides outcome from exit code.
+        return
+
+
+def _execute_sidecar(argv: list[str], timeout_s: float) -> tuple[int, bytes]:
+    """Spawn sidecar once with bounded stdout/stderr readers and wall deadline.
+
+    Returns ``(returncode, stdout_bytes)``.  Raises ``WinprobeError`` with
+    ``output_too_large`` (detail ``stdout``/``stderr``), ``timeout`` or
+    ``reader_timeout`` (child exited but pipe EOF never arrived within bounded
+    grace — never reported as a normal complete exit).  Never kills a tree.
+    """
+    try:
+        budget = float(timeout_s)
+    except (TypeError, ValueError):
+        budget = DEFAULT_TIMEOUT
+    if budget <= 0:
+        budget = 0.001
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        shell=False,
+        **_no_window_kwargs(),
+    )
+    out_buf = bytearray()
+    err_buf = bytearray()
+    overflow = threading.Event()
+    overflow_channel: list[str] = []
+    t_out = threading.Thread(
+        target=_pipe_reader,
+        args=(proc.stdout, out_buf, MAX_STDOUT_BYTES, "stdout", overflow, overflow_channel),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_pipe_reader,
+        args=(proc.stderr, err_buf, MAX_STDERR_BYTES, "stderr", overflow, overflow_channel),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + budget
+    kill_cause = None
+    while True:
+        if overflow.is_set():
+            ch = overflow_channel[0] if overflow_channel else "stdout"
+            kill_cause = ("output_too_large", ch)
+            break
+        rc = proc.poll()
+        if rc is not None:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            kill_cause = ("timeout", f"exceeded {timeout_s}s")
+            break
+        time.sleep(min(0.02, max(0.001, remaining)))
+
+    if kill_cause is not None:
+        _kill_own_sidecar(proc)
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+    # Bounded reader join — never block forever on a pipe write handle inherited
+    # by a descendant of the sidecar.  Streams are closed only after their reader
+    # thread has exited (closing a stream mid-read can block on its internal lock).
+    grace = 1.0 if kill_cause is None else 0.5
+    t_out.join(timeout=grace)
+    t_err.join(timeout=grace)
+    t_out_alive = t_out.is_alive()
+    t_err_alive = t_err.is_alive()
+    if not t_out_alive and proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+    if not t_err_alive and proc.stderr is not None:
+        try:
+            proc.stderr.close()
+        except Exception:
+            pass
+
+    if kill_cause is not None:
+        if kill_cause[0] == "output_too_large":
+            raise WinprobeError("output_too_large", kill_cause[1])
+        raise WinprobeError("timeout", kill_cause[1])
+    if overflow.is_set():
+        ch = overflow_channel[0] if overflow_channel else "stdout"
+        raise WinprobeError("output_too_large", ch)
+    if t_out_alive or t_err_alive:
+        raise WinprobeError("reader_timeout", "pipe EOF not received after child exit")
+    return int(proc.returncode), bytes(out_buf)
+
+
 def run_winprobe(args: list[str], *, binary=None, sha256: str | None = None,
                  timeout: float = DEFAULT_TIMEOUT) -> dict:
     """Run the sidecar once (SHA-256 mandatory) and return its validated JSON."""
@@ -207,28 +405,19 @@ def run_winprobe(args: list[str], *, binary=None, sha256: str | None = None,
     exe = find_binary(binary)
     if exe is None:
         raise WinprobeError("binary_not_found", str(binary or ""))
-    actual = sha256_file(exe)
-    if actual.lower() != expected_sha:
-        raise WinprobeError("sha256_mismatch", f"expected {expected_sha}, got {actual}")
     try:
-        proc = subprocess.run(
-            [str(exe), *args],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=float(timeout),
-            shell=False,
-            check=False,
-            **_no_window_kwargs(),
-        )
+        with _locked_hash(exe) as actual:
+            if actual.lower() != expected_sha:
+                raise WinprobeError("sha256_mismatch", f"expected {expected_sha}, got {actual}")
+            rc, stdout_bytes = _execute_sidecar([str(exe), *args], float(timeout))
     except subprocess.TimeoutExpired as exc:
         raise WinprobeError("timeout", f"exceeded {timeout}s") from exc
     except OSError as exc:
         raise WinprobeError("spawn_failed", repr(exc)) from exc
-    if proc.returncode != 0:
-        raise WinprobeError("nonzero_exit", f"rc={proc.returncode}")
+    if rc != 0:
+        raise WinprobeError("nonzero_exit", f"rc={rc}")
     try:
-        text = proc.stdout.decode("utf-8", errors="strict")
+        text = stdout_bytes.decode("utf-8", errors="strict")
         data = json.loads(text, parse_constant=_reject_json_constant)
     except Exception as exc:
         raise WinprobeError("invalid_json", repr(exc)) from exc

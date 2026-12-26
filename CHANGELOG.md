@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.7.32 — aep-winprobe v0.2.0 Hardening and SLSA Build Provenance (R16)
+
+Implements the dual-AI approved R16 scope on top of `0.7.31` (branch review and full
+CI required before fast-forward to `main`; Rust sidecar `tool_version` bumped to
+`0.2.0` while wire `schema` stays `aep-winprobe-v1`):
+
+- **Class-60 `ReturnLength` bound (`main.rs`)**: `effective_return_len` rejects
+  non-zero `ret_len > buf.len()` outright (no `min()` masking) and `effective_len < 16`,
+  falls back to `buf.len()` only when `ret_len == 0`, and passes `effective_len` into
+  `cmd_string_offset` (new Rust unit tests; `cargo test` 6/6 green on Rust `1.101.0`).
+- **Handle-locked TOCTOU-safe hashing (`winprobe.py::_locked_hash`)**: on Windows opens
+  the binary via `CreateFileW(GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING)` (no write or
+  delete share, never invalid `0x8` flag), hashes through that handle and holds it open
+  across spawn. Verified on real Windows: spawn succeeds under lock, rename/delete fail
+  with sharing violation while locked, and succeed after release (no handle leak).
+- **Bounded stdout/stderr and wall deadline (`winprobe.py::_execute_sidecar`)**: replaces
+  unbounded `subprocess.run` buffering with streaming reader threads (`stdout` cap
+  16 MiB, `stderr` cap 64 KiB) and a wall-clock deadline. Timeout/overflow reaps ONLY the
+  exact owned child `Popen` handle (`_kill_own_sidecar` -> `proc.kill()`, never by name,
+  PID lookup, tree or shell utility). `output_too_large` (detail `stdout`/`stderr`) takes
+  precedence over `nonzero_exit`; bounded reader `join` after child exit fails closed with
+  `reader_timeout` rather than deadlocking on inherited pipe handles or reporting success.
+  All pre-existing fault-injection/fallback assertions preserved; `test_coord_live.py`
+  untouched. `SafetyGuardTests` AST guard narrowed explicitly to the single audited
+  `_kill_own_sidecar` helper (argument must be local `proc`; all other kill/terminate APIs,
+  network imports, and `subprocess.run` remain banned).
+- **S1 supply-chain provenance**: new isolated workflow
+  `.github/workflows/winprobe-sidecar-release.yml` (top-level `contents: read`; job-scoped
+  `attestations: write` + `id-token: write`) builds `aep-winprobe.exe` on `windows-latest`
+  from the exact `GITHUB_SHA` with Rust `1.101.0` (`--locked --offline`, zero crate deps),
+  verifies version/toolchain tri-sync and `SHA256SUMS` (`scripts/verify_winprobe_release.py`),
+  attests via pinned `actions/attest` (`actions/checkout`, `actions/attest`,
+  `actions/upload-artifact` all pinned to full 40-char commit SHAs), verifies the attestation
+  with `gh attestation verify --signer-workflow ... --source-digest ...`, and on `winprobe-v*`
+  tag pushes uploads + re-downloads + hash-verifies Release assets. No cosign, no system
+  trust-store changes, no Defender exclusions, no runtime network provenance lookup,
+  `native/` still excluded from core wheel.
+
 ## 0.7.31 — Cross-platform CI Hotfix for winprobe Sidecar (supersedes 0.7.30)
 
 Cross-platform GitHub Actions (`ubuntu-latest` + `windows-latest` on Python `3.10` and

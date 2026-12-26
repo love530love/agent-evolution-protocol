@@ -6,7 +6,7 @@ Optional short-lived, strictly read-only Windows process probe. Lives **outside*
 - **Interfaces (only two)**:
   - `aep-winprobe.exe process-snapshot [--format json]`
   - `aep-winprobe.exe restart-manager-locks --path <file>`
-- **Schema**: `aep-winprobe-v1`, `tool_version = "0.1.0"`.
+- **Schema**: `aep-winprobe-v1`, `tool_version = "0.2.0"`.
 - **Dependencies**: zero crates.io crates (`Cargo.lock` contains only this package).
 - **CRT**: `+crt-static` (`.cargo/config.toml`) — verified binary imports only
   `KERNEL32.dll`, `ntdll.dll`, `dbghelp.dll`, `api-ms-win-core-synch-l1-2-0.dll`

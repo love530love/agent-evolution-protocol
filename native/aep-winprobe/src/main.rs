@@ -24,7 +24,7 @@ use win32::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-const TOOL_VERSION: &str = "0.1.0";
+const TOOL_VERSION: &str = "0.2.0";
 const SCHEMA: &str = "aep-winprobe-v1";
 const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
 const INITIAL_CMD_BUF: usize = 64 * 1024;
@@ -176,6 +176,25 @@ fn cmd_string_offset(buf_len: usize, length: usize, max_length: usize, ptr_addr:
     Ok(offset)
 }
 
+/// Validate `ReturnLength` for class 60 (`UNICODE_STRING` lives in caller buffer).
+///
+/// Some Windows builds leave `ret_len == 0` on `STATUS_SUCCESS` for class 60; in
+/// that case fall back to the caller's buffer length.  A non-zero `ret_len` larger
+/// than our allocation or smaller than the 16-byte header is rejected outright
+/// (never clamped with `min()`), so string offsets are only checked against the
+/// kernel-reported valid prefix.
+fn effective_return_len(ret_len: u32, buf_len: usize) -> Option<usize> {
+    let reported = ret_len as usize;
+    if reported > buf_len {
+        return None;
+    }
+    let effective = if reported == 0 { buf_len } else { reported };
+    if effective < 16 {
+        return None;
+    }
+    Some(effective)
+}
+
 /// Query ProcessCommandLineInformation (class 60) with strict bounds checks.
 ///
 /// Unlike naive ctypes readers, we NEVER dereference a pointer outside the
@@ -218,9 +237,10 @@ fn query_command_line(h: HANDLE) -> (Option<String>, &'static str, Option<u32>) 
             return (None, "query_failed", Some(st as u32));
         }
         // UNICODE_STRING on x64: Length @0 (u16), MaximumLength @2 (u16), Buffer @8 (usize).
-        if buf.len() < 16 {
-            return (None, "invalid_string", None);
-        }
+        let effective_len = match effective_return_len(ret_len, buf.len()) {
+            Some(v) => v,
+            None => return (None, "invalid_string", None),
+        };
         let length = u16::from_le_bytes([buf[0], buf[1]]) as usize;
         let max_length = u16::from_le_bytes([buf[2], buf[3]]) as usize;
         let mut ptr_bytes = [0u8; 8];
@@ -228,7 +248,7 @@ fn query_command_line(h: HANDLE) -> (Option<String>, &'static str, Option<u32>) 
         let ptr_addr = usize::from_le_bytes(ptr_bytes);
 
         let base = buf.as_ptr() as usize;
-        let offset = match cmd_string_offset(buf.len(), length, max_length, ptr_addr, base) {
+        let offset = match cmd_string_offset(effective_len, length, max_length, ptr_addr, base) {
             Ok(off) => off,
             Err("empty") => return (None, "empty", None),
             Err(reason) => return (None, reason, None),
@@ -694,6 +714,22 @@ mod tests {
         assert_eq!(cmd_string_offset(usize::MAX, 64, 64, usize::MAX - 8, 0), Err("invalid_string"));
         // Zero length is reported distinctly as empty.
         assert_eq!(cmd_string_offset(256, 0, 0, base + 16, base), Err("empty"));
+    }
+
+    #[test]
+    fn effective_return_len_handles_zero_fallback_and_rejects_out_of_range() {
+        assert_eq!(effective_return_len(0, 65536), Some(65536));
+        assert_eq!(effective_return_len(128, 65536), Some(128));
+        assert_eq!(effective_return_len(65536, 65536), Some(65536));
+        assert_eq!(effective_return_len(65537, 65536), None);
+        assert_eq!(effective_return_len(15, 65536), None);
+        assert_eq!(effective_return_len(16, 65536), Some(16));
+        assert_eq!(effective_return_len(0, 15), None);
+        // String beyond ReturnLength (and beyond buffer) must be rejected.
+        assert_eq!(cmd_string_offset(32, 4, 4, 0x1000 + 32, 0x1000), Err("invalid_string"));
+        let eff = effective_return_len(24, 256).unwrap();
+        assert_eq!(cmd_string_offset(eff, 4, 4, 0x1000 + 24, 0x1000), Err("invalid_string"));
+        assert_eq!(cmd_string_offset(eff, 4, 4, 0x1000 + 16, 0x1000), Ok(16));
     }
 
     #[test]

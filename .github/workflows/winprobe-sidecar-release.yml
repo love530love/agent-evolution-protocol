@@ -1,0 +1,118 @@
+# S1 supply-chain provenance for the optional Rust sidecar aep-winprobe.exe.
+# Authoritative binary is built ONLY here on windows-latest from the exact
+# commit SHA with pinned Rust 1.101.0 and Cargo.lock (--locked --offline, zero
+# external crate dependencies), attested via actions/attest (GitHub Artifact
+# Attestations, SLSA provenance), and hash-verified after publication.
+# Runtime verification in Python stays purely offline SHA-256 + handle lock.
+name: winprobe-sidecar-provenance
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing GitHub Release tag to attach sidecar assets to (empty = artifact only)'
+        required: false
+        default: ''
+        type: string
+  push:
+    tags:
+      - 'winprobe-v*'
+
+# Minimal top-level scope; only this single build job opts into write scopes.
+permissions:
+  contents: read
+
+jobs:
+  build-attest-publish:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify exact checkout commit
+        shell: pwsh
+        run: |
+          $head = (git rev-parse HEAD).Trim()
+          if ($head -ne $env:GITHUB_SHA) { throw "HEAD $head != GITHUB_SHA $env:GITHUB_SHA" }
+
+      - name: Install pinned Rust 1.101.0 toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal --target x86_64-pc-windows-msvc
+          $ver = (rustup run 1.101.0 rustc --version)
+          Write-Host $ver
+          if ($ver -notmatch '^rustc 1\.101\.0 ') { throw "Unexpected rustc version: $ver" }
+
+      - name: Verify version/toolchain sync before build
+        shell: pwsh
+        run: python -I -B scripts/verify_winprobe_release.py
+
+      - name: Rust tests and locked release build
+        working-directory: native/aep-winprobe
+        shell: pwsh
+        run: |
+          cargo +1.101.0 test --locked --offline --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'cargo test failed' }
+          cargo +1.101.0 build --release --locked --offline --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+
+      - name: Generate and self-check SHA256SUMS from CI-built binary
+        shell: pwsh
+        run: |
+          python -I -B scripts/verify_winprobe_release.py --exe native/aep-winprobe/target/x86_64-pc-windows-msvc/release/aep-winprobe.exe --write-sums
+          if ($LASTEXITCODE -ne 0) { throw 'SHA256SUMS verification failed' }
+
+      - name: Attest binary build provenance (SLSA via GitHub Artifact Attestations)
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: native/aep-winprobe/target/x86_64-pc-windows-msvc/release/aep-winprobe.exe
+
+      - name: Verify attestation signer workflow and source commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = "native/aep-winprobe/target/x86_64-pc-windows-msvc/release/aep-winprobe.exe"
+          gh attestation verify $exe --repo "${{ github.repository }}" --signer-workflow "${{ github.repository }}/.github/workflows/winprobe-sidecar-release.yml" --source-digest "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { throw 'gh attestation verify failed' }
+
+      - name: Upload workflow build artifact (exe + SHA256SUMS)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: aep-winprobe-${{ github.sha }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            native/aep-winprobe/target/x86_64-pc-windows-msvc/release/aep-winprobe.exe
+            native/aep-winprobe/target/x86_64-pc-windows-msvc/release/SHA256SUMS
+
+      - name: Publish and re-verify Release assets for sidecar tag
+        if: startsWith(github.ref, 'refs/tags/winprobe-v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = (Resolve-Path "native/aep-winprobe/target/x86_64-pc-windows-msvc/release/aep-winprobe.exe").Path
+          $sums = Join-Path (Split-Path $exe) "SHA256SUMS"
+          $expected = (Get-Content $sums -Raw).Trim().Split('  ')[0]
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag --repo "${{ github.repository }}" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo "${{ github.repository }}" --verify-tag --notes "aep-winprobe v0.2.0 sidecar (schema aep-winprobe-v1), built by CI from commit $env:GITHUB_SHA. SHA-256: $expected. Runtime requires AEP_WINPROBE_SHA256 / sha256 argument and tool_version 0.2.0."
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          }
+          gh release upload $tag $exe $sums --repo "${{ github.repository }}" --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+          $dl = Join-Path $env:RUNNER_TEMP "winprobe-dl-verify"
+          New-Item -ItemType Directory -Force -Path $dl | Out-Null
+          gh release download $tag --repo "${{ github.repository }}" --pattern "aep-winprobe.exe" --dir $dl --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'gh release download exe failed' }
+          gh release download $tag --repo "${{ github.repository }}" --pattern "SHA256SUMS" --dir $dl --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'gh release download sums failed' }
+          $dlExe = Join-Path $dl "aep-winprobe.exe"
+          python -I -B scripts/verify_winprobe_release.py --exe $dlExe --expect-sha256 $expected
+          if ($LASTEXITCODE -ne 0) { throw 'Downloaded release asset does not match CI-built hash' }
