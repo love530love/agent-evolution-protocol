@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 101,
+    "mutating": 103,
     "read-only": 31
   },
   "commands": [
@@ -537,6 +537,67 @@
       "arguments": [
         {
           "default": false,
+          "dest": "as_json",
+          "flags": [
+            "--json"
+          ],
+          "help": "emit the full JSON snapshot",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "tree",
+          "flags": [
+            "--tree"
+          ],
+          "help": "show attributed trees only",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "include_utilization",
+          "flags": [
+            "--include-utilization"
+          ],
+          "help": "aggregate Argus resource usage per tree (null when missing)",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "dest": "argus_exe",
+          "flags": [
+            "--argus-exe"
+          ],
+          "help": "explicit path to argus.exe",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": false,
+          "dest": "no_argus",
+          "flags": [
+            "--no-argus"
+          ],
+          "help": "skip Argus calls entirely (explicit UNAVAILABLE)",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-agent-processes",
+      "purpose": "Read-only agent process graph; no verdict carries a kill verb.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "default": false,
           "dest": "apply",
           "flags": [
             "--apply"
@@ -639,6 +700,52 @@
       "documented": false,
       "name": "coord-archive-stale",
       "risk": "irreversible"
+    },
+    {
+      "arguments": [
+        {
+          "choices": [
+            "overview",
+            "probe",
+            "process"
+          ],
+          "dest": "action",
+          "flags": [],
+          "kind": "positional",
+          "required": true
+        },
+        {
+          "dest": "pid",
+          "flags": [
+            "--pid"
+          ],
+          "help": "PID for the process action",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "argus_exe",
+          "flags": [
+            "--argus-exe"
+          ],
+          "help": "explicit path to argus.exe (default: AEP_ARGUS_EXE / standard locations / PATH)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 3.0,
+          "dest": "timeout",
+          "flags": [
+            "--timeout"
+          ],
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-argus",
+      "purpose": "Read-only Argus MCP bridge: health probe, system overview, one process.",
+      "risk": "mutating"
     },
     {
       "arguments": [
@@ -9991,9 +10098,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 148,
-  "digest": "sha256:cb907e6e838e64c1ca7febc7feaa36b43b71e831e3fea71a52aceba9c231dd82",
-  "documented": 112,
+  "count": 150,
+  "digest": "sha256:8e6397a9c68e4398d07fe876569440a59269fa9e97e86ac97f3095684837f963",
+  "documented": 114,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

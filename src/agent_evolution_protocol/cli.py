@@ -80,6 +80,8 @@ from agent_evolution_protocol.coordination import dispatch_depth
 from agent_evolution_protocol.coordination import dispatch_gate
 from agent_evolution_protocol.coordination import target_cooldown
 from agent_evolution_protocol.coordination import process_census
+from agent_evolution_protocol.coordination import argus_bridge
+from agent_evolution_protocol.coordination import agent_process_graph
 from agent_evolution_protocol.coordination import acp_probe
 from agent_evolution_protocol.coordination import session_fingerprint
 from agent_evolution_protocol.coordination import ack_protocol
@@ -4938,6 +4940,51 @@ def coord_proc_census(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def coord_argus(args: argparse.Namespace) -> None:
+    """Read-only Argus MCP bridge: health probe, system overview, one process."""
+    if args.action == "process" and args.pid is None:
+        raise ProtocolError("coord-argus process needs --pid N")
+    with argus_bridge.ArgusBridge(exe=args.argus_exe, timeout=args.timeout) as bridge:
+        if args.action == "probe":
+            result = bridge.probe()
+        elif args.action == "overview":
+            result = bridge.get_overview()
+        else:
+            result = bridge.get_process(args.pid)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def coord_agent_processes(args: argparse.Namespace) -> None:
+    """Read-only agent process graph; no verdict carries a kill verb."""
+    bridge = None
+    if not args.no_argus and args.argus_exe is not None:
+        bridge = argus_bridge.ArgusBridge(exe=args.argus_exe)
+    try:
+        snapshot = agent_process_graph.build_snapshot(
+            coord_root(args), include_utilization=args.include_utilization,
+            argus=bridge, use_argus=not args.no_argus)
+    finally:
+        if bridge is not None:
+            bridge.close()
+    if args.tree:
+        payload = {k: snapshot[k] for k in ("schema", "status", "at", "sources", "summary", "alerts", "trees")}
+    else:
+        payload = snapshot
+    if args.as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    summary = snapshot["summary"]
+    print(f"aep-agent-process-graph-v1: {summary['total']} processes, "
+          f"{summary['attributed']} attributed, {len(snapshot['trees'])} trees, "
+          f"argus={snapshot['sources']['argus']['status']}")
+    for tree in snapshot["trees"]:
+        root = tree["root"]
+        print(f"  tree pid={root['pid']} role={root['role']} "
+              f"owner={root['owner']} nodes={tree['node_count']} verdict={tree['verdict']}")
+    for alert in snapshot["alerts"]:
+        print(f"  alert {alert['kind']}: {alert['detail']} (action=report)")
+
+
 def _strip_separator(command: list[str]) -> list[str]:
     """Drop the ``--`` that ``argparse.REMAINDER`` keeps in the command list.
 
@@ -6413,6 +6460,28 @@ def build_parser() -> argparse.ArgumentParser:
     dcensus.add_argument("--strict", action="store_true",
                          help="exit 1 when any REAP_CANDIDATE exists")
     dcensus.set_defaults(func=coord_proc_census)
+    dargus = commands.add_parser(
+        "coord-argus",
+        help="read-only Argus MCP probe/overview/process; never installs, configures or stops processes")
+    dargus.add_argument("action", choices=("probe", "overview", "process"))
+    dargus.add_argument("--pid", type=int, help="PID for the process action")
+    dargus.add_argument("--argus-exe", type=Path, default=None,
+                        help="explicit path to argus.exe (default: AEP_ARGUS_EXE / standard locations / PATH)")
+    dargus.add_argument("--timeout", type=float, default=argus_bridge.DEFAULT_TIMEOUT)
+    dargus.set_defaults(func=coord_argus)
+    dgraph = commands.add_parser(
+        "coord-agent-processes",
+        help="read-only agent process graph: toolhelp + argv/lease/Job/ledger + optional Argus")
+    dgraph.add_argument("--json", action="store_true", dest="as_json",
+                        help="emit the full JSON snapshot")
+    dgraph.add_argument("--tree", action="store_true", help="show attributed trees only")
+    dgraph.add_argument("--include-utilization", action="store_true",
+                        help="aggregate Argus resource usage per tree (null when missing)")
+    dgraph.add_argument("--argus-exe", type=Path, default=None,
+                        help="explicit path to argus.exe")
+    dgraph.add_argument("--no-argus", action="store_true",
+                        help="skip Argus calls entirely (explicit UNAVAILABLE)")
+    dgraph.set_defaults(func=coord_agent_processes)
     dacp = commands.add_parser(
         "coord-acp-probe",
         help="does this program speak ACP over stdio? read-only, sends no prompt")
