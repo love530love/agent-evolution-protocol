@@ -47,6 +47,8 @@ where = ["src"]
 "agent_evolution_protocol.coordination" = ["*.ps1", "*.html", "*.md", "wake_adapters/*.ps1"]
 
 [tool.pytest.ini_options]
+# Ensure isolated (-I) pytest runs import this worktree's src, not a venv copy.
+pythonpath = ["src"]
 # Runtime acceptance creates miniature workspaces containing test_*.py files.
 # Limit normal discovery to the versioned suite so separate acceptance runs do
 # not collide through Python's module cache.

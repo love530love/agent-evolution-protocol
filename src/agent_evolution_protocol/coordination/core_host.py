@@ -30,6 +30,10 @@ from . import campaign_tick, join_reconcile_scan, mission_pulse, process_identit
 from .foundation import write_json_atomic
 
 
+CORE_HOST_HEARTBEAT_SCHEMA_V2 = "aep-core-host-heartbeat-v2"
+CORE_HOST_TIMESTAMP_CONTRACT = "cycle-completion-utc-v2"
+
+
 class AlreadyRunning(RuntimeError):
     """A Core Host already owns the requested coordination root."""
 
@@ -39,8 +43,16 @@ def _heartbeat_path(root: Path) -> Path:
 
 
 def _heartbeat(root: Path, payload: dict) -> dict:
+    # DEFECT-AEP-7302: explicit v2 timestamp contract.  ``completed_at`` is the
+    # authoritative liveness instant for cycle records; ``started_at`` is only a
+    # cycle-begin fallback; ``process_started_at`` is process birth time and is
+    # never a liveness timestamp.  All values are explicit UTC aware ISO-8601.
     record = {
-        "schema": "aep-core-host-heartbeat-v1", "pid": os.getpid(),
+        "schema": CORE_HOST_HEARTBEAT_SCHEMA_V2,
+        "timestamp_contract": CORE_HOST_TIMESTAMP_CONTRACT,
+        "timezone": "UTC",
+        "heartbeat_timestamp_source": "completed_at" if payload.get("completed_at") else "started_at",
+        "pid": os.getpid(),
         "process_started_at": process_identity.current_started_at(),
         "ui_touched": False, **payload,
     }
@@ -136,7 +148,7 @@ def watch(coord_root: Path, *, bridge_root: Path, kernel_root: Path | None = Non
     coord_root = Path(coord_root)
     with _exclusive_lock(coord_root):
         started = datetime.now(timezone.utc).isoformat()
-        started_record = _heartbeat(coord_root, {"status": "STARTED", "at": started, "tick": 0,
+        started_record = _heartbeat(coord_root, {"status": "STARTED", "started_at": started, "tick": 0,
                                                    "coord_root": str(coord_root.resolve())})
         print(json.dumps(started_record, ensure_ascii=False),
               file=output, flush=True)
