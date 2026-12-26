@@ -16,10 +16,14 @@ Optional short-lived, strictly read-only Windows process probe. Lives **outside*
   pointer outside its own buffer), `RmEndSession` via RAII guard. No kill/write
   verbs, no `RmShutdown`/`RmRestart`, no network code. Process tree verification
   (cycle + PID-reuse checks) lives in Python (`winprobe.verify_process_tree`).
-- **Fallback**: the Python adapter (`coordination/winprobe.py`) checks optional
-  SHA-256, runs with `CREATE_NO_WINDOW` + hidden `STARTUPINFO` and a bounded
-  timeout, validates schema/version/entries, and falls back to a bounds-checked
-  ctypes reader on any failure (`source="ctypes"`, `fallback_reason=...`).
+- **Binary trust & fallback**: the Python adapter (`coordination/winprobe.py`)
+  **never executes any binary without a matching SHA-256** (argument or
+  `AEP_WINPROBE_SHA256`); no `PATH` lookup is performed. If the hash is missing
+  or mismatched, binary missing, or on non-zero exit/timeout/schema failure it
+  falls back to a bounds-checked ctypes reader (`source="ctypes"`,
+  `fallback_reason=...`) — sidecar is optional, ctypes fallback is always safe.
+  Successful runs use `CREATE_NO_WINDOW` + hidden `STARTUPINFO` and a bounded
+  timeout and strict schema/version/entry validation.
   Restart Manager errors raise `WinprobeError` and are never treated as "no lockers".
 
 ## Reproducible build (verified on this machine)

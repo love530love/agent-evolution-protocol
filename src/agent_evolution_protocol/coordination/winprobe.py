@@ -14,11 +14,15 @@ Trust & failure contract
 * Strictly read-only.  This module never terminates or signals a process and
   never writes to the target system; it only opens processes with
   ``PROCESS_QUERY_LIMITED_INFORMATION``.
+* Binary trust is enforced in code, not left to deployment hygiene: the
+  sidecar is NEVER executed without an expected SHA-256 (argument or
+  ``AEP_WINPROBE_SHA256``) matching the executable file.  Missing hash,
+  mismatched hash, or missing binary all fall back to the ctypes reader
+  (``source="ctypes"``, ``fallback_reason=...``).  No ``PATH`` lookup is done.
 * The sidecar is an *optimisation/isolation*, not a dependency of correctness:
-  missing binary, SHA-256 mismatch, non-zero exit, timeout, garbage/truncated
-  JSON, wrong schema/version or invalid process entries all fall back to a
-  bounds-checked ctypes reader and record ``source="ctypes"`` plus the exact
-  ``fallback_reason``.
+  non-zero exit, timeout, garbage/truncated JSON, wrong schema/version or
+  invalid process entries all fall back to a bounds-checked ctypes reader and
+  record ``source="ctypes"`` plus the exact ``fallback_reason``.
 * ``access_denied`` / ``exited`` command lines stay ``None`` with an explicit
   ``command_line_status``.  They are NEVER collapsed into ``""`` ("looked and
   found nothing").
@@ -36,7 +40,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 
@@ -89,14 +92,18 @@ def sha256_file(path) -> str:
 
 
 def find_binary(binary=None) -> Path | None:
-    """Locate ``aep-winprobe.exe`` without any network or port probing.
+    """Locate ``aep-winprobe.exe`` without PATH lookup or network probing.
 
-    An explicit ``binary`` argument (or ``AEP_WINPROBE_PATH``) is authoritative:
-    if that exact file does not exist we return ``None`` (caller falls back to
-    ctypes) rather than silently substituting a different executable.
+    An explicit ``binary`` argument (including an empty string) is
+    authoritative: if ``binary`` is not ``None`` and that exact file does not
+    exist (or the string is blank) we return ``None`` rather than silently
+    substituting a different executable.
     """
-    if binary:
-        p = Path(str(binary))
+    if binary is not None:
+        text = str(binary).strip()
+        if not text:
+            return None
+        p = Path(text)
         return p.resolve() if p.is_file() else None
     env_path = os.environ.get(ENV_BINARY)
     if env_path:
@@ -108,9 +115,6 @@ def find_binary(binary=None) -> Path | None:
         str(native_dir / "x86_64-pc-windows-msvc" / "release" / "aep-winprobe.exe"),
         str(native_dir / "release" / "aep-winprobe.exe"),
     ]
-    on_path = shutil.which("aep-winprobe")
-    if on_path:
-        candidates.append(on_path)
     for item in candidates:
         p = Path(item)
         if p.is_file():
@@ -145,7 +149,7 @@ def _validate_process_entry(item) -> None:
     if not _is_int(ppid) or not (0 <= ppid < 2 ** 32):
         raise WinprobeError("invalid_process_entry", f"bad ppid {ppid!r}")
     status = item.get("status")
-    if status not in ALLOWED_PROCESS_STATUS:
+    if not isinstance(status, str) or status not in ALLOWED_PROCESS_STATUS:
         raise WinprobeError("invalid_process_entry", f"bad status {status!r}")
     ct = item.get("creation_time_filetime")
     if ct is not None and (not _is_int(ct) or ct <= 0):
@@ -154,7 +158,7 @@ def _validate_process_entry(item) -> None:
     cmd_status = item.get("command_line_status")
     if cmd is not None and not isinstance(cmd, str):
         raise WinprobeError("invalid_process_entry", "command_line not string/null")
-    if cmd_status not in ALLOWED_CMD_STATUS:
+    if not isinstance(cmd_status, str) or cmd_status not in ALLOWED_CMD_STATUS:
         raise WinprobeError("invalid_process_entry", f"bad command_line_status {cmd_status!r}")
     if cmd_status == "ok" and not cmd:
         raise WinprobeError("invalid_process_entry", "status ok but command_line empty")
@@ -183,19 +187,26 @@ def _validate_snapshot(data: dict) -> None:
         seen.add(item["pid"])
 
 
+def _expected_sha256(sha256: str | None) -> str:
+    value = sha256 or os.environ.get(ENV_SHA256) or ""
+    text = str(value).strip()
+    if len(text) != 64 or any(c not in "0123456789abcdefABCDEF" for c in text):
+        raise WinprobeError("sha256_required", "a 64-hex SHA-256 is required before executing sidecar")
+    return text.lower()
+
+
 def run_winprobe(args: list[str], *, binary=None, sha256: str | None = None,
                  timeout: float = DEFAULT_TIMEOUT) -> dict:
-    """Run the sidecar once and return its validated JSON envelope."""
+    """Run the sidecar once (SHA-256 mandatory) and return its validated JSON."""
     if os.name != "nt":
         raise WinprobeError("unsupported_platform", os.name)
+    expected_sha = _expected_sha256(sha256)
     exe = find_binary(binary)
     if exe is None:
         raise WinprobeError("binary_not_found", str(binary or ""))
-    expected_sha = sha256 or os.environ.get(ENV_SHA256)
-    if expected_sha:
-        actual = sha256_file(exe)
-        if actual.lower() != str(expected_sha).lower():
-            raise WinprobeError("sha256_mismatch", f"expected {expected_sha}, got {actual}")
+    actual = sha256_file(exe)
+    if actual.lower() != expected_sha:
+        raise WinprobeError("sha256_mismatch", f"expected {expected_sha}, got {actual}")
     try:
         proc = subprocess.run(
             [str(exe), *args],
@@ -282,6 +293,23 @@ def _ctypes_apis():
     return kernel32, ntdll
 
 
+def _cmd_string_offset(buf_len: int, length: int, max_length: int, ptr_addr: int, base: int) -> tuple[int | None, str]:
+    """Same boundary rules as Rust ``cmd_string_offset``: returns (offset, status)."""
+    if length == 0:
+        return None, "empty"
+    if length > max_length or length % 2 != 0 or length > 65536:
+        return None, "invalid_string"
+    if ptr_addr == 0 or ptr_addr < base:
+        return None, "invalid_string"
+    offset = ptr_addr - base
+    if offset < 16 or offset % 2 != 0:
+        return None, "invalid_string"
+    end = offset + length
+    if offset >= buf_len or end > buf_len:
+        return None, "invalid_string"
+    return offset, "ok"
+
+
 def _safe_cmdline_nt(ntdll, handle) -> tuple[str | None, str, int | None]:
     """Class-60 query with strict buffer bounds; never chases external pointers."""
     ret_len = wintypes.ULONG(0)
@@ -310,17 +338,11 @@ def _safe_cmdline_nt(ntdll, handle) -> tuple[str | None, str, int | None]:
     length = int.from_bytes(raw[0:2], "little")
     max_length = int.from_bytes(raw[2:4], "little")
     ptr_addr = int.from_bytes(raw[8:16], "little")
-    if length == 0:
-        return None, "empty", None
-    if length > max_length or length % 2 != 0 or length > 65536:
-        return None, "invalid_string", None
     base = ctypes.addressof(buf)
-    if ptr_addr == 0 or ptr_addr < base or (ptr_addr - base) % 2 != 0:
-        return None, "invalid_string", None
-    offset = ptr_addr - base
+    offset, b_status = _cmd_string_offset(len(buf), length, max_length, ptr_addr, base)
+    if b_status != "ok" or offset is None:
+        return None, b_status, None
     end = offset + length
-    if offset >= len(buf) or end > len(buf):
-        return None, "invalid_string", None
     text = buf.raw[offset:end].decode("utf-16-le", errors="replace").rstrip("\x00")
     if not text:
         return None, "empty", None
@@ -342,6 +364,8 @@ def _snapshot_via_ctypes() -> dict:
         ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
         while ok:
             pids.append((int(entry.th32ProcessID), int(entry.th32ParentProcessID)))
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
             ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
     finally:
         kernel32.CloseHandle(snap)
@@ -349,7 +373,7 @@ def _snapshot_via_ctypes() -> dict:
     procs: list[dict] = []
     for pid, ppid in pids:
         sid = wintypes.DWORD(0)
-        session_id = int(sid.value) if kernel32.ProcessIdToSessionId(pid, ctypes.byref(sid)) else 0
+        session_id = int(sid.value) if kernel32.ProcessIdToSessionId(pid, ctypes.byref(sid)) else None
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
             reason = _classify_win32_error(ctypes.get_last_error())
@@ -404,18 +428,22 @@ def snapshot_processes(*, binary=None, sha256: str | None = None,
                             binary=binary, sha256=sha256, timeout=timeout)
         _validate_snapshot(data)
     except WinprobeError as exc:
-        if not fallback:
-            raise
-        data = _snapshot_via_ctypes()
-        _validate_snapshot(data)
+        reason = exc.reason
+    except Exception as exc:  # defensive: malformed payload must never escape validator
+        reason = f"validation_exception:{type(exc).__name__}"
+    else:
         return {
-            "source": "ctypes", "fallback_reason": exc.reason,
+            "source": "winprobe", "fallback_reason": None,
             "process_count": data["process_count"], "processes": data["processes"],
             "sample_started_at": data.get("sample_started_at"),
             "sample_ended_at": data.get("sample_ended_at"),
         }
+    if not fallback:
+        raise WinprobeError(reason)
+    data = _snapshot_via_ctypes()
+    _validate_snapshot(data)
     return {
-        "source": "winprobe", "fallback_reason": None,
+        "source": "ctypes", "fallback_reason": reason,
         "process_count": data["process_count"], "processes": data["processes"],
         "sample_started_at": data.get("sample_started_at"),
         "sample_ended_at": data.get("sample_ended_at"),
@@ -475,6 +503,37 @@ def verify_process_tree(snapshot) -> dict:
         if _is_int(item.get("pid")):
             by_pid[item["pid"]] = item
 
+    # Build candidate parent links (out-degree <= 1 per node) excluding self-parent
+    # and creation-time inversion links, then resolve cycle membership in O(n)
+    # total time using iterative chain walks with 3-color state marking.
+    linkable: dict[int, int] = {}
+    for pid, item in by_pid.items():
+        ppid = item.get("ppid")
+        if not _is_int(ppid) or ppid == 0 or ppid not in by_pid or ppid == pid:
+            continue
+        ct_child = item.get("creation_time_filetime")
+        ct_parent = by_pid[ppid].get("creation_time_filetime")
+        if _is_int(ct_child) and _is_int(ct_parent) and ct_child < ct_parent:
+            continue
+        linkable[pid] = ppid
+
+    state: dict[int, int] = {}  # 1 = on current walk stack, 2 = finished
+    chain_cycle: dict[int, bool] = {}
+    for start in by_pid:
+        if state.get(start, 0) != 0:
+            continue
+        path: list[int] = []
+        cur = start
+        while cur in linkable and state.get(cur, 0) == 0:
+            state[cur] = 1
+            path.append(cur)
+            cur = linkable[cur]
+        on_cycle_or_tail_into_cycle = cur in linkable and state.get(cur, 0) == 1
+        for u in path:
+            state[u] = 2
+            if on_cycle_or_tail_into_cycle:
+                chain_cycle[u] = True
+
     broken: list[dict] = []
     missing_parent: list[int] = []
     roots: list[int] = []
@@ -498,21 +557,8 @@ def verify_process_tree(snapshot) -> dict:
             ct_parent = parent.get("creation_time_filetime")
             if _is_int(ct_child) and _is_int(ct_parent) and ct_child < ct_parent:
                 reason = "parent_newer_than_child_pid_reuse"
-        if reason is None:
-            # Walk ancestors to reject cycles (a -> b -> a).
-            seen = {pid}
-            cur = ppid
-            steps = 0
-            while cur in by_pid and steps <= len(by_pid):
-                if cur in seen:
-                    reason = "cycle_detected"
-                    break
-                seen.add(cur)
-                nxt = by_pid[cur].get("ppid")
-                if not _is_int(nxt) or nxt == 0:
-                    break
-                cur = nxt
-                steps += 1
+        if reason is None and chain_cycle.get(pid, False):
+            reason = "cycle_detected"
         if reason is not None:
             broken.append({"pid": pid, "parent_pid": ppid, "reason": reason})
         else:
