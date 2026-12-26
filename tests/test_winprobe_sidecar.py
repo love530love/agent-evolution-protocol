@@ -10,12 +10,16 @@ import ast
 import inspect
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 has no stdlib tomllib
+    tomllib = None
 import unittest
 from unittest import mock
 
@@ -74,7 +78,10 @@ class FaultInjectionFallbackTests(unittest.TestCase):
     def _check_fallback(self, reason: str, *, run_side_effect=None, binary=None,
                         sha256=None):
         sha = sha256 or ("a" * 64)
-        with mock.patch.dict(os.environ, {winprobe.ENV_SHA256: ""}):
+        fake_ctypes = lambda: _envelope()  # noqa: E731
+        with mock.patch.dict(os.environ, {winprobe.ENV_SHA256: ""}), \
+                mock.patch.object(winprobe, "WIN32_PLATFORM", True), \
+                mock.patch.object(winprobe, "_snapshot_via_ctypes", side_effect=fake_ctypes):
             with mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")):
                 with mock.patch.object(winprobe, "sha256_file", return_value=sha):
                     if run_side_effect is not None:
@@ -178,10 +185,9 @@ class FaultInjectionFallbackTests(unittest.TestCase):
             captured.update(kwargs)
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_envelope()).encode(), stderr=b"")
 
-        with mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")):
-            with mock.patch.object(winprobe, "sha256_file", return_value="a" * 64):
-                with mock.patch.object(winprobe.subprocess, "run", side_effect=fake_run):
-                    out = winprobe.snapshot_processes(sha256="a" * 64)
+        with mock.patch.object(winprobe, "WIN32_PLATFORM", True),                 mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")),                 mock.patch.object(winprobe, "sha256_file", return_value="a" * 64):
+            with mock.patch.object(winprobe.subprocess, "run", side_effect=fake_run):
+                out = winprobe.snapshot_processes(sha256="a" * 64)
         self.assertEqual(out["source"], "winprobe")
         self.assertIs(captured["shell"], False)
         self.assertIs(captured["check"], False)
@@ -198,13 +204,14 @@ class AccessDeniedSemanticsTests(unittest.TestCase):
             "command_line": None, "command_line_status": "access_denied",
         })
         d = _envelope(processes=[item])
-        with mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")):
-            with mock.patch.object(winprobe, "sha256_file", return_value="a" * 64):
-                with mock.patch.object(
-                    winprobe.subprocess, "run",
-                    return_value=subprocess.CompletedProcess(["x"], 0, stdout=json.dumps(d).encode(), stderr=b""),
-                ):
-                    out = winprobe.snapshot_processes(sha256="a" * 64)
+        with mock.patch.object(winprobe, "WIN32_PLATFORM", True), \
+                mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")), \
+                mock.patch.object(winprobe, "sha256_file", return_value="a" * 64):
+            with mock.patch.object(
+                winprobe.subprocess, "run",
+                return_value=subprocess.CompletedProcess(["x"], 0, stdout=json.dumps(d).encode(), stderr=b""),
+            ):
+                out = winprobe.snapshot_processes(sha256="a" * 64)
         self.assertEqual(out["source"], "winprobe")
         p = out["processes"][0]
         self.assertIsNone(p["command_line"])
@@ -212,6 +219,11 @@ class AccessDeniedSemanticsTests(unittest.TestCase):
 
 
 class RestartManagerTests(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.object(winprobe, "WIN32_PLATFORM", True)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_rm_error_status_never_reported_as_empty_holders(self):
         for payload in (
             _envelope(command="restart-manager-locks", status="error", holders=[],
@@ -383,8 +395,16 @@ class SafetyGuardTests(unittest.TestCase):
             self.assertNotIn(token, text)
 
     def test_rust_crate_zero_deps_no_kill_ffi_no_network_imports(self):
-        cargo = tomllib.loads((CRATE_DIR / "Cargo.toml").read_text(encoding="utf-8"))
-        self.assertEqual(cargo.get("dependencies", {}), {})
+        cargo_text = (CRATE_DIR / "Cargo.toml").read_text(encoding="utf-8")
+        if tomllib is not None:
+            cargo = tomllib.loads(cargo_text)
+            self.assertEqual(cargo.get("dependencies", {}), {})
+        else:
+            m = re.search(r"(?ms)^\[dependencies\]\s*(.*?)(?=^\[|\Z)", cargo_text)
+            self.assertIsNotNone(m, "Cargo.toml missing [dependencies] section")
+            entries = [ln.strip() for ln in m.group(1).splitlines()
+                       if ln.strip() and not ln.strip().startswith("#")]
+            self.assertEqual(entries, [])
         rs_text = (CRATE_DIR / "src" / "win32.rs").read_text(encoding="utf-8")
         main_rs = (CRATE_DIR / "src" / "main.rs").read_text(encoding="utf-8")
         for token in ("TerminateProcess", "WriteProcessMemory", "VirtualAllocEx",
@@ -393,13 +413,23 @@ class SafetyGuardTests(unittest.TestCase):
             self.assertNotIn(token, main_rs)
 
     def test_pyproject_wheel_excludes_native_target(self):
-        pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        if tomllib is not None:
+            self.assertEqual(tomllib.loads(pyproject_text)["project"]["name"], "agent-evolution-protocol")
         # Native crate lives outside src/ and is never packaged into the core wheel.
         self.assertFalse(str(CRATE_DIR).startswith(str(REPO_ROOT / "src")))
 
 
 class R13SecurityHardeningTests(unittest.TestCase):
     """Regression tests for Round 13 reviewer findings (P1-1, P2-1..P2-4)."""
+
+    def setUp(self):
+        p1 = mock.patch.object(winprobe, "WIN32_PLATFORM", True)
+        p2 = mock.patch.object(winprobe, "_snapshot_via_ctypes", side_effect=lambda: _envelope())
+        p1.start()
+        p2.start()
+        self.addCleanup(p1.stop)
+        self.addCleanup(p2.stop)
 
     def test_missing_sha256_never_executes_binary(self):
         clean_env = {k: v for k, v in os.environ.items() if k != winprobe.ENV_SHA256}
@@ -502,6 +532,21 @@ class R13SecurityHardeningTests(unittest.TestCase):
         self.assertEqual(out_fan["valid_parent_links"], 48)
         self.assertEqual(len(out_fan["children"][1]), 48)
 
+
+class CrossPlatformGuardTests(unittest.TestCase):
+    """Non-Windows platform guard must raise typed WinprobeError, never AttributeError."""
+
+    def test_non_windows_guard_raises_unsupported_platform_domain_error(self):
+        with mock.patch.object(winprobe, "WIN32_PLATFORM", False):
+            with self.assertRaises(winprobe.WinprobeError) as c1:
+                winprobe.run_winprobe(["process-snapshot"], sha256="a" * 64)
+            self.assertEqual(c1.exception.reason, "unsupported_platform")
+            with self.assertRaises(winprobe.WinprobeError) as c2:
+                winprobe.snapshot_processes(sha256="a" * 64)
+            self.assertEqual(c2.exception.reason, "unsupported_platform")
+            with self.assertRaises(winprobe.WinprobeError) as c3:
+                winprobe._ctypes_apis()
+            self.assertEqual(c3.exception.reason, "unsupported_platform")
 
 class GoogleP2ClosureTests(unittest.TestCase):
     """Google Round 13 object A P2 suggestions closure."""

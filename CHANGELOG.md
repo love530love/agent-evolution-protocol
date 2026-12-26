@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.7.31 — Cross-platform CI Hotfix for winprobe Sidecar (supersedes 0.7.30)
+
+Cross-platform GitHub Actions (`ubuntu-latest` + `windows-latest` on Python `3.10` and
+`3.12`, which runs `unittest discover` before `pytest`) caught platform assumptions
+in `test_winprobe_sidecar.py` / `winprobe.py` that Windows-only local gates could not
+see. **Use `0.7.31` rather than `0.7.30`** (`v0.7.30` tag kept immutable for audit):
+
+- `winprobe.py`: module-level `WIN32_PLATFORM` guard (never monkeypatching `os.name`);
+  `_ctypes_apis()` now raises domain `WinprobeError("unsupported_platform")` instead
+  of bare `AttributeError: module 'ctypes' has no attribute 'WinDLL'` on non-Windows.
+- `test_winprobe_sidecar.py`:
+  - `tomllib` guarded with `try/except ModuleNotFoundError` for Python 3.10 (Cargo.toml
+    zero-dependency check falls back to regex section parse without new dependencies);
+  - sidecar fault-injection / fallback / Restart Manager unit tests patch
+    `WIN32_PLATFORM=True` and mock `_snapshot_via_ctypes` with a valid envelope so all
+    35 tests exercise identical assertions cross-platform (real hardware golden tests
+    remain gated by `HAS_BINARY` and skip cleanly when Rust binary is absent);
+  - added `CrossPlatformGuardTests` asserting typed `unsupported_platform` domain error.
+- Verified on real Linux (WSL Ubuntu Python 3.12.3): `test_winprobe_sidecar.py` OK,
+  endpoint/span/advisory suites (49 tests) OK; simulated `tomllib`-absent import OK.
+- All v0.7.30 features and production red lines unchanged (no feature additions, no
+  relaxation of existing safety tests; Rust binary source unchanged from v0.7.30).
+
 ## 0.7.30 — Supervisor Resilience, Process Governance, Advisory Shadow & Read-only Rust Sidecar
 
 Six branches integrated on `origin/main` (`25758da`). Every branch received dual-AI

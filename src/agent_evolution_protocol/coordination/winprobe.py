@@ -49,6 +49,9 @@ ENV_BINARY = "AEP_WINPROBE_PATH"
 ENV_SHA256 = "AEP_WINPROBE_SHA256"
 DEFAULT_TIMEOUT = 5.0
 
+# Module-level platform flag (patched in unit tests; never patch os.name).
+WIN32_PLATFORM = os.name == "nt"
+
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TH32CS_SNAPPROCESS = 0x00000002
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -198,7 +201,7 @@ def _expected_sha256(sha256: str | None) -> str:
 def run_winprobe(args: list[str], *, binary=None, sha256: str | None = None,
                  timeout: float = DEFAULT_TIMEOUT) -> dict:
     """Run the sidecar once (SHA-256 mandatory) and return its validated JSON."""
-    if os.name != "nt":
+    if not WIN32_PLATFORM:
         raise WinprobeError("unsupported_platform", os.name)
     expected_sha = _expected_sha256(sha256)
     exe = find_binary(binary)
@@ -269,6 +272,8 @@ def _classify_win32_error(err: int) -> str:
 
 
 def _ctypes_apis():
+    if not WIN32_PLATFORM:
+        raise WinprobeError("unsupported_platform", os.name)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     ntdll = ctypes.WinDLL("ntdll")
     kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
