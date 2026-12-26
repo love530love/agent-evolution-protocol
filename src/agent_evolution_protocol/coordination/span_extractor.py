@@ -7,9 +7,12 @@ rejected individually and listed in ``rejected_fields``.
 Authority boundary (hard rule):
 state and authorization verdicts belong to deterministic state machines only.
 Field names in ``BLACKLISTED_FIELDS`` (ACK, permission, task_completed, pid_alive,
-etc.) are rejected unconditionally — even if the model emits them or a caller
-includes them in ``field_specs``. Output is always ``advisory_only=True`` with
-``action="report"``. This module imports neither ``socket`` nor ``urllib``.
+etc.) and their semantic variants (camelCase, prefixes/suffixes such as
+``authorization_status``, ``is_acknowledged``, ``task_completion_state``,
+``isAck``, ``allowed_to_run``) are rejected unconditionally — even if the model
+emits them or a caller includes them in ``field_specs``. Output is always
+``advisory_only=True`` with ``action="report"``. This module imports neither
+``socket`` nor ``urllib``.
 """
 from __future__ import annotations
 
@@ -27,7 +30,54 @@ ALLOWED_FIELD_TYPES = frozenset({"nonempty_text", "iso8601", "int", "snake_case_
 
 _SNAKE_CASE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _INT_RE = re.compile(r"^[+-]?[0-9]+$")
+_NESTED_QUANTIFIER_RE = re.compile(r"(\([^()]*[+*][^()]*\)|\[[^\]]+\][+*])\s*[+*{]")
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
+_CAMEL_SPLIT_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+#: Authority-bearing tokens blocked anywhere in a field name (so e.g. both
+#: ``authorization_status`` and ``is_acknowledged`` and ``allowed_to_run`` fail).
+#: Short ambiguous substrings such as "ack" are matched as whole tokens only,
+#: so benign names like ``track_id``, ``backoff_ms`` or ``stack_size`` pass.
+_BLACKLISTED_TOKENS = frozenset({
+    "ack", "acked", "acknowledge", "acknowledged", "acknowledgement",
+    "acknowledgements", "acknowledgment", "acknowledgments",
+    "authorise", "authorised", "authorisation", "authorize", "authorized", "authorization",
+    "permission", "permissions", "permitted", "allow", "allowed",
+    "completed", "alive", "liveness",
+})
+#: Multi-token concepts matched on the separator-free compact lowercase form.
+_BLACKLISTED_COMPACT_PARTS = (
+    "safetygate", "quotaverified", "taskcompletion", "taskcomplete",
+    "pidalive", "processalive", "taskdone", "executioncomplete",
+)
+#: int fields are bounded to signed 64-bit range (<= 19 digits plus sign) and
+#: string inputs are length-checked before ``int()`` with ValueError caught.
+_MAX_INT_DIGITS = 20
+_INT64_MIN = -(2 ** 63)
+_INT64_MAX = 2 ** 63 - 1
+
+
+def is_blacklisted_field(name) -> bool:
+    """Return True if ``name`` denotes or aliases an authority/verdict field.
+
+    Normalizes camelCase, PascalCase, snake_case, kebab-case and surrounding
+    whitespace before checking exact names, authority tokens and compact
+    multi-token phrases. Non-string names return True (fail closed).
+    """
+    if not isinstance(name, str) or not name.strip():
+        return True
+    stripped = name.strip()
+    lowered = stripped.lower()
+    if lowered in BLACKLISTED_FIELDS:
+        return True
+    spaced = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", _CAMEL_SPLIT_RE.sub(r"\1_\2", stripped))
+    tokens = [t for t in _TOKEN_RE.findall(spaced.lower()) if t]
+    if any(t in _BLACKLISTED_TOKENS for t in tokens):
+        return True
+    compact = "".join(tokens)
+    return any(part in compact for part in _BLACKLISTED_COMPACT_PARTS)
 
 
 def _reject(rejected: list[dict], seen: set[str], name: str, reason: str) -> None:
@@ -39,11 +89,15 @@ def _reject(rejected: list[dict], seen: set[str], name: str, reason: str) -> Non
 def _validate_value(value, type_spec: str) -> tuple[bool, object, str]:
     if type_spec.startswith("regex:"):
         pattern = type_spec[len("regex:"):]
+        if len(pattern) > 256 or _NESTED_QUANTIFIER_RE.search(pattern):
+            return False, None, "unsupported_field_type"
         try:
             compiled = re.compile(pattern)
         except re.error:
             return False, None, "unsupported_field_type"
         text = value if isinstance(value, str) else ("" if value is None or isinstance(value, bool) else str(value))
+        if len(text) > 2000:
+            return False, None, "value_too_long"
         return (True, text, "ok") if text and compiled.fullmatch(text) else (False, None, "regex_mismatch")
 
     if type_spec not in ALLOWED_FIELD_TYPES:
@@ -62,9 +116,22 @@ def _validate_value(value, type_spec: str) -> tuple[bool, object, str]:
         if isinstance(value, bool) or value is None:
             return False, None, "invalid_int"
         if isinstance(value, int):
+            if not (_INT64_MIN <= value <= _INT64_MAX):
+                return False, None, "invalid_int"
             return True, value, "ok"
-        if isinstance(value, str) and _INT_RE.fullmatch(value.strip()):
-            return True, int(value.strip()), "ok"
+        if isinstance(value, str):
+            text = value.strip()
+            if len(text) > _MAX_INT_DIGITS + 1 or not _INT_RE.fullmatch(text):
+                return False, None, "invalid_int"
+            if len(text.lstrip("+-")) > _MAX_INT_DIGITS:
+                return False, None, "invalid_int"
+            try:
+                parsed_int = int(text)
+            except (TypeError, ValueError, OverflowError):
+                return False, None, "invalid_int"
+            if not (_INT64_MIN <= parsed_int <= _INT64_MAX):
+                return False, None, "invalid_int"
+            return True, parsed_int, "ok"
         return False, None, "invalid_int"
 
     if type_spec == "snake_case_code":
@@ -141,7 +208,7 @@ def extract_advisory_fields(text: str, field_specs: dict[str, str], *,
     for name, type_spec in specs.items():
         if not isinstance(name, str):
             continue
-        if name.strip().lower() in BLACKLISTED_FIELDS:
+        if is_blacklisted_field(name):
             _reject(rejected, seen_rejected, name, "blacklisted_field")
         elif isinstance(type_spec, str):
             allowed_specs[name] = type_spec
@@ -183,7 +250,7 @@ def extract_advisory_fields(text: str, field_specs: dict[str, str], *,
             _reject(rejected, seen_rejected, str(name), "malformed_field_entry")
             continue
         name = entry["name"]
-        if name.strip().lower() in BLACKLISTED_FIELDS:
+        if is_blacklisted_field(name):
             _reject(rejected, seen_rejected, name, "blacklisted_field")
             continue
         if name not in specs:

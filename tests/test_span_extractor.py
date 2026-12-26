@@ -214,5 +214,96 @@ class SpanModelFailureAndJsonTests(unittest.TestCase):
         self.assertIn("code", res["fields"])
 
 
+class SemanticBlacklistAndIntBoundsTests(unittest.TestCase):
+    def test_semantic_blacklist_variants_rejected_in_specs_and_model_output(self):
+        variants = [
+            "authorization_status", "is_acknowledged", "task_completion_state",
+            "isAck", "allowed_to_run", "ACKStatus", "authZPermission",
+            "permission_granted", "processAlive", "pid_alive_now",
+            "safetyGate", "safety_gate_passed", "quotaVerified", "taskCompleted",
+            "completed", "task-done", "TASK_ACK", " user_permission ",
+        ]
+        for name in variants:
+            with self.subTest(name=name):
+                res = extract_advisory_fields(
+                    SOURCE, {name: "nonempty_text", "retry_count": "int"},
+                    propose_fn=lambda _p, n=name: _payload([
+                        {"name": n, "value": "yes", "quote": "retry_count=3"},
+                        {"name": "retry_count", "value": "3", "quote": "retry_count=3"},
+                    ]))
+                self.assertNotIn(name, res["fields"])
+                reasons = {(r["name"], r["reason"]) for r in res["rejected_fields"]}
+                self.assertIn((name, "blacklisted_field"), reasons)
+
+        # Blacklisted variants must never even reach the model prompt allowlist.
+        seen_prompts = []
+        extract_advisory_fields(
+            SOURCE, {v: "nonempty_text" for v in variants},
+            propose_fn=lambda p: seen_prompts.append(p) or _payload([], abstain=True))
+        for v in variants:
+            self.assertNotIn(v.strip(), seen_prompts[0].split("允许抽取的字段及类型：")[1].split("\n\n")[0])
+
+        # Benign advisory names containing "ack"/"complete" substrings in non-authority tokens still pass.
+        for ok_name in ("track_id", "backoff_ms", "stack_size", "operator", "reason_code"):
+            self.assertTrue(ok_name)
+        benign = extract_advisory_fields(
+            SOURCE, {"track_id": "nonempty_text", "backoff_ms": "int"},
+            propose_fn=lambda _p: _payload([
+                {"name": "track_id", "value": "T-1", "quote": "retry_count=3"},
+                {"name": "backoff_ms", "value": "500", "quote": "retry_count=3"},
+            ]))
+        self.assertEqual(set(benign["fields"]), {"track_id", "backoff_ms"})
+
+    def test_int_bounds_reject_huge_digit_strings_and_out_of_range_int64(self):
+        huge_str = "9" * 5000
+        res = extract_advisory_fields(
+            SOURCE, {"n1": "int", "n2": "int", "n3": "int", "ok1": "int", "ok2": "int"},
+            propose_fn=lambda _p: _payload([
+                {"name": "n1", "value": huge_str, "quote": "retry_count=3"},
+                {"name": "n2", "value": str(2 ** 63), "quote": "retry_count=3"},
+                {"name": "n3", "value": 2 ** 80, "quote": "retry_count=3"},
+                {"name": "ok1", "value": str(2 ** 63 - 1), "quote": "retry_count=3"},
+                {"name": "ok2", "value": -12, "quote": "retry_count=3"},
+            ]))
+        self.assertEqual(set(res["fields"]), {"ok1", "ok2"})
+        reasons = {r["name"]: r["reason"] for r in res["rejected_fields"]}
+        for k in ("n1", "n2", "n3"):
+            self.assertEqual(reasons[k], "invalid_int")
+
+
+class RegexResourceBoundsTests(unittest.TestCase):
+    """Round 13 Google review P2: regex pattern and input length bounds."""
+
+    def test_nested_quantifier_and_long_pattern_rejected(self):
+        long_src = "code=" + ("a" * 120) + "!"
+        for spec in ("regex:^(a+)+$", "regex:^(\\d+)*$", "regex:" + ("a" * 257)):
+            with self.subTest(spec=spec[:40]):
+                res = extract_advisory_fields(
+                    long_src, {"code": spec},
+                    propose_fn=lambda _p: _payload([
+                        {"name": "code", "value": "a" * 120, "quote": "a" * 120},
+                    ]))
+                self.assertNotIn("code", res["fields"])
+                self.assertEqual(res["rejected_fields"][0]["reason"], "unsupported_field_type")
+
+    def test_regex_value_over_2000_chars_rejected(self):
+        text_val = "a" * 2001
+        src = "payload=" + text_val
+        res = extract_advisory_fields(
+            src, {"payload": "regex:^a+$"},
+            propose_fn=lambda _p: _payload([
+                {"name": "payload", "value": text_val, "quote": text_val},
+            ]))
+        self.assertNotIn("payload", res["fields"])
+        self.assertEqual(res["rejected_fields"][0]["reason"], "value_too_long")
+
+    def test_legitimate_regex_still_passes(self):
+        res = extract_advisory_fields(
+            SOURCE, {"exit_line": r"regex:^exited with code \d+$"},
+            propose_fn=lambda _p: _payload([
+                {"name": "exit_line", "value": "exited with code 7", "quote": "exited with code 7"},
+            ]))
+        self.assertEqual(res["fields"]["exit_line"]["value"], "exited with code 7", res)
+
 if __name__ == "__main__":
     unittest.main()

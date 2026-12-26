@@ -154,7 +154,14 @@ def evaluate_shadow_batch(log_path, out_path, *, propose_fn, model_label="qwen3-
     ``propose_fn(intent)`` is wrapped by ``guarded_propose``: exceptions, latency
     over ``timeout_seconds`` (post-hoc measured via ``time.monotonic()`` and
     flagged ``latency_budget_exceeded``), and non-``str``/``None`` returns all
-    collapse to ``None`` (abstention). Rule vetoes run before ``guarded_propose``,
+    collapse to ``None`` (abstention). ``timeout_seconds`` here is strictly a
+    **post-hoc latency budget**, NOT hard cancellation or preemption: a slow
+    proposer is allowed to finish its call, and its result is then discarded as
+    over-budget. This function never uses ``Future.result(timeout=...)`` or
+    thread/process killing to pretend a call was cancelled. Hard wall-clock
+    bounds for subprocess execution belong to ``local_model_session`` (TTL +
+    timeout) and HTTP socket timeouts belong to the transport layer.
+    Rule vetoes run before ``guarded_propose``,
     so vetoed intents never reach ``propose_fn``.
 
     ``proposal_accepted_by_rules`` mirrors ``proposal.applied``;
@@ -287,6 +294,7 @@ def evaluate_shadow_batch(log_path, out_path, *, propose_fn, model_label="qwen3-
         "skipped_lines": skipped_lines,
         "proposer_unavailable": proposer_unavailable,
         "latency_budget_exceeded_count": budget_exceeded_count,
+        "timeout_semantics": "post_hoc_latency_budget_not_hard_cancellation",
         "applied_count": applied_count,
         "abstain_count": evaluated - applied_count,
         "p50_latency_ms": _percentile(latencies, 50),
@@ -447,7 +455,11 @@ def build_ephemeral_lmstudio_proposer(*, model: str = "qwen3-0.6b", ttl_seconds:
     object exposing ``.propose(intent)``), or a plain callable directly. Default
     (``session_factory=None``) loads through ``EphemeralModelSession`` and queries
     LM Studio's OpenAI-compatible ``/v1/chat/completions`` endpoint via
-    ``insight_proposer``. Failures and abstentions return ``None``.
+    ``no_redirect_http.post_json_no_redirect``, which NEVER follows HTTP 3xx
+    redirects and never uses environment proxies. Any redirect attempt (to a
+    public IP, non-loopback host, or forbidden port) raises ``RedirectRefusedError``
+    and is caught below as failure -> ``None`` with zero second-hop request.
+    Failures and abstentions return ``None``.
     """
     check = endpoint_policy.validate_model_endpoint(base_url)
     if not check["ok"]:
@@ -531,15 +543,18 @@ def build_ephemeral_lmstudio_proposer(*, model: str = "qwen3-0.6b", ttl_seconds:
                     return raw if raw in routing.KEYWORDS else None
                 return None
 
-            from . import insight_proposer
+            from . import no_redirect_http
 
             # `with` guarantees __exit__ -> unload by exact identifier in finally.
+            # Transport never follows 3xx redirects and ignores env proxies.
             with lms_mod.EphemeralModelSession(plan=plan) as _session:
-                return query(intent, insight_proposer._post_json)
+                return query(intent, no_redirect_http.post_json_no_redirect)
         except Exception:
             return None
 
     propose.identifier = identifier  # type: ignore[attr-defined]
+    propose.timeout_seconds = float(timeout_seconds)  # type: ignore[attr-defined]
+    propose.ttl_seconds = int(ttl_seconds)  # type: ignore[attr-defined]
     return propose
 
 
@@ -562,6 +577,10 @@ def main(argv: list[str] | None = None) -> int:
     rep_p.add_argument("--live-lms", action="store_true",
                        help="explicitly allow loading local Qwen3-0.6B via LM Studio")
     rep_p.add_argument("--base-url", default="http://127.0.0.1:1234")
+    rep_p.add_argument("--timeout-seconds", type=float, default=15.0,
+                       help="shared HTTP socket timeout and post-hoc latency budget (seconds)")
+    rep_p.add_argument("--ttl-seconds", type=int, default=60,
+                       help="LM Studio ephemeral model TTL in seconds")
 
     args = parser.parse_args(argv)
     if args.command == "record":
@@ -570,17 +589,25 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result.get("recorded") else 1
 
+    if args.timeout_seconds <= 0 or args.ttl_seconds <= 0:
+        print(json.dumps({"ok": False, "reason": "timeout-seconds and ttl-seconds must be positive"}))
+        return 2
+
     if not args.live_lms:
         summary = evaluate_shadow_batch(args.log, args.out, propose_fn=None,
-                                        model_label="NO_MODEL_CONFIGURED", limit=args.limit)
+                                        model_label="NO_MODEL_CONFIGURED", limit=args.limit,
+                                        timeout_seconds=args.timeout_seconds)
         summary["mode"] = "NO_MODEL_CONFIGURED"
         summary["hint"] = "offline dry-run: pass --live-lms explicitly to query local LM Studio; no network was used"
         print(json.dumps(summary, ensure_ascii=False))
         return 0
 
-    propose = build_ephemeral_lmstudio_proposer(model=args.model_label, base_url=args.base_url)
+    propose = build_ephemeral_lmstudio_proposer(model=args.model_label, base_url=args.base_url,
+                                                ttl_seconds=args.ttl_seconds,
+                                                timeout_seconds=args.timeout_seconds)
     summary = evaluate_shadow_batch(args.log, args.out, propose_fn=propose,
-                                    model_label=args.model_label, limit=args.limit)
+                                    model_label=args.model_label, limit=args.limit,
+                                    timeout_seconds=args.timeout_seconds)
     summary["mode"] = "LIVE_LMS_ADVISORY"
     print(json.dumps(summary, ensure_ascii=False))
     return 0
