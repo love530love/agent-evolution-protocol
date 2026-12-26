@@ -160,11 +160,11 @@ class GraphFixture(unittest.TestCase):
         now = kwargs.setdefault("now", BASE + timedelta(seconds=120))
         claim_at = now - timedelta(seconds=130)  # BASE - 10s
         process_census.write_lease(self.root, agent="aep", task="resident",
-                                   nonce="live1", now=claim_at)
+                                   nonce="live1", pid=100, now=claim_at)
         process_census.write_lease(self.root, agent="aep", task="agentd",
-                                   nonce="live2", now=claim_at)
+                                   nonce="live2", pid=200, now=claim_at)
         process_census.write_lease(self.root, agent="aep", task="worker",
-                                   nonce="expired1", ttl_seconds=1,
+                                   nonce="expired1", pid=300, ttl_seconds=1,
                                    now=claim_at)
         return apg.build_snapshot(self.root, providers=self.providers(
             argus_ok=argus_ok, job_known=job_known), **kwargs)
@@ -192,18 +192,22 @@ class GraphStructureTests(GraphFixture):
         self.assertEqual(nodes[100]["provenance"]["source"], "supervisor/audit.jsonl")
         self.assertEqual(nodes[101]["evidence"], apg.EVIDENCE_JOB)
         self.assertEqual(nodes[200]["evidence"], apg.EVIDENCE_ARGV_LEASE)
-        self.assertEqual(nodes[201]["evidence"], apg.EVIDENCE_PARENT_CHAIN)
-        self.assertEqual(nodes[201]["role"], "aep_shim")
-        self.assertEqual(nodes[202]["evidence"], apg.EVIDENCE_PARENT_CHAIN)
-        self.assertEqual(nodes[202]["provenance"]["root_evidence"], apg.EVIDENCE_ARGV_LEASE)
-        self.assertEqual(nodes[202]["role"], "aep_worker")
+        self.assertFalse(nodes[200]["owner_authoritative"])
+        self.assertEqual(nodes[201]["evidence"], apg.EVIDENCE_NONE)
+        self.assertNotIn("root_evidence", nodes[201]["provenance"])
+        self.assertEqual(nodes[202]["evidence"], apg.EVIDENCE_NONE)
+        # R12: advisory argv+lease evidence never propagates to children.
+        self.assertEqual(nodes[101]["evidence"], apg.EVIDENCE_JOB)
+        self.assertEqual(nodes[102]["evidence"], apg.EVIDENCE_JOB)
+        self.assertTrue(nodes[102]["owner_authoritative"])
 
     def test_argv_lease_evidence_matches_process_census_verdicts(self):
         nodes = self.nodes(self.graph())
         self.assertEqual(nodes[200]["evidence"], apg.EVIDENCE_ARGV_LEASE)
+        self.assertEqual(nodes[200]["confidence"], "low")
         self.assertEqual(nodes[200]["verdict"], process_census.KEEP)
-        self.assertEqual(nodes[201]["evidence"], apg.EVIDENCE_PARENT_CHAIN)
-        self.assertEqual(nodes[201]["verdict"], process_census.KEEP)
+        self.assertEqual(nodes[201]["evidence"], apg.EVIDENCE_NONE)
+        self.assertEqual(nodes[201]["verdict"], process_census.FOREIGN)
         self.assertEqual(nodes[300]["verdict"], process_census.REAP_CANDIDATE)
         self.assertEqual(nodes[400]["verdict"], process_census.REAP_CANDIDATE)
 
@@ -248,6 +252,59 @@ class GraphStructureTests(GraphFixture):
                 self.assertEqual(nodes[200]["evidence"], apg.EVIDENCE_NONE, expected_reason)
                 self.assertEqual(nodes[200]["provenance"]["unverified_reason"], expected_reason)
                 self.assertNotEqual(nodes[200]["verdict"], process_census.KEEP)
+
+    def test_r12_lease_identity_fields_are_mandatory_and_explicit_utc(self):
+        """R12 P1-A: missing/unparseable pid or created_at can never pass."""
+        now = datetime.now(timezone.utc)
+        cases = (
+            ("pid", lambda p: p.pop("pid"), "lease_pid_missing"),
+            ("pid_null", lambda p: p.update({"pid": None}), "lease_pid_missing"),
+            ("pid_str", lambda p: p.update({"pid": "200"}), "lease_pid_invalid"),
+            ("created_at", lambda p: p.pop("created_at"), "lease_created_at_missing"),
+            ("created_at_blank", lambda p: p.update({"created_at": "  "}),
+             "lease_created_at_invalid_or_naive"),
+            ("created_at_naive", lambda p: p.update(
+                {"created_at": (now - timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%S")}),
+             "lease_created_at_invalid_or_naive"),
+            ("schema", lambda p: p.update({"schema": "forged-v0"}), "lease_schema_mismatch"),
+        )
+        for _label, mutate, expected_reason in cases:
+            with self.subTest(expected_reason=expected_reason):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    process_census.write_lease(root, agent="aep", task="resident",
+                                               nonce="live1", pid=200, now=now)
+                    lease_file = root / process_census.LEASE_DIR / "live1.lease"
+                    payload = json.loads(lease_file.read_text(encoding="utf-8"))
+                    mutate(payload)
+                    lease_file.write_text(json.dumps(payload), encoding="utf-8")
+                    providers = self.providers()
+                    providers["processes"] = lambda: [entry(200, 1)]
+                    providers["command_line"] = lambda pid: "python.exe --aep-owner=aep:resident:live1"
+                    providers["started_at"] = lambda pid: now - timedelta(seconds=1)
+                    graph = apg.build_snapshot(root, providers=providers, now=now)
+                    nodes = self.nodes(graph)
+                    self.assertEqual(nodes[200]["evidence"], apg.EVIDENCE_NONE)
+                    self.assertEqual(nodes[200]["provenance"]["unverified_reason"], expected_reason)
+                    self.assertFalse(nodes[200]["owner_authoritative"])
+                    self.assertNotEqual(nodes[200]["verdict"], process_census.KEEP)
+
+    def test_r12_forged_lease_is_advisory_only_and_never_authoritative(self):
+        """R12 P1-A: a self-written matching lease is corroboration, not proof."""
+        graph = self.graph()
+        nodes = self.nodes(graph)
+        self.assertEqual(graph["trust_boundary"]["lease_authentication"],
+                         apg.LEASE_AUTHENTICATION)
+        self.assertFalse(graph["trust_boundary"]["argv_lease_authoritative"])
+        self.assertFalse(nodes[200]["provenance"]["authoritative"])
+        self.assertTrue(nodes[200]["provenance"]["advisory_only"])
+        self.assertFalse(nodes[200]["owner_authoritative"])
+        self.assertEqual(nodes[200]["provenance"]["lease_authentication"],
+                         apg.LEASE_AUTHENTICATION)
+        self.assertTrue(nodes[100]["owner_authoritative"])
+        self.assertEqual(nodes[100]["evidence"], apg.EVIDENCE_JOB)
+        self.assertTrue(nodes[600]["owner_authoritative"])
+        self.assertEqual(nodes[600]["evidence"], apg.EVIDENCE_LEDGER)
 
     def test_ledger_exact_match_and_stale_identity(self):
         nodes = self.nodes(self.graph())
@@ -335,9 +392,10 @@ class ArgusFusionAndUtilizationTests(GraphFixture):
         other_util = other["utilization"]
         self.assertTrue(other_util["partial"])
         self.assertIsNone(other_util["cpuPercent"])
-        self.assertEqual(other_util["missing_fields"]["cpuPercent"], [200, 201, 202])
-        self.assertIsNone(other_util["privateMemoryMiB"])
-        self.assertEqual(other_util["missing_fields"]["privateMemoryMiB"], [201, 202])
+        # R12: children 201/202 have no authoritative owner and are not in tree 200.
+        self.assertEqual(other_util["missing_fields"]["cpuPercent"], [200])
+        self.assertEqual(other_util["privateMemoryMiB"], 80.0)
+        self.assertNotIn("privateMemoryMiB", other_util["missing_fields"])
 
     def test_budget_and_leak_alerts_are_advisory(self):
         graph = self.graph()

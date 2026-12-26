@@ -14,9 +14,15 @@ Rules this module does not bend:
 * Node identity is ``(pid, started_at)``, never PID alone.
 * Parent-child edges must satisfy creation-time monotonicity; a reused parent
   PID breaks the edge and produces an ``orphan_root``, never a guess.
-* Ownership evidence is ordered by strength (Job member > argv stamp + lease >
-  parent chain > exact ledger session).  Process name, signature or path
-  (including anything from Argus) is **never** attribution evidence.
+* Ownership evidence is ordered by strength (Job member > parent chain >
+  exact ledger session > advisory argv stamp + lease).  Process name, signature
+  or path (including anything from Argus) is **never** attribution evidence.
+* R12 trust boundary: ``owners/*.lease`` is writable by any same-user process
+  and ``--aep-owner`` is deterministic public formatting, not a cryptographic
+  credential.  A matching lease therefore yields **advisory** evidence only:
+  it never authenticates ownership and never propagates parent-chain
+  attribution.  Mandatory ``pid``/``created_at`` binding prevents accidental
+  or sloppy forgery, but is explicitly not presented as authentication.
 * Every verdict carries ``action="report"``.  Escaped children, PID reuse,
   orphan roots and duplicate trees are reported, never acted on.
 * Missing utilization fields stay ``null`` with ``partial=true`` and the list
@@ -43,6 +49,11 @@ EVIDENCE_PARENT_CHAIN = "aep_parent_chain"
 EVIDENCE_LEDGER = "aep_ledger_session"
 EVIDENCE_ARGUS_ATTRIBUTE = "argus_attribute"  # attributes only; NEVER attribution
 EVIDENCE_NONE = "UNATTRIBUTED"
+
+# R12: honest trust boundary for argv-stamp + lease evidence.
+LEASE_AUTHENTICATION = "NONE_SAME_USER_WRITABLE"
+AUTHORITATIVE_EVIDENCE = frozenset({EVIDENCE_JOB, EVIDENCE_LEDGER, EVIDENCE_PARENT_CHAIN})
+ADVISORY_EVIDENCE = frozenset({EVIDENCE_ARGV_LEASE})
 
 DRIFT_TOLERANCE_SECONDS = 1.0
 # Supervisor state.json records started_at when state is written, which can lag
@@ -108,6 +119,26 @@ def _parse_iso_or_none(value: Any) -> datetime | None:
         return parse_iso(value)
     except (ValueError, TypeError):
         return None
+
+
+def _parse_iso_aware_or_none(value: Any) -> datetime | None:
+    """Parse a timestamp that explicitly carries an offset or 'Z' (R12 P1-A).
+
+    ``_parse_iso_or_none`` silently assumes UTC for naive strings; a lease
+    identity field must never rely on that assumption.
+    """
+    if isinstance(value, datetime):
+        return value if value.tzinfo else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    import re
+    text = value.strip()
+    if not re.search(r"(?:[Zz]|[+-]\d{2}:\d{2})$", text):
+        return None
+    parsed = _parse_iso_or_none(text)
+    if parsed is None or parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
 
 
 def _delta(a: datetime | None, b: datetime | None) -> float | None:
@@ -543,7 +574,14 @@ def build_snapshot(
         return data if isinstance(data, dict) else None
 
     def _stamp_lease_binding(node: dict) -> tuple[bool, str]:
-        """Prove an argv stamp is bound to a live, unforgeable lease (R11 P1-A)."""
+        """Check full payload binding of an argv stamp to a live lease (R11/R12).
+
+        This is a **corroboration** check, not authentication: the lease store
+        is writable by any same-user process and ``token`` is deterministic
+        public formatting (see ``LEASE_AUTHENTICATION``).  R12 makes both
+        ``pid`` and ``created_at`` mandatory, timezone-aware and consistent so
+        that a missing or unparseable identity field can never silently pass.
+        """
         stamp, lease = node["stamp"], node["lease"]
         if not isinstance(stamp, dict) or not isinstance(lease, dict):
             return False, "missing_stamp_or_lease"
@@ -553,6 +591,8 @@ def build_snapshot(
         payload = _read_lease_payload(nonce)
         if not isinstance(payload, dict):
             return False, "lease_payload_unreadable"
+        if payload.get("schema") != process_census.SCHEMA:
+            return False, "lease_schema_mismatch"
         for field in ("agent", "task", "nonce"):
             if str(payload.get(field) or "") != str(stamp.get(field) or ""):
                 return False, f"lease_{field}_mismatch"
@@ -569,14 +609,27 @@ def build_snapshot(
             return False, "stamp_token_invalid"
         if payload.get("token") != expected_token:
             return False, "lease_token_mismatch"
-        lease_pid = payload.get("pid")
-        if lease_pid is not None and lease_pid != node["pid"]:
+        # R12 P1-A: pid and created_at are identity fields, not optional hints.
+        if "pid" not in payload or payload.get("pid") is None:
+            return False, "lease_pid_missing"
+        lease_pid = payload["pid"]
+        if isinstance(lease_pid, bool) or not isinstance(lease_pid, int) or lease_pid <= 0:
+            return False, "lease_pid_invalid"
+        if lease_pid != node["pid"]:
             return False, "lease_pid_mismatch"
-        created = _parse_iso_or_none(payload.get("created_at"))
+        if "created_at" not in payload or payload.get("created_at") is None:
+            return False, "lease_created_at_missing"
+        created = _parse_iso_aware_or_none(payload.get("created_at"))
+        if created is None:
+            return False, "lease_created_at_invalid_or_naive"
         started = node["aep_started"]
-        if created is not None and started is not None \
-                and (started - created).total_seconds() < -DRIFT_TOLERANCE_SECONDS:
+        if started is None:
+            return False, "process_started_unknown"
+        if (started - created).total_seconds() < -DRIFT_TOLERANCE_SECONDS:
             return False, "process_born_before_lease"
+        expires = _parse_iso_aware_or_none(payload.get("expires_at"))
+        if expires is None or expires <= created:
+            return False, "lease_expiry_invalid"
         for entry in ledger_by_pid.get(node["pid"], []):
             entry_nonce = entry.get("nonce")
             execution_id = str(entry.get("execution_id") or "")
@@ -603,9 +656,17 @@ def build_snapshot(
             bound, reason = _stamp_lease_binding(node)
             if bound:
                 owner = dict(stamp)
-                provenance = {"source": "argv_stamp_bound_to_live_lease",
-                              "command_line_read": True, "lease": lease,
-                              "lease_binding": "agent/task/nonce/token/pid/created_at/ledger"}
+                provenance = {
+                    "source": "argv_stamp_bound_to_live_lease",
+                    "command_line_read": True, "lease": lease,
+                    "lease_binding": "schema/agent/task/nonce/owner/token/pid/created_at/expires_at/ledger",
+                    "lease_authentication": LEASE_AUTHENTICATION,
+                    "authoritative": False,
+                    "advisory_only": True,
+                    "trust_boundary": (
+                        "same-user writable lease + deterministic argv token: "
+                        "corroboration, not cryptographic proof of ownership"),
+                }
                 return EVIDENCE_ARGV_LEASE, owner, provenance
             # An unverified argv stamp is NEVER lease ownership evidence; keep
             # process_census's ATTRIBUTED_NO_LEASE/REAP_CANDIDATE semantics.
@@ -658,7 +719,9 @@ def build_snapshot(
             if parent is None or node["edge_status"] in ("broken_parent_reused", "escaped"):
                 continue
             parent_level, parent_owner, parent_prov = direct[parent["pid"]]
-            if parent_level in (EVIDENCE_JOB, EVIDENCE_ARGV_LEASE, EVIDENCE_LEDGER,
+            # R12: advisory argv-stamp+lease evidence is self-declared and must
+            # never propagate ownership to children.
+            if parent_level in (EVIDENCE_JOB, EVIDENCE_LEDGER,
                                 EVIDENCE_PARENT_CHAIN) and parent_owner is not None:
                 chain = list(parent_prov.get("chain", []))
                 direct[pid] = (
@@ -691,10 +754,14 @@ def build_snapshot(
                 node["verdict"] = judged["verdict"]
             else:
                 node["verdict"] = process_census.KEEP
+            node["owner_authoritative"] = level in AUTHORITATIVE_EVIDENCE
             coarse_ledger = (level == EVIDENCE_LEDGER
                              and node["provenance"].get("identity_precision") == "coarse")
-            node["confidence"] = ("high" if level in (EVIDENCE_JOB, EVIDENCE_ARGV_LEASE)
-                                  else "medium") if not node["identity_drift"] else "low"
+            if level in ADVISORY_EVIDENCE:
+                node["confidence"] = "low"
+            else:
+                node["confidence"] = ("high" if level == EVIDENCE_JOB else "medium") \
+                    if not node["identity_drift"] else "low"
             if coarse_ledger and node["confidence"] == "high":
                 node["confidence"] = "medium"
         else:
@@ -714,6 +781,7 @@ def build_snapshot(
             node["verdict"] = judged["verdict"]
             if judged["verdict"] == process_census.REDUNDANT_SUSPECT:
                 node["duplicate_tree_suspect"] = True
+        node.setdefault("owner_authoritative", False)
         node["action"] = "report"
         node["key"] = _node_key(node["pid"], node["started_at"])
         node["ledger_entry"] = ledger_by_pid.get(node["pid"], [None])[0]
@@ -775,6 +843,7 @@ def build_snapshot(
             "root": _summarize_node(tree["root"]),
             "owner": tree["root"]["owner"],
             "evidence": tree["root"]["evidence"],
+            "owner_authoritative": tree["root"]["evidence"] in AUTHORITATIVE_EVIDENCE,
             "verdict": tree["root"]["verdict"],
             "nodes": [_summarize_node(n) for n in members],
             "node_count": len(members),
@@ -814,6 +883,24 @@ def build_snapshot(
             "orphan_roots": sum(1 for n in by_pid.values() if n["orphan_root"]),
             "pid_reuse_suspects": sum(1 for n in by_pid.values() if n["pid_reuse_suspect"]),
         },
+        "trust_boundary": {
+            "lease_authentication": LEASE_AUTHENTICATION,
+            "argv_lease_authoritative": False,
+            "advisory_evidence": sorted(ADVISORY_EVIDENCE),
+            "authoritative_evidence": sorted(AUTHORITATIVE_EVIDENCE),
+            "authoritative_note": (
+                "authoritative is an operational scope: kernel-enforced Job "
+                "membership, or ledger rows corroborated by exact pid + process "
+                "creation time; it is not cryptographic authentication against "
+                "a same-privilege local administrator."),
+            "statement": (
+                "owners/*.lease is writable by any same-user process and the "
+                "--aep-owner token is deterministic public formatting, not a "
+                "cryptographic credential. A matching lease corroborates an argv "
+                "stamp but never authenticates ownership; it is reported as "
+                "advisory evidence only and does not propagate parent-chain "
+                "attribution."),
+        },
         "trees": trees,
         "unattributed": [_summarize_node(n) for n in by_pid.values() if not _is_attributed(n)],
         "nodes": [{
@@ -827,6 +914,7 @@ def build_snapshot(
             "duplicate_tree_suspect": n["duplicate_tree_suspect"],
             "possible_escaped_or_reused": n["possible_escaped_or_reused"],
             "evidence": n["evidence"],
+            "owner_authoritative": n["owner_authoritative"],
             "provenance": n["provenance"],
             "verdict_reason": n["lease"].get("state"),
             "argus": n["argus"],
@@ -836,6 +924,8 @@ def build_snapshot(
             "Process name, signature and Argus attributes are never attribution evidence.",
             "Missing utilization fields remain null with partial=true and missing PIDs.",
             "Argus get_process.startedAt is a second source only; >1s drift marks low confidence.",
+            "R12: argv stamp + live lease is advisory only (same-user writable, "
+            "no cryptographic authentication); it does not propagate parent-chain ownership.",
         ],
     }
     for node in graph["nodes"]:
