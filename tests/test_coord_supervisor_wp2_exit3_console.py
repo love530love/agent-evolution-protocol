@@ -115,6 +115,9 @@ def _inject_evidence(monkeypatch, *, command_line: str,
         INTERPRETER_PID: True,
     }
     monkeypatch.setattr(process_census, "processes", lambda: list(rows))
+    # Toolhelp32 snapshot wrapper is Windows-only (returns None on os.name != 'nt');
+    # route it through the patched read-only census so the state machine is exercised cross-platform.
+    monkeypatch.setattr(ident, "process_snapshot", lambda: process_census.processes())
     monkeypatch.setattr(process_census, "command_line", lambda pid: lines.get(pid))
     monkeypatch.setattr(process_identity, "started_at", lambda pid: starts.get(pid))
     monkeypatch.setattr(process_identity, "alive", lambda pid: liveness.get(pid))
