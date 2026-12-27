@@ -24,13 +24,17 @@ and never grants execution permission.
   `propose_factory(normalized_config)` returns `(propose, request_config)` and
   the host re-normalizes and hashes `request_config`, refusing any mismatch
   (`proposer-config-mismatch`) with zero proposer calls.
-  `routing_proposer.build_ollama_proposer_from_config` requires
+  `routing_proposer.build_ollama_proposer_from_config` is the production-only
+  builder and accepts no injected `ask`/`runtime_verifier`; it requires
   `provider=ollama`, verifies `prompt_profile_sha256` against the actual
-  `build_prompt()` bytes, and verifies runtime `provider/model_id/
-  model_version/quant/model_artifact_sha256` against Ollama's local
-  `/api/tags` inventory (or an injected verifier) before building any HTTP
-  request; mismatches fail closed with `proposer-runtime-binding-failed:<reason>`
-  and the evidence digest is recorded. `resolve_registry_path` documents that
+  `build_prompt()` bytes, and brackets every `/api/chat` inference with pre/post
+  checks of runtime `provider/model_id/model_version/quant/model_artifact_sha256`
+  against Ollama's local `/api/tags` inventory plus a response `model` check.
+  Any mismatch fails closed with `proposer-runtime-binding-failed:<reason>`
+  (including inference-time `runtime_identity_changed` and
+  `runtime_response_model_mismatch`) and the per-request evidence digest is
+  recorded. Test doubles use the private
+  `_build_ollama_proposer_from_config_with_hooks`. `resolve_registry_path` documents that
   only the default fallback is CWD-independent. `aep route --propose` now requires
   `--admission-registry` and `--model-config` (`--propose-model` is only a
   consistency check). Baseline registry `config/model_admission.json` admits
@@ -50,9 +54,11 @@ and never grants execution permission.
   verdict and rejects a conflicting verdict. State-file mutations require
   `expected_revision` and serialize the whole read-check-write-replace critical
   section under a dedicated OS lock with bounded non-blocking polling on both
-  Windows (`msvcrt.locking`) and POSIX (`fcntl.flock LOCK_NB`, raising
-  `lock_timeout`); stale revisions return `revision_conflict` without lost
-  updates, and corrupt state files fail closed. New CLI:
+  Windows (`msvcrt.locking LK_NBLCK`) and POSIX (`fcntl.flock LOCK_NB`), with a
+  finite non-negative timeout (`lock_timeout`), retrying only lock contention
+  errors (other OS errors fail immediately as `lock_failed`); stale revisions
+  return `revision_conflict` without lost updates, and corrupt state files fail
+  closed. New CLI:
   `coord-review-state init|sent|ack|finalize`.
 - **Immutable Anchor Pack publication (`coordination/anchor_pack.py`)**:
   schemas `aep-anchor-pack-v1`, `aep-anchor-pack-manifest-v1`,
@@ -74,8 +80,13 @@ and never grants execution permission.
   refused (`incomparable_revision`), non-numeric revisions require valid
   canonical UTC `generated_at` on both sides, older revisions raise
   `stale_publication`, and equal ordering keys with a different digest raise
-  `version_conflict`; the publish lock uses bounded polling on Windows and POSIX
-  (`publish_lock_timeout`). New CLI: `coord-anchor-pack build`.
+  `version_conflict`; ordering is evaluated before any identical-digest shortcut,
+  so an identical republish is `exists_identical` only when both pack and
+  manifest digests match, and pointer/manifest fields are validated before use.
+  The publish lock uses bounded finite polling on Windows and POSIX
+  (`publish_lock_timeout`), retrying only lock contention errors (other OS
+  errors fail immediately as `publish_lock_failed`). New CLI:
+  `coord-anchor-pack build`.
 - **Unchanged boundaries**: `tests/test_coord_live.py`, `safety_gate`, ledger
   30s lock/fsync, `native/` packaging, `SCHEMA` of `aep-winprobe-v1` and all
   existing offline behavior remain untouched; `--propose` now fails closed

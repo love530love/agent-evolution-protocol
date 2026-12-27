@@ -351,6 +351,43 @@ class StateFileCasTests(unittest.TestCase):
             self.assertIn(winner_digest, (H1, H2))
             self.assertEqual(final["chunks"][1]["state"], "PENDING")
 
+    def test_nonfinite_and_invalid_lock_timeout_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            rt.create_state_file(path, tag_prefix="R19", package_sha256=PKG, total_chunks=1)
+            for bad in (float("inf"), float("-inf"), float("nan"), -1, "1", True):
+                with self.assertRaises(rt.ReviewTransportError) as ctx:
+                    rt.update_state_file(path, lambda s: rt.mark_sent(s, 1, H1),
+                                         expected_revision=0, lock_timeout=bad)
+                self.assertEqual(ctx.exception.reason, "invalid_arguments")
+            self.assertEqual(rt.load_state_file(path)["revision"], 0)
+
+    def test_non_contention_os_error_is_lock_failed_without_retry(self):
+        import errno
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            rt.create_state_file(path, tag_prefix="R19", package_sha256=PKG, total_chunks=1)
+            target = "fcntl.flock" if os.name != "nt" else "msvcrt.locking"
+            with patch.object(rt, "_lock_contention", return_value=False), \
+                    patch(target, side_effect=OSError(errno.EIO, "device error")):
+                with self.assertRaises(rt.ReviewTransportError) as ctx:
+                    rt.update_state_file(path, lambda s: rt.mark_sent(s, 1, H1),
+                                         expected_revision=0, lock_timeout=5.0)
+            self.assertEqual(ctx.exception.reason, "lock_failed")
+            self.assertEqual(rt.load_state_file(path)["revision"], 0)
+
+    def test_lock_contention_classifier_distinguishes_contention(self):
+        import errno
+        self.assertTrue(rt._lock_contention(OSError(errno.EACCES, "locked")))
+        self.assertTrue(rt._lock_contention(OSError(errno.EAGAIN, "locked")))
+        self.assertFalse(rt._lock_contention(OSError(errno.EIO, "device error")))
+        win = OSError("locked")
+        win.winerror = 33
+        self.assertTrue(rt._lock_contention(win))
+        win_other = OSError("bad handle")
+        win_other.winerror = 6
+        self.assertFalse(rt._lock_contention(win_other))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -491,11 +491,12 @@ class RoutingProposerConfigBindingTests(unittest.TestCase):
 
         def fake_post(url, payload, timeout):
             captured.append((url, payload, timeout))
-            return {"message": {"content": json.dumps({"scenario": "review-only", "unknown": False})}}
+            return {"model": "qwen3:4b", "message": {
+                "content": json.dumps({"scenario": "review-only", "unknown": False})}}
 
         cfg = self.ollama_config()
         with patch.object(routing_proposer, "_post_json", fake_post):
-            propose, request_config = routing_proposer.build_ollama_proposer_from_config(
+            propose, request_config = routing_proposer._build_ollama_proposer_from_config_with_hooks(
                 cfg, endpoint="http://127.0.0.1:11434", timeout=3.5,
                 runtime_verifier=self.verifier_for(cfg))
             result = propose("shipping improvement")
@@ -520,7 +521,7 @@ class RoutingProposerConfigBindingTests(unittest.TestCase):
             (json.dumps({"scenario": "invented"}), None),
             (json.dumps({"scenario": "status-report", "unknown": False}), {"scenario": "status-report", "source": "ollama:qwen3:4b"}),
         ):
-            propose, request_config = routing_proposer.build_ollama_proposer_from_config(
+            propose, request_config = routing_proposer._build_ollama_proposer_from_config_with_hooks(
                 cfg, ask=lambda _text, _raw=raw: _raw, runtime_verifier=self.verifier_for(cfg))
             self.assertEqual(propose("x"), expected)
             self.assertEqual(request_config, cfg)
@@ -528,13 +529,13 @@ class RoutingProposerConfigBindingTests(unittest.TestCase):
     def test_builder_fails_closed_on_prompt_provider_and_runtime_mismatch(self):
         cfg = self.ollama_config()
         with self.assertRaises(routing_proposer.ProposerBindingError) as ctx:
-            routing_proposer.build_ollama_proposer_from_config(
+            routing_proposer._build_ollama_proposer_from_config_with_hooks(
                 ma.normalize_config(base_config()), runtime_verifier=self.verifier_for(cfg))
         self.assertEqual(ctx.exception.reason, "provider_transport_mismatch")
 
         bad_prompt = self.ollama_config(prompt_profile_sha256="b" * 64)
         with self.assertRaises(routing_proposer.ProposerBindingError) as ctx:
-            routing_proposer.build_ollama_proposer_from_config(
+            routing_proposer._build_ollama_proposer_from_config_with_hooks(
                 bad_prompt, runtime_verifier=self.verifier_for(bad_prompt))
         self.assertEqual(ctx.exception.reason, "prompt_profile_mismatch")
 
@@ -544,18 +545,18 @@ class RoutingProposerConfigBindingTests(unittest.TestCase):
             return evidence
 
         with self.assertRaises(routing_proposer.ProposerBindingError) as ctx:
-            routing_proposer.build_ollama_proposer_from_config(cfg, runtime_verifier=wrong_digest)
+            routing_proposer._build_ollama_proposer_from_config_with_hooks(cfg, runtime_verifier=wrong_digest)
         self.assertEqual(ctx.exception.reason, "runtime_identity_mismatch")
 
         def broken(_cfg):
             raise OSError("ollama down")
 
         with self.assertRaises(routing_proposer.ProposerBindingError) as ctx:
-            routing_proposer.build_ollama_proposer_from_config(cfg, runtime_verifier=broken)
+            routing_proposer._build_ollama_proposer_from_config_with_hooks(cfg, runtime_verifier=broken)
         self.assertEqual(ctx.exception.reason, "runtime_verification_failed")
 
         with self.assertRaises(routing_proposer.ProposerBindingError) as ctx:
-            routing_proposer.build_ollama_proposer_from_config(cfg, runtime_verifier=lambda _c: "bad")
+            routing_proposer._build_ollama_proposer_from_config_with_hooks(cfg, runtime_verifier=lambda _c: "bad")
         self.assertEqual(ctx.exception.reason, "runtime_verification_failed")
 
     def test_default_runtime_verifier_reads_ollama_tags_inventory(self):
@@ -567,7 +568,7 @@ class RoutingProposerConfigBindingTests(unittest.TestCase):
             "details": {"quantization_level": "Q4_K_M"},
         }]}
         with patch.object(routing_proposer, "_get_json", return_value=tags) as m_get:
-            propose, request_config = routing_proposer.build_ollama_proposer_from_config(
+            propose, request_config = routing_proposer._build_ollama_proposer_from_config_with_hooks(
                 cfg, endpoint="http://127.0.0.1:11434", timeout=2.0,
                 ask=lambda _t: json.dumps({"scenario": "review-only"}))
         self.assertEqual(request_config, cfg)
@@ -578,7 +579,7 @@ class RoutingProposerConfigBindingTests(unittest.TestCase):
         wrong_tags = {"models": [{**tags["models"][0], "digest": "f" * 64}]}
         with patch.object(routing_proposer, "_get_json", return_value=wrong_tags):
             with self.assertRaises(routing_proposer.ProposerBindingError) as ctx:
-                routing_proposer.build_ollama_proposer_from_config(cfg, ask=lambda _t: "{}")
+                routing_proposer._build_ollama_proposer_from_config_with_hooks(cfg, ask=lambda _t: "{}")
         self.assertEqual(ctx.exception.reason, "runtime_identity_mismatch")
 
     def test_routing_surfaces_runtime_binding_failure_and_audit_digest(self):
@@ -596,7 +597,7 @@ class RoutingProposerConfigBindingTests(unittest.TestCase):
                          "proposer-runtime-binding-failed:prompt_profile_mismatch")
 
         def good_factory(normalized):
-            propose, request_config = routing_proposer.build_ollama_proposer_from_config(
+            propose, request_config = routing_proposer._build_ollama_proposer_from_config_with_hooks(
                 normalized, runtime_verifier=self.verifier_for(normalized),
                 ask=lambda _t: json.dumps({"scenario": "review-only"}))
             return propose, request_config
@@ -607,6 +608,93 @@ class RoutingProposerConfigBindingTests(unittest.TestCase):
         self.assertTrue(admitted["proposal"]["applied"])
         self.assertRegex(admitted["proposal"]["runtime_evidence_digest"], r"^[0-9a-f]{64}$")
         self.assertEqual(admitted["scenario"], "review-only")
+
+    def test_public_builder_rejects_verifier_and_transport_injection(self):
+        cfg = self.ollama_config()
+        with self.assertRaises(TypeError):
+            routing_proposer.build_ollama_proposer_from_config(
+                cfg, runtime_verifier=self.verifier_for(cfg))
+        with self.assertRaises(TypeError):
+            routing_proposer.build_ollama_proposer_from_config(cfg, ask=lambda _text: "{}")
+
+    def test_public_builder_brackets_inference_with_trusted_runtime_checks(self):
+        cfg = self.ollama_config()
+        tags = {"models": [{
+            "name": "qwen3:4b",
+            "modified_at": cfg["model_version"],
+            "digest": cfg["model_artifact_sha256"],
+            "details": {"quantization_level": cfg["quant"]},
+        }]}
+        chat_body = {"model": "qwen3:4b", "message": {
+            "content": json.dumps({"scenario": "review-only", "unknown": False})}}
+        calls = []
+
+        def fake_get(url, timeout):
+            calls.append(url)
+            return tags
+
+        def fake_post(url, payload, timeout):
+            calls.append(url)
+            return chat_body
+
+        with patch.object(routing_proposer, "_get_json", fake_get), \
+                patch.object(routing_proposer, "_post_json", fake_post):
+            propose, request_config = routing_proposer.build_ollama_proposer_from_config(
+                cfg, endpoint="http://127.0.0.1:11434", timeout=2.0)
+            result = propose("shipping improvement")
+        self.assertEqual(request_config, cfg)
+        self.assertEqual(result, {"scenario": "review-only", "source": "ollama:qwen3:4b"})
+        self.assertEqual([u.rsplit("/", 1)[-1] for u in calls], ["tags", "tags", "chat", "tags"])
+        self.assertEqual(propose.runtime_evidence_scope, "build_and_inference")
+        self.assertRegex(propose.last_runtime_evidence_digest, r"^[0-9a-f]{64}$")
+
+    def test_toctou_tag_retarget_before_and_during_inference_fails_closed(self):
+        cfg = self.ollama_config()
+        reg = registry(entry(config=cfg, provider="ollama"))
+        evidence = {field: cfg[field] for field in routing_proposer.BOUND_RUNTIME_FIELDS}
+        changed = {**evidence, "model_artifact_sha256": "f" * 64}
+
+        def verifier_for_sequence(sequence):
+            it = iter(sequence)
+            return lambda _normalized: next(it)
+
+        chat_calls = []
+
+        def fake_post(url, payload, timeout):
+            chat_calls.append(payload)
+            return {"model": "qwen3:4b", "message": {
+                "content": json.dumps({"scenario": "review-only", "unknown": False})}}
+
+        # A: tag retargeted after build, before inference -> no /api/chat call.
+        propose, _ = routing_proposer._build_ollama_proposer_from_config_with_hooks(
+            cfg, runtime_verifier=verifier_for_sequence([evidence, changed]), ask=None)
+        with patch.object(routing_proposer, "_post_json", fake_post):
+            with self.assertRaises(routing_proposer.ProposerBindingError) as ctx:
+                propose("shipping improvement")
+        self.assertEqual(ctx.exception.reason, "runtime_identity_mismatch")
+        self.assertEqual(chat_calls, [])
+
+        # B: tag retargeted during inference -> post-check fails closed and routing rejects.
+        propose, _ = routing_proposer._build_ollama_proposer_from_config_with_hooks(
+            cfg, runtime_verifier=verifier_for_sequence([evidence, evidence, changed]), ask=None)
+        with patch.object(routing_proposer, "_post_json", fake_post):
+            denied = routing.classify_intent_with_admitted_proposal(
+                "shipping improvement", registry=reg, model_config=cfg,
+                propose_factory=lambda normalized: (propose, dict(normalized)))
+        self.assertEqual(len(chat_calls), 1)
+        self.assertFalse(denied["proposal"]["applied"])
+        self.assertEqual(denied["proposal"]["reason"],
+                         "proposer-runtime-binding-failed:runtime_identity_changed")
+        self.assertRegex(denied["proposal"]["runtime_evidence_digest"], r"^[0-9a-f]{64}$")
+
+        # C: inference response names a different model than the admitted model_id.
+        propose, _ = routing_proposer._build_ollama_proposer_from_config_with_hooks(
+            cfg, runtime_verifier=verifier_for_sequence([evidence, evidence, evidence]), ask=None)
+        with patch.object(routing_proposer, "_post_json",
+                          lambda *_a, **_kw: {"model": "other:4b", "message": {"content": "{}"}}):
+            with self.assertRaises(routing_proposer.ProposerBindingError) as ctx:
+                propose("shipping improvement")
+        self.assertEqual(ctx.exception.reason, "runtime_response_model_mismatch")
 
 
 class ModelAdmissionCliTests(unittest.TestCase):

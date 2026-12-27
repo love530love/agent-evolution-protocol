@@ -416,6 +416,103 @@ class PublishTests(unittest.TestCase):
             self.assertFalse(new_pack_path.exists())
             self.assertEqual(list(out.glob("*.tmp")), [])
 
+    def test_same_pack_digest_never_bypasses_revision_ordering(self):
+        pack, manifest = build(prev="p5", delta="d5", revision="5")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "packs"
+            result = ap.publish_anchor_pack(out, "anchor_pack", pack, manifest)
+            pointer_path = out / result["pointer_file"]
+            pointer_bytes = pointer_path.read_bytes()
+
+            # Exact identical republish is idempotent.
+            again = ap.publish_anchor_pack(out, "anchor_pack", pack, manifest)
+            self.assertEqual(again["pointer_status"], "exists_identical")
+            self.assertEqual(pointer_path.read_bytes(), pointer_bytes)
+
+            # Identical pack digest must not bypass any ordering check.
+            for rev, generated_at, expected in (
+                ("3", None, "stale_publication"),
+                ("legacy", None, "incomparable_revision"),
+                ("legacy", "2026-12-27T12:00:00Z", "incomparable_revision"),
+            ):
+                with self.subTest(rev=rev, generated_at=generated_at):
+                    altered = dict(manifest, revision=rev)
+                    if generated_at is not None:
+                        altered["generated_at"] = generated_at
+                    with self.assertRaises(ap.AnchorPackError) as ctx:
+                        ap.publish_anchor_pack(out, "anchor_pack", pack, altered)
+                    self.assertEqual(ctx.exception.reason, expected)
+                    self.assertEqual(pointer_path.read_bytes(), pointer_bytes)
+
+            # Equal ordering key with different manifest metadata is a conflict.
+            equal_key = dict(manifest, note="different-manifest")
+            with self.assertRaises(ap.AnchorPackError) as ctx:
+                ap.publish_anchor_pack(out, "anchor_pack", pack, equal_key)
+            self.assertEqual(ctx.exception.reason, "version_conflict")
+            self.assertEqual(pointer_path.read_bytes(), pointer_bytes)
+
+            # Immutable content-addressed manifest binds revision to pack digest:
+            # same pack with a different revision cannot overwrite the version file.
+            newer = dict(manifest, revision="6")
+            with self.assertRaises(ap.AnchorPackError) as ctx:
+                ap.publish_anchor_pack(out, "anchor_pack", pack, newer)
+            self.assertEqual(ctx.exception.reason, "version_file_conflict")
+            self.assertEqual(pointer_path.read_bytes(), pointer_bytes)
+
+    def test_publish_lock_timeout_validation_and_non_contention_error(self):
+        import errno
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "packs"
+            out.mkdir(parents=True, exist_ok=True)
+            for bad in (float("inf"), float("-inf"), float("nan"), -1, "1", True):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ap.AnchorPackError) as ctx:
+                        with ap._publish_lock(out, "anchor_pack", timeout=bad):
+                            pass
+                    self.assertEqual(ctx.exception.reason, "invalid_arguments")
+            target = "fcntl.flock" if os.name != "nt" else "msvcrt.locking"
+            with patch.object(ap, "_lock_contention", return_value=False), \
+                    patch(target, side_effect=OSError(errno.EIO, "device error")):
+                with self.assertRaises(ap.AnchorPackError) as ctx:
+                    with ap._publish_lock(out, "anchor_pack", timeout=5.0):
+                        pass
+            self.assertEqual(ctx.exception.reason, "publish_lock_failed")
+            self.assertTrue(ap._lock_contention(OSError(errno.EACCES, "locked")))
+            self.assertTrue(ap._lock_contention(OSError(errno.EAGAIN, "locked")))
+            self.assertFalse(ap._lock_contention(OSError(errno.EIO, "device error")))
+            win = OSError("locked")
+            win.winerror = 33
+            self.assertTrue(ap._lock_contention(win))
+            win_other = OSError("bad handle")
+            win_other.winerror = 6
+            self.assertFalse(ap._lock_contention(win_other))
+
+    def test_corrupt_pointer_and_invalid_manifest_fail_closed(self):
+        pack, manifest = build(prev="p", delta="d", revision="1")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "packs"
+            ap.publish_anchor_pack(out, "anchor_pack", pack, manifest)
+            pointer_path = out / "anchor_pack.latest.json"
+            original = pointer_path.read_bytes()
+            for corrupt in (
+                {**json.loads(original), "revision": None},
+                {**json.loads(original), "generated_at": "2026-02-30T12:00:00Z"},
+            ):
+                pointer_path.write_text(json.dumps(corrupt), encoding="utf-8")
+                with self.assertRaises(ap.AnchorPackError) as ctx:
+                    ap.publish_anchor_pack(out, "anchor_pack", pack, manifest)
+                self.assertEqual(ctx.exception.reason, "pointer_invalid")
+            pointer_path.write_bytes(original)
+
+            for bad_manifest in (
+                dict(manifest, revision=7),
+                dict(manifest, generated_at="2026-02-30T12:00:00Z"),
+            ):
+                with self.assertRaises(ap.AnchorPackError) as ctx:
+                    ap.publish_anchor_pack(out, "anchor_pack", pack, bad_manifest)
+                self.assertEqual(ctx.exception.reason, "manifest_mismatch")
+            self.assertEqual(pointer_path.read_bytes(), original)
+
 
 class CliTests(unittest.TestCase):
     def test_cli_build_and_reject(self):

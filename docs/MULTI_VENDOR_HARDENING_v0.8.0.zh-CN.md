@@ -13,7 +13,7 @@
   - 纯规则路径（无 proposer）不需要注册表。
   - `routing.classify_intent_with_proposal` 传入 proposer 时默认 fail-closed：缺少 `admission_registry` 或 `model_config` 返回 `proposer-not-admitted:missing_registry|missing_model_config`，proposer 调用次数为 0；公共 API 不提供任何未准入绕过开关，离线评测/旧测试只能调用独立的私有 helper `routing._classify_intent_with_unadmitted_proposal`（生产 CLI 不引用，AST 测试守卫）。
   - `routing.classify_intent_with_admitted_proposal` 为生产路径：`propose_factory(normalized_config)` 必须返回 `(propose, request_config)`；宿主自行重新规范化并哈希 `request_config`，与准入元组不一致即 `proposer-config-mismatch` 且不调用 proposer。审计字段包含 `admission_id`、`config_digest`、`request_config_digest`、`runtime_evidence_digest`。
-  - `routing_proposer.build_ollama_proposer_from_config` 在构造请求前强制校验：`provider` 必须为 `ollama`；`prompt_profile_sha256` 必须等于实际 `build_prompt()` 的 SHA-256；运行时校验器（默认读取本机 Ollama `/api/tags`，也可注入）必须精确匹配 `provider/model_id/model_version/quant/model_artifact_sha256`；任一不符即 `proposer-runtime-binding-failed:<reason>` 且不发起请求。
+  - `routing_proposer.build_ollama_proposer_from_config` 为生产唯一入口，不接受 `ask` 或 `runtime_verifier` 注入（测试替身使用私有 `_build_ollama_proposer_from_config_with_hooks`）：强制 `provider=ollama`；`prompt_profile_sha256` 必须等于实际 `build_prompt()` 的 SHA-256；构造时以及**每次 `/api/chat` 推理前后**均用可信的 Ollama `/api/tags` 校验器精确匹配 `provider/model_id/model_version/quant/model_artifact_sha256`，并核对响应 `model` 字段；任一不符即 `proposer-runtime-binding-failed:<reason>`（含 `runtime_identity_changed`、`runtime_response_model_mismatch`），推理期绑定失败不会采纳 proposal，审计字段携带当次请求的 `runtime_evidence_digest`。`model_version` 绑定的是 Ollama `modified_at` 标签快照，并非不可变权重证明，故采用逐请求前后夹逼来收敛 TOCTOU 窗口。
   - `aep route --propose` 必须同时提供 `--admission-registry` 与 `--model-config`；`--propose-model` 只做一致性校验，不能覆盖配置。
 - CLI：
   ```bash
@@ -31,7 +31,7 @@
   - `init` 固定 `total_chunks=N`（1..10000），`mark_sent(k, chunk_sha256)` 仅接受 `1<=k<=N`；同块同摘要幂等，不同摘要拒绝 `conflicting_chunk_digest`。
   - `mark_acked(k, ack_text)` 要求块已 `SENT`，`ack_text` 去首尾空白后不超过 64 字符且必须与 `收到 k/N` 完全相等（否定/装饰文本如“未收到 1/2”一律 `invalid_ack`）；同 ACK 幂等，不同 ACK 拒绝 `conflicting_ack`。
   - `finalize_with_verdict(verdict_text, required_markers, min_chars=800)` 仅由宿主显式调用：要求全部块已发送（无 `PENDING`）、正文长度达标、`required_markers` 按顺序出现；通过后未 ACK 的 `SENT` 块标记 `SUPERSEDED_BY_FINAL` 并记录 `verdict_sha256`、`finalized_by=host-explicit-finalize`、`convergence_reason=host-accepted-complete-verdict`；相同裁决重复 finalize 幂等，不同裁决拒绝 `conflicting_final_verdict`。
-  - 状态文件修改必须带 `--expected-revision`（缺失为用法错误退出码 2），在专用 `<state>.lock` 上使用 OS 排他锁串行化“读→校验 revision→迁移→临时文件 + fsync→原子替换”全过程；POSIX 使用 `LOCK_NB` 非阻塞轮询、Windows 使用 `LK_NBLCK`，超时统一 `lock_timeout`；过期 revision 返回 `revision_conflict` 且不覆盖；状态文件缺失/损坏 fail-closed，绝不自动初始化覆盖。
+  - 状态文件修改必须带 `--expected-revision`（缺失为用法错误退出码 2），在专用 `<state>.lock` 上使用 OS 排他锁串行化“读→校验 revision→迁移→临时文件 + fsync→原子替换”全过程；POSIX 使用 `LOCK_NB` 非阻塞轮询、Windows 使用 `LK_NBLCK`，超时参数必须为有限非负数（拒绝 `inf`/`nan`/负数/非数值），超时统一 `lock_timeout`，仅锁竞争错误重试、其他 OS 错误立即 `lock_failed`；过期 revision 返回 `revision_conflict` 且不覆盖；状态文件缺失/损坏 fail-closed，绝不自动初始化覆盖。
 - CLI：
   ```bash
   aep coord-review-state init --state review_state.json --tag-prefix R19 --package-sha256 <64hex> --total-chunks 2
@@ -53,7 +53,7 @@
   - `strict`（头部/元数据 + `prev_verdict`）：显式 `--forbidden-term` + 自动他方 Lane 别名（`chatgpt` Lane 禁 `google/gemini/ai mode/ai模式/bard/deepmind/google ai`；`google` Lane 禁 `chatgpt/openai/gpt-4/gpt-5/gpt4/gpt5`）+ 他方会话指纹（如 `R19GG` 出现在 `chatgpt` Lane）+ 他方会话 URL。
   - `attribution`（`delta` + `artifact` 内容，避免误杀 “OpenAI-compatible API” 或 `openai.` 模块路径）：显式禁止词 + 他方归属短语正则（如 `chatgpt 认为`、`google 评审`、`gemini`、`google ai mode`）+ 他方会话指纹/URL。
   - 任一命中即退出码 1 并输出 `section/kind/term/offset`，不写输出文件、不静默删除或忽略；误报只能通过修订输入或显式调整参数解决。
-- 不可变发布：输出 `<name>.<pack_sha256>.txt`、`<name>.<pack_sha256>.manifest.json`，校验摘要后最后原子更新 `<name>.latest.json` 指针；发布全程由专用 `<name>.publish.lock` OS 排他锁串行化，Windows/POSIX 均有界超时（`publish_lock_timeout`）；指针携带 `revision`，数值 revision 更旧（`stale_publication`）或同 revision 不同摘要（`version_conflict`）拒绝覆盖，数值与非数值混用或非数值缺少合法 UTC `generated_at` 一律 `incomparable_revision` fail-closed；旧版本永不覆盖或删除；指针更新失败时旧指针保持有效，不误报成功。默认不写时间戳（仅显式 `--generated-at` 时写入，且必须为真实 UTC ISO-8601），相同输入/参数下 pack 与 manifest 字节级一致且仅含 LF。
+- 不可变发布：输出 `<name>.<pack_sha256>.txt`、`<name>.<pack_sha256>.manifest.json`，校验摘要后最后原子更新 `<name>.latest.json` 指针；发布全程由专用 `<name>.publish.lock` OS 排他锁串行化，Windows/POSIX 均为有限非负数有界超时（`publish_lock_timeout`），仅锁竞争错误重试、其他 OS 错误立即 `publish_lock_failed`；指针携带 `revision`，**先做排序校验再做相同摘要幂等判定**（相同 pack 摘要不构成绕过）：数值 revision 更旧（`stale_publication`）或同 revision 不同摘要（`version_conflict`）拒绝覆盖，数值与非数值混用或非数值缺少合法 UTC `generated_at` 一律 `incomparable_revision` fail-closed；仅 pack 与 manifest 摘要都与现指针一致才视为 `exists_identical` 且不改写指针；指针与 manifest 的 `revision`/`generated_at` 在发布入口校验，损坏指针 fail-closed；旧版本永不覆盖或删除，指针更新失败时旧指针保持有效，不误报成功。默认不写时间戳（仅显式 `--generated-at` 时写入，且必须为真实 UTC ISO-8601），相同输入/参数下 pack 与 manifest 字节级一致且仅含 LF。
 - CLI：
   ```bash
   aep coord-anchor-pack build --lane chatgpt --task-id T-1 --revision 1 \

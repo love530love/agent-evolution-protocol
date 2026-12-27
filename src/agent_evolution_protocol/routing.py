@@ -178,8 +178,18 @@ def _run_proposal_pipeline(intent: str, *, task: str = "", config: dict | None =
     try:
         suggested = propose(intent)
     except Exception as exc:  # a broken proposer must not take routing down with it
-        proposal["reason"] = f"proposer-failed:{exc.__class__.__name__}"
+        binding_reason = getattr(exc, "reason", None)
+        if type(exc).__name__ == "ProposerBindingError" and isinstance(binding_reason, str):
+            proposal["reason"] = f"proposer-runtime-binding-failed:{binding_reason}"
+        else:
+            proposal["reason"] = f"proposer-failed:{exc.__class__.__name__}"
+        runtime_digest = getattr(propose, "runtime_evidence_digest", None)
+        if isinstance(runtime_digest, str):
+            proposal["runtime_evidence_digest"] = runtime_digest
         return verdict
+    runtime_digest = getattr(propose, "runtime_evidence_digest", None)
+    if isinstance(runtime_digest, str):
+        proposal["runtime_evidence_digest"] = runtime_digest
     if isinstance(suggested, dict):
         proposal["source"] = suggested.get("source")
         suggested = suggested.get("scenario")

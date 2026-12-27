@@ -117,8 +117,24 @@ def _get_json(url: str, timeout: float) -> dict:
         return json.loads(response.read().decode("utf-8"))
 
 
+BOUND_RUNTIME_FIELDS = ("provider", "model_id", "model_version", "quant", "model_artifact_sha256")
+
+
+def _runtime_evidence_digest(evidence: dict) -> str:
+    return hashlib.sha256(
+        json.dumps({field: evidence[field] for field in BOUND_RUNTIME_FIELDS},
+                   sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
 def _default_ollama_runtime_verifier(endpoint: str, timeout: float):
-    """Verify runtime identity from Ollama's local /api/tags model inventory."""
+    """Verify runtime identity from Ollama's local /api/tags model inventory.
+
+    ``model_version`` is bound to the ``modified_at`` entry timestamp reported by
+    Ollama; it is a mutable tag snapshot, not an immutable weight proof.  Each
+    inference request is therefore bracketed by pre/post inventory checks plus
+    a response ``model`` check so a tag retargeted around the call fails closed.
+    """
 
     def verify(normalized_config: dict) -> dict:
         try:
@@ -150,27 +166,56 @@ def _default_ollama_runtime_verifier(endpoint: str, timeout: float):
     return verify
 
 
+def _verify_runtime_identity(normalized_config: dict, verifier) -> tuple[dict, str]:
+    """Return ``(evidence, digest)`` only when all bound fields match exactly."""
+    try:
+        evidence = verifier(dict(normalized_config))
+    except ProposerBindingError:
+        raise
+    except Exception as exc:
+        raise ProposerBindingError("runtime_verification_failed",
+                                   f"runtime verifier failed: {exc}") from exc
+    if not isinstance(evidence, dict):
+        raise ProposerBindingError("runtime_verification_failed",
+                                   "runtime verifier returned a non-object")
+    for field in BOUND_RUNTIME_FIELDS:
+        if evidence.get(field) != normalized_config.get(field):
+            raise ProposerBindingError("runtime_identity_mismatch",
+                                       f"runtime {field} does not match admitted config")
+    return {field: evidence[field] for field in BOUND_RUNTIME_FIELDS}, _runtime_evidence_digest(evidence)
+
+
 def build_ollama_proposer_from_config(normalized_config: dict, *, endpoint: str = "",
-                                      timeout: float = 10.0, ask=None, runtime_verifier=None):
-    """Build ``(propose, request_config)`` from an admitted, normalized config tuple.
+                                      timeout: float = 10.0):
+    """Production-only builder: verify config, then bracket every inference with runtime checks.
+
+    No ``ask`` or ``runtime_verifier`` injection is accepted here: a caller must
+    not be able to supply an always-matching identity proof on the production
+    path.  Test doubles use the private ``_build_ollama_proposer_from_config_with_hooks``
+    helper instead.
 
     Every model-behavior parameter in the HTTP request (``model``, ``think``,
     ``options.num_predict``, ``options.temperature``) comes from the same
-    normalized object that was checked against the admission registry; the
-    caller re-hashes ``request_config`` and refuses to call ``propose`` on any
-    mismatch.
+    normalized object checked against the admission registry; the host re-hashes
+    ``request_config`` and refuses to call ``propose`` on any mismatch.
 
-    Before any request is built this function also verifies the runtime binding
-    and fails closed (``ProposerBindingError``) when any field cannot be proven:
-
-    * ``provider`` must be ``"ollama"`` for this transport;
-    * ``prompt_profile_sha256`` must equal the SHA-256 of the actual
-      ``build_prompt()`` system message;
-    * a runtime verifier (default: Ollama ``/api/tags`` inventory) must report
-      exact matches for ``provider``, ``model_id``, ``model_version``,
-      ``quant`` and ``model_artifact_sha256``; the evidence digest is attached
-      to the returned proposer for audit.
+    Before building, and immediately before/after each ``/api/chat`` call, this
+    builder uses the trusted Ollama ``/api/tags`` inventory verifier to require
+    exact matches for ``provider``, ``model_id``, ``model_version``, ``quant`` and
+    ``model_artifact_sha256``; the response ``model`` field must also match.  Any
+    mismatch fails closed (``ProposerBindingError``) and the per-request evidence
+    digest is attached to the proposer for audit.
     """
+    endpoint = (endpoint or os.environ.get("AEP_OLLAMA_ENDPOINT", DEFAULT_ENDPOINT)).rstrip("/")
+    return _build_ollama_proposer_from_config_with_hooks(
+        normalized_config, endpoint=endpoint, timeout=timeout,
+        runtime_verifier=_default_ollama_runtime_verifier(endpoint, timeout))
+
+
+def _build_ollama_proposer_from_config_with_hooks(normalized_config: dict, *, endpoint: str = "",
+                                                  timeout: float = 10.0, ask=None,
+                                                  runtime_verifier=None):
+    """Private test hook: same checks as production, with injectable transport/verifier."""
     if normalized_config.get("provider") != "ollama":
         raise ProposerBindingError("provider_transport_mismatch",
                                    "ollama builder requires provider=ollama")
@@ -186,28 +231,12 @@ def build_ollama_proposer_from_config(normalized_config: dict, *, endpoint: str 
     request_config = dict(normalized_config)
     endpoint = (endpoint or os.environ.get("AEP_OLLAMA_ENDPOINT", DEFAULT_ENDPOINT)).rstrip("/")
     verifier = runtime_verifier or _default_ollama_runtime_verifier(endpoint, timeout)
-    try:
-        evidence = verifier(dict(normalized_config))
-    except ProposerBindingError:
-        raise
-    except Exception as exc:
-        raise ProposerBindingError("runtime_verification_failed",
-                                   f"runtime verifier failed: {exc}") from exc
-    if not isinstance(evidence, dict):
-        raise ProposerBindingError("runtime_verification_failed",
-                                   "runtime verifier returned a non-object")
-    bound_fields = ("provider", "model_id", "model_version", "quant", "model_artifact_sha256")
-    for field in bound_fields:
-        if evidence.get(field) != normalized_config.get(field):
-            raise ProposerBindingError("runtime_identity_mismatch",
-                                       f"runtime {field} does not match admitted config")
-    evidence_digest = hashlib.sha256(
-        json.dumps({field: evidence[field] for field in bound_fields},
-                   sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    ).hexdigest()
+    evidence, evidence_digest = _verify_runtime_identity(normalized_config, verifier)
     url = f"{endpoint}/api/chat"
+    propose = None
 
     def ask_ollama(intent: str) -> str:
+        pre_evidence, pre_digest = _verify_runtime_identity(normalized_config, verifier)
         body = _post_json(url, {
             "model": model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": intent}],
@@ -216,8 +245,25 @@ def build_ollama_proposer_from_config(normalized_config: dict, *, endpoint: str 
             "think": bool(enable_thinking),
             "options": {"temperature": temperature, "num_predict": max_tokens},
         }, timeout)
+        try:
+            post_evidence, post_digest = _verify_runtime_identity(normalized_config, verifier)
+        except ProposerBindingError as exc:
+            if exc.reason == "runtime_identity_mismatch":
+                raise ProposerBindingError("runtime_identity_changed",
+                                           "runtime model identity changed during inference") from exc
+            raise
+        if pre_evidence != post_evidence:
+            raise ProposerBindingError("runtime_identity_changed",
+                                       "runtime model identity changed during inference")
+        if not isinstance(body, dict) or body.get("model") != model:
+            raise ProposerBindingError("runtime_response_model_mismatch",
+                                       "inference response model does not match admitted model_id")
+        if propose is not None:
+            propose.runtime_evidence_digest = pre_digest
+            propose.last_runtime_evidence_digest = pre_digest
         return (body.get("message") or {}).get("content") or ""
 
+    production_transport = ask is None
     ask = ask or ask_ollama
 
     def propose(intent: str):
@@ -235,4 +281,6 @@ def build_ollama_proposer_from_config(normalized_config: dict, *, endpoint: str 
 
     propose.request_config = request_config
     propose.runtime_evidence_digest = evidence_digest
+    propose.last_runtime_evidence_digest = evidence_digest
+    propose.runtime_evidence_scope = "build_and_inference" if production_transport else "injected_transport"
     return propose, request_config

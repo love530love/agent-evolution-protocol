@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import contextlib
 from datetime import datetime
+import errno
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -493,12 +495,34 @@ def _write_pointer_atomic(path: Path, data: bytes) -> None:
         raise AnchorPackError("pointer_publish_failed", f"{path.name}: {exc}") from exc
 
 
+def _lock_contention(exc: OSError) -> bool:
+    """True only for OS errors that actually mean another holder owns the lock."""
+    if exc.errno in (errno.EACCES, errno.EAGAIN):
+        return True
+    if os.name == "nt" and getattr(exc, "winerror", None) in (33, 170):
+        # ERROR_LOCK_VIOLATION / ERROR_LOCKED from msvcrt.locking.
+        return True
+    return False
+
+
+def _bounded_lock_wait(timeout: float | None) -> float:
+    if timeout is None:
+        return PUBLISH_LOCK_TIMEOUT
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise AnchorPackError("invalid_arguments", "lock timeout must be a finite number >= 0")
+    try:
+        wait = float(timeout)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise AnchorPackError("invalid_arguments", "lock timeout must be a finite number >= 0") from exc
+    if not math.isfinite(wait) or wait < 0.0:
+        raise AnchorPackError("invalid_arguments", "lock timeout must be a finite number >= 0")
+    return wait
+
+
 @contextlib.contextmanager
 def _publish_lock(directory: Path, name: str, *, timeout: float | None = None):
     """Serialize publications per prefix with a stable OS lock file and bounded wait."""
-    wait = PUBLISH_LOCK_TIMEOUT if timeout is None else float(timeout)
-    if not (wait >= 0.0):
-        raise AnchorPackError("invalid_arguments", "lock timeout must be >= 0")
+    wait = _bounded_lock_wait(timeout)
     lock_path = directory / f"{name}.publish.lock"
     handle = open(lock_path, "a+b")
     try:
@@ -516,6 +540,9 @@ def _publish_lock(directory: Path, name: str, *, timeout: float | None = None):
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     break
                 except OSError as exc:
+                    if not _lock_contention(exc):
+                        raise AnchorPackError("publish_lock_failed",
+                                              f"anchor pack publish lock failed: {exc}") from exc
                     if time.monotonic() >= deadline:
                         raise AnchorPackError("publish_lock_timeout",
                                               "anchor pack publish lock timed out") from exc
@@ -527,7 +554,6 @@ def _publish_lock(directory: Path, name: str, *, timeout: float | None = None):
                     handle.seek(0)
                     msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
-            import errno
             import fcntl
 
             deadline = time.monotonic() + wait
@@ -536,7 +562,7 @@ def _publish_lock(directory: Path, name: str, *, timeout: float | None = None):
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except OSError as exc:
-                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    if not _lock_contention(exc):
                         raise AnchorPackError("publish_lock_failed",
                                               f"anchor pack publish lock failed: {exc}") from exc
                     if time.monotonic() >= deadline:
@@ -563,22 +589,35 @@ def _read_pointer(path: Path) -> dict[str, Any] | None:
         raise AnchorPackError("pointer_invalid", "existing pointer schema is invalid")
     if not isinstance(data.get("pack_sha256"), str) or not _HEX64.match(data["pack_sha256"]):
         raise AnchorPackError("pointer_invalid", "existing pointer pack_sha256 is invalid")
+    old_revision = data.get("revision")
+    if type(old_revision) is not str or not old_revision or "\n" in old_revision or "\r" in old_revision:
+        raise AnchorPackError("pointer_invalid", "existing pointer revision is invalid")
+    if "generated_at" in data and (type(data["generated_at"]) is not str
+                                   or _parse_utc(data["generated_at"]) is None):
+        raise AnchorPackError("pointer_invalid", "existing pointer generated_at is invalid")
     return data
 
 
 def _check_pointer_ordering(existing: dict[str, Any], new_revision: str,
-                            new_pack_sha: str, new_generated_at: str | None) -> None:
+                            new_pack_sha: str, new_generated_at: str | None,
+                            *, new_manifest_sha: str | None = None) -> str:
     """Refuse a stale or incomparable publication from overwriting a newer pointer.
+
+    Ordering is evaluated *before* any identical-digest shortcut, so a stale,
+    damaged or incomparable pointer can never be treated as an idempotent republish
+    even when the pack text is unchanged.
 
     * both revisions numeric strings: integer comparison;
     * one numeric and one non-numeric: fail closed ``incomparable_revision``;
     * both non-numeric: both sides need valid canonical UTC ``generated_at``
       timestamps; missing/invalid timestamps fail closed ``incomparable_revision``;
-    * equal ordering key with a different digest fails ``version_conflict``.
+    * equal ordering key: allowed only when both pack digest and manifest digest
+      match the pointer (true idempotency), otherwise ``version_conflict``;
+    * returns ``"equal"`` for an exact identical republish, ``"newer"`` otherwise.
     """
-    old_sha = existing.get("pack_sha256")
-    if old_sha == new_pack_sha:
-        return
+    identical = (existing.get("pack_sha256") == new_pack_sha
+                 and new_manifest_sha is not None
+                 and existing.get("manifest_sha256") == new_manifest_sha)
     old_revision = existing.get("revision")
     old_is_num = type(old_revision) is str and bool(_NUMERIC_REVISION.match(old_revision))
     new_is_num = type(new_revision) is str and bool(_NUMERIC_REVISION.match(new_revision))
@@ -590,10 +629,12 @@ def _check_pointer_ordering(existing: dict[str, Any], new_revision: str,
                 "stale_publication",
                 f"revision {new_revision} is older than current pointer revision {old_revision}")
         if new_value == old_value:
+            if identical:
+                return "equal"
             raise AnchorPackError(
                 "version_conflict",
-                f"revision {new_revision} already points to a different pack digest")
-        return
+                f"revision {new_revision} already points to a different publication")
+        return "newer"
     if old_is_num != new_is_num:
         raise AnchorPackError(
             "incomparable_revision",
@@ -609,9 +650,12 @@ def _check_pointer_ordering(existing: dict[str, Any], new_revision: str,
             "stale_publication",
             "generated_at is older than the current pointer")
     if new_dt == old_dt:
+        if identical:
+            return "equal"
         raise AnchorPackError(
             "version_conflict",
-            "generated_at equals the current pointer but the pack digest differs")
+            "generated_at equals the current pointer but the publication differs")
+    return "newer"
 
 
 def publish_anchor_pack(out_dir: str | os.PathLike[str], name: str, pack_text: str,
@@ -634,6 +678,13 @@ def publish_anchor_pack(out_dir: str | os.PathLike[str], name: str, pack_text: s
         raise AnchorPackError("manifest_mismatch", "manifest pack_sha256 does not match pack text")
     if manifest.get("pack_bytes") != len(pack_bytes):
         raise AnchorPackError("manifest_mismatch", "manifest pack_bytes does not match pack text")
+    new_revision = manifest.get("revision")
+    if type(new_revision) is not str or not new_revision or "\n" in new_revision or "\r" in new_revision:
+        raise AnchorPackError("manifest_mismatch", "manifest revision must be a non-empty single-line str")
+    new_generated_at = manifest.get("generated_at")
+    if "generated_at" in manifest and (type(new_generated_at) is not str
+                                       or _parse_utc(new_generated_at) is None):
+        raise AnchorPackError("manifest_mismatch", "manifest generated_at must be canonical UTC ISO-8601")
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
     manifest_sha = _sha256_bytes(manifest_bytes)
     pack_name = f"{name}.{pack_sha}.txt"
@@ -644,30 +695,28 @@ def publish_anchor_pack(out_dir: str | os.PathLike[str], name: str, pack_text: s
     pointer_path = directory / pointer_name
     with _publish_lock(directory, name, timeout=lock_timeout):
         existing_pointer = _read_pointer(pointer_path)
-        new_revision = manifest.get("revision")
-        new_generated_at = manifest.get("generated_at")
+        order = "newer"
         if existing_pointer is not None:
-            _check_pointer_ordering(existing_pointer, str(new_revision), pack_sha,
-                                    new_generated_at if type(new_generated_at) is str else None)
+            order = _check_pointer_ordering(existing_pointer, new_revision, pack_sha,
+                                            new_generated_at, new_manifest_sha=manifest_sha)
         pack_status = _write_immutable_version_file(pack_path, pack_bytes)
         manifest_status = _write_immutable_version_file(manifest_path, manifest_bytes)
         _verify_version_file(pack_path, pack_bytes)
         _verify_version_file(manifest_path, manifest_bytes)
-        pointer = {
-            "schema": POINTER_SCHEMA,
-            "pack_file": pack_name,
-            "manifest_file": manifest_name,
-            "pack_sha256": pack_sha,
-            "manifest_sha256": manifest_sha,
-            "revision": new_revision,
-        }
-        if "generated_at" in manifest:
-            pointer["generated_at"] = manifest["generated_at"]
-        pointer_bytes = (json.dumps(pointer, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
-        if existing_pointer is not None and existing_pointer.get("pack_sha256") == pack_sha \
-                and existing_pointer.get("manifest_sha256") == manifest_sha:
+        if order == "equal":
             pointer_status = "exists_identical"
         else:
+            pointer = {
+                "schema": POINTER_SCHEMA,
+                "pack_file": pack_name,
+                "manifest_file": manifest_name,
+                "pack_sha256": pack_sha,
+                "manifest_sha256": manifest_sha,
+                "revision": new_revision,
+            }
+            if "generated_at" in manifest:
+                pointer["generated_at"] = manifest["generated_at"]
+            pointer_bytes = (json.dumps(pointer, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
             pointer_status = "updated" if existing_pointer is not None else "created"
             _write_pointer_atomic(pointer_path, pointer_bytes)
     return {

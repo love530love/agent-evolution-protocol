@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -338,6 +340,30 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
         raise
 
 
+def _lock_contention(exc: OSError) -> bool:
+    """True only for OS errors that actually mean another holder owns the lock."""
+    if exc.errno in (errno.EACCES, errno.EAGAIN):
+        return True
+    if os.name == "nt" and getattr(exc, "winerror", None) in (33, 170):
+        # ERROR_LOCK_VIOLATION / ERROR_LOCKED from msvcrt.locking.
+        return True
+    return False
+
+
+def _bounded_lock_wait(timeout: float | None) -> float:
+    if timeout is None:
+        return DEFAULT_LOCK_TIMEOUT
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ReviewTransportError("invalid_arguments", "lock timeout must be a finite number >= 0")
+    try:
+        wait = float(timeout)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ReviewTransportError("invalid_arguments", "lock timeout must be a finite number >= 0") from exc
+    if not math.isfinite(wait) or wait < 0.0:
+        raise ReviewTransportError("invalid_arguments", "lock timeout must be a finite number >= 0")
+    return wait
+
+
 @contextlib.contextmanager
 def _state_lock(path: Path, *, timeout: float | None = None):
     """Exclusive OS lock on a dedicated, stable ``<state>.lock`` file.
@@ -345,11 +371,10 @@ def _state_lock(path: Path, *, timeout: float | None = None):
     Both Windows (``msvcrt.locking``) and POSIX (``fcntl.flock``) use bounded
     non-blocking polling against the same monotonic deadline; contention beyond
     ``timeout`` raises ``ReviewTransportError("lock_timeout")``.  Only lock
-    contention errors are retried; other OS errors fail immediately.
+    contention errors are retried; other OS errors fail immediately with
+    ``ReviewTransportError("lock_failed")``.
     """
-    wait = DEFAULT_LOCK_TIMEOUT if timeout is None else float(timeout)
-    if not (wait >= 0.0):
-        raise ReviewTransportError("invalid_arguments", "lock timeout must be >= 0")
+    wait = _bounded_lock_wait(timeout)
     lock_path = Path(str(path) + ".lock")
     parent = lock_path.parent if str(lock_path.parent) else Path(".")
     if not parent.exists():
@@ -370,6 +395,8 @@ def _state_lock(path: Path, *, timeout: float | None = None):
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     break
                 except OSError as exc:
+                    if not _lock_contention(exc):
+                        raise ReviewTransportError("lock_failed", f"state lock failed: {exc}") from exc
                     if time.monotonic() >= deadline:
                         raise ReviewTransportError("lock_timeout", "state lock acquisition timed out") from exc
                     time.sleep(0.01)
@@ -380,7 +407,6 @@ def _state_lock(path: Path, *, timeout: float | None = None):
                     handle.seek(0)
                     msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
-            import errno
             import fcntl
 
             deadline = time.monotonic() + wait
@@ -389,7 +415,7 @@ def _state_lock(path: Path, *, timeout: float | None = None):
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except OSError as exc:
-                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    if not _lock_contention(exc):
                         raise ReviewTransportError("lock_failed", f"state lock failed: {exc}") from exc
                     if time.monotonic() >= deadline:
                         raise ReviewTransportError("lock_timeout", "state lock acquisition timed out") from exc
