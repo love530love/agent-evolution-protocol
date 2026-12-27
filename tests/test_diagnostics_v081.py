@@ -201,16 +201,35 @@ class ReviewBundleTests(unittest.TestCase):
             review_bundle.build_review_bundle(ROOT, commit="45d275a", split_bytes=10)
 
     def test_exact_commit_bundle_deterministic_and_bounded(self):
-        commit = "45d275aab3b96c763fc50c60860c94026502e09f"
-        a = review_bundle.build_review_bundle(ROOT, commit=commit, split_bytes=2800)
-        b = review_bundle.build_review_bundle(ROOT, commit=commit, split_bytes=2800)
-        self.assertEqual(a["bundle_sha256"], b["bundle_sha256"])
-        self.assertEqual(a["commit"], commit)
-        self.assertEqual(a["total_chunks"], len(a["chunks"]))
-        self.assertTrue(all(len(c.encode("utf-8")) <= 2800 for c in a["chunks"]))
-        self.assertIn("收到 1/", a["chunks"][0])
-        self.assertIn("[AEP REVIEW RED LINES]", a["chunks"][0])
-        self.assertEqual(a["red_line_sha256"], doctor.RED_LINE_BASELINES)
+        # Self-contained two-commit repo: works on shallow CI checkouts too.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git(root, "init", "-q")
+            _git(root, "config", "user.email", "test@example.invalid")
+            _git(root, "config", "user.name", "test")
+            body = root / "notes.txt"
+            body.write_text("base\n", encoding="utf-8")
+            _git(root, "add", ".")
+            _git(root, "commit", "-q", "-m", "base")
+            for rel, expected in doctor.RED_LINE_BASELINES.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# placeholder\n", encoding="utf-8")
+            body.write_text("\n".join(f"line-{i:03d} review payload" for i in range(120)) + "\n", encoding="utf-8")
+            _git(root, "add", ".")
+            _git(root, "commit", "-q", "-m", "review target")
+            commit = _git(root, "rev-parse", "HEAD")
+            a = review_bundle.build_review_bundle(root, commit=commit, split_bytes=2800)
+            b = review_bundle.build_review_bundle(root, commit=commit, split_bytes=2800)
+            self.assertEqual(a["bundle_sha256"], b["bundle_sha256"])
+            self.assertEqual(a["commit"], commit)
+            self.assertGreater(a["total_chunks"], 1)
+            self.assertEqual(a["total_chunks"], len(a["chunks"]))
+            self.assertTrue(all(len(c.encode("utf-8")) <= 2800 for c in a["chunks"]))
+            self.assertIn("收到 1/", a["chunks"][0])
+            self.assertIn("[AEP REVIEW RED LINES]", a["chunks"][0])
+            self.assertEqual(set(a["red_line_sha256"]), set(doctor.RED_LINE_BASELINES))
+            self.assertTrue(all(len(v) == 64 for v in a["red_line_sha256"].values()))
 
     def test_footer_protocol(self):
         self.assertIn("收到 1/2", review_bundle.protocol_footer(1, 2))
