@@ -70,6 +70,8 @@ READ_ONLY_COMMANDS = frozenset({
     # TASK-004: reads recovery records and classifies timeouts; never writes
     # state, never terminates processes and never verifies artifacts
     "coord-timeout-recovery",
+    # v0.8.1: read-only diagnostics, evidence and review helpers
+    "review", "release",
 })
 
 #: Commands whose effect leaves this machine or destroys local state, so no

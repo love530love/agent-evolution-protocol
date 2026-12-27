@@ -5881,7 +5881,10 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_cmd.add_argument("--repo-root", type=Path, help="repository root for --governance (default: package install root)")
     doctor_cmd.add_argument("--workspace", type=Path, help="workspace root for --governance Anchor Pack pointer checks")
     doctor_cmd.set_defaults(func=coord_doctor)
-    review = commands.add_parser("review", help="read-only independent review helpers")
+    review = commands.add_parser(
+        "review", help="read-only independent review helpers",
+        description="Read-only helpers for exact-commit review bundles and offline verdict linting.",
+    )
     review_actions = review.add_subparsers(dest="review_action", required=True)
     bundle = review_actions.add_parser("bundle", description="Generate byte-bounded exact-commit review chunks with red-line hashes and 收到 k/N protocol headers.")
     bundle.add_argument("--commit", required=True, help="exact commit SHA to review")
@@ -5893,7 +5896,10 @@ def build_parser() -> argparse.ArgumentParser:
     lint.add_argument("verdict_file", type=Path)
     lint.add_argument("--commit", help="exact commit hash that must appear in the verdict")
     lint.set_defaults(func=run_verdict_lint)
-    release = commands.add_parser("release", help="read-only release preflight; never publishes")
+    release = commands.add_parser(
+        "release", help="read-only release preflight; never publishes",
+        description="Read-only release preflight; never pushes, tags, merges or publishes.",
+    )
     release_actions = release.add_subparsers(dest="release_action", required=True)
     release_check_cmd = release_actions.add_parser("check", description="Read-only red-line diff, SCHEMA and evidence coverage preflight; human authorization remains mandatory.")
     release_check_cmd.add_argument("--base", "--base-commit", dest="base_commit", required=True)

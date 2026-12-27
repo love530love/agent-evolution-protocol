@@ -2,7 +2,7 @@
   "by_risk": {
     "irreversible": 16,
     "mutating": 106,
-    "read-only": 31
+    "read-only": 33
   },
   "commands": [
     {
@@ -9219,6 +9219,35 @@
           "kind": "flag",
           "nargs": 0,
           "required": false
+        },
+        {
+          "default": false,
+          "dest": "governance",
+          "flags": [
+            "--governance"
+          ],
+          "help": "read-only governance diagnostics: red-line hashes, SCHEMA constant, canonical schemas, lock residue, Anchor Pack pointers and G3 states",
+          "kind": "flag",
+          "nargs": 0,
+          "required": false
+        },
+        {
+          "dest": "repo_root",
+          "flags": [
+            "--repo-root"
+          ],
+          "help": "repository root for --governance (default: package install root)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "workspace",
+          "flags": [
+            "--workspace"
+          ],
+          "help": "workspace root for --governance Anchor Pack pointer checks",
+          "kind": "option",
+          "required": false
         }
       ],
       "documented": true,
@@ -10022,6 +10051,27 @@
     {
       "arguments": [
         {
+          "choices": [
+            "check"
+          ],
+          "dest": "release_action",
+          "flags": [],
+          "kind": "positional",
+          "nargs": "A...",
+          "required": true
+        }
+      ],
+      "documented": true,
+      "name": "release",
+      "purpose": "Read-only release preflight; never pushes, tags, merges or publishes.",
+      "risk": "read-only",
+      "subcommands": [
+        "check"
+      ]
+    },
+    {
+      "arguments": [
+        {
           "dest": "round_id",
           "flags": [
             "--round-id"
@@ -10082,6 +10132,29 @@
       "documented": false,
       "name": "reveal",
       "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
+          "choices": [
+            "bundle",
+            "lint"
+          ],
+          "dest": "review_action",
+          "flags": [],
+          "kind": "positional",
+          "nargs": "A...",
+          "required": true
+        }
+      ],
+      "documented": true,
+      "name": "review",
+      "purpose": "Read-only helpers for exact-commit review bundles and offline verdict linting.",
+      "risk": "read-only",
+      "subcommands": [
+        "bundle",
+        "lint"
+      ]
     },
     {
       "arguments": [
@@ -10315,9 +10388,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 153,
-  "digest": "sha256:9f5411eb4f2f741267ff46bb511e68a4f078272675af56cea6886e14d3fb168d",
-  "documented": 117,
+  "count": 155,
+  "digest": "sha256:2b63292cfe2a26430ec442d467905648af13fe9ab202ca57ff4f2fbd80430b9e",
+  "documented": 119,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

@@ -1,6 +1,7 @@
 """v0.8.1 acceptance: read-only governance doctor, error catalog, evidence coverage, review bundle."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -65,10 +66,12 @@ class DoctorTests(unittest.TestCase):
         self.assertTrue(report["read_only"])
         self.assertEqual(report["mutations"], [])
         self.assertIn(report["status"], ("PASS", "WARN"))
-        self.assertEqual(report["evidence"]["commit"], "45d275aab3b96c763fc50c60860c94026502e09f")
+        self.assertEqual(report["evidence"]["commit"], _git(ROOT, "rev-parse", "HEAD"))
         self.assertEqual(report["evidence"]["red_line_sha256"], doctor.RED_LINE_BASELINES)
         self.assertEqual(len(report["evidence"]["canonical_schema_sha256"]), 7)
         self.assertEqual(report["summary"]["fail"], 0)
+        self.assertEqual(hashlib.sha256((ROOT / "src/agent_evolution_protocol/coordination/safety_gate.py").read_bytes()).hexdigest(),
+                         doctor.RED_LINE_BASELINES["src/agent_evolution_protocol/coordination/safety_gate.py"])
 
     def test_red_line_tamper_detected(self):
         with tempfile.TemporaryDirectory() as tmp:

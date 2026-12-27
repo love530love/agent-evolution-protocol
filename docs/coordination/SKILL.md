@@ -9,10 +9,10 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**153**
-- 风险分布：read-only 31、mutating 106、irreversible 16
-- 用途已记录：**117** / 153（未记录 36，只允许减少）
-- 清单摘要：`sha256:9f5411eb4f2f741267ff46bb511e68a4f078272675af56cea6886e14d3fb168d`
+- 命令总数：**155**
+- 风险分布：read-only 33、mutating 106、irreversible 16
+- 用途已记录：**119** / 155（未记录 36，只允许减少）
+- 清单摘要：`sha256:2b63292cfe2a26430ec442d467905648af13fe9ab202ca57ff4f2fbd80430b9e`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -38,8 +38,10 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `join` | mutating | `--agent` | Join the workspace collaboration as one agent: prints the continuation plan, unread mail digest, claim guidance and join verdict (JSON or --markdown). |
 | `portable-demo` | mutating | `--output` | Run an isolated two-agent simulation. |
 | `record-result` | mutating | `--round-id --result` | *未记录* |
+| `release` | read-only | `RELEASE_ACTION` | Read-only release preflight; never pushes, tags, merges or publishes. |
 | `resume` | mutating | `--round-id --actor --reason` | *未记录* |
 | `reveal` | read-only | `--round-id --card` | *未记录* |
+| `review` | read-only | `REVIEW_ACTION` | Read-only helpers for exact-commit review bundles and offline verdict linting. |
 | `route` | mutating | `--agent --intent` | Route one human intent for an agent to the next bounded action (JSON or --markdown); read-only, never widens a verdict via --propose. |
 | `runtime-status` | read-only | `—` | Print tasks, attempts, evidence, quota and diagnostics from <workspace>/runtime/events. |
 | `status` | read-only | `--round-id` | Read-only round status: committed and missing cells, revealed cells, hold state and ledger validity for one --round-id. |
