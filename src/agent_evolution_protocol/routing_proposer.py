@@ -238,9 +238,12 @@ def _build_ollama_proposer_from_config_with_hooks(normalized_config: dict, *, en
     propose = None
 
     def ask_ollama(intent: str) -> str:
-        # Never let a build-time digest stand in for this request's evidence.
+        # Never let a build-time or previous-request digest stand in for this request's evidence.
+        # `request_precheck_pending` is an internal transient state and never emitted in final audit.
         if propose is not None:
             propose.runtime_evidence_digest = None
+            propose.request_runtime_evidence_digest = None
+            propose.request_post_runtime_evidence_digest = None
             propose.runtime_evidence_status = "request_precheck_pending"
         try:
             pre_evidence, pre_digest = _verify_runtime_identity(normalized_config, verifier)
@@ -269,23 +272,29 @@ def _build_ollama_proposer_from_config_with_hooks(normalized_config: dict, *, en
         try:
             post_evidence, post_digest = _verify_runtime_identity(normalized_config, verifier)
         except ProposerBindingError as exc:
+            observed = getattr(exc, "observed_evidence_digest", None)
             if propose is not None:
                 propose.runtime_evidence_digest = None
                 propose.runtime_evidence_status = ("request_identity_changed"
                                                    if exc.reason == "runtime_identity_mismatch"
                                                    else "request_postcheck_failed")
+                if observed is not None:
+                    propose.request_post_runtime_evidence_digest = observed
             if exc.reason == "runtime_identity_mismatch":
                 changed = ProposerBindingError("runtime_identity_changed",
                                                "runtime model identity changed during inference")
-                changed.observed_evidence_digest = getattr(exc, "observed_evidence_digest", None)
+                changed.observed_evidence_digest = observed
                 raise changed from exc
             raise
         if pre_evidence != post_evidence:
             if propose is not None:
                 propose.runtime_evidence_digest = None
                 propose.runtime_evidence_status = "request_identity_changed"
-            raise ProposerBindingError("runtime_identity_changed",
-                                       "runtime model identity changed during inference")
+                propose.request_post_runtime_evidence_digest = post_digest
+            changed = ProposerBindingError("runtime_identity_changed",
+                                           "runtime model identity changed during inference")
+            changed.observed_evidence_digest = post_digest
+            raise changed
         if not isinstance(body, dict) or body.get("model") != model:
             if propose is not None:
                 propose.runtime_evidence_digest = None

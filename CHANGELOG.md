@@ -34,8 +34,11 @@ and never grants execution permission.
   (including inference-time `runtime_identity_changed` and
   `runtime_response_model_mismatch`). Audit fields distinguish
   `build_runtime_evidence_digest`, `request_runtime_evidence_digest`,
-  `runtime_evidence_status` and `observed_runtime_evidence_digest`; failed
-  inference paths never reuse the build-time digest as a per-request digest.
+  `request_post_runtime_evidence_digest`, `runtime_evidence_status` and
+  `observed_runtime_evidence_digest`; failed inference paths never reuse the
+  build-time digest as a per-request digest, while actually observed pre/post
+  evidence still reaches the final audit record. `request_precheck_pending` is
+  an internal transient state never emitted in the audit.
   Test doubles use the private
   `_build_ollama_proposer_from_config_with_hooks`. `resolve_registry_path` documents that
   only the default fallback is CWD-independent. `aep route --propose` now requires

@@ -154,8 +154,14 @@ def _attach_runtime_audit(proposal: dict, propose, exc: Exception | None = None)
     build_digest = getattr(propose, "build_runtime_evidence_digest", None)
     if isinstance(build_digest, str):
         proposal["build_runtime_evidence_digest"] = build_digest
+    pre_digest = getattr(propose, "request_runtime_evidence_digest", None)
+    if isinstance(pre_digest, str):
+        proposal["request_runtime_evidence_digest"] = pre_digest
+    post_digest = getattr(propose, "request_post_runtime_evidence_digest", None)
+    if isinstance(post_digest, str):
+        proposal["request_post_runtime_evidence_digest"] = post_digest
     status = getattr(propose, "runtime_evidence_status", None)
-    if isinstance(status, str):
+    if isinstance(status, str) and status != "request_precheck_pending":
         proposal["runtime_evidence_status"] = status
     if exc is not None:
         observed = getattr(exc, "observed_evidence_digest", None)
