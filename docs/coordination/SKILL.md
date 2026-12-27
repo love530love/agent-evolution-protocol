@@ -9,10 +9,10 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**150**
-- 风险分布：read-only 31、mutating 103、irreversible 16
-- 用途已记录：**114** / 150（未记录 36，只允许减少）
-- 清单摘要：`sha256:8e6397a9c68e4398d07fe876569440a59269fa9e97e86ac97f3095684837f963`
+- 命令总数：**153**
+- 风险分布：read-only 31、mutating 106、irreversible 16
+- 用途已记录：**117** / 153（未记录 36，只允许减少）
+- 清单摘要：`sha256:9f5411eb4f2f741267ff46bb511e68a4f078272675af56cea6886e14d3fb168d`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -60,6 +60,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-agent-mcp` | mutating | `ACTION` | Manage per-Agent MCP bundles without claiming delivery or ACK. |
 | `coord-agent-processes` | mutating | `—` | Read-only agent process graph; no verdict carries a kill verb. |
 | `coord-agentd` | mutating | `—` | Resident loopback service: readiness, dispatch queue and order state. |
+| `coord-anchor-pack` | mutating | `ACTION --lane --task-id --revision --prev-verdict --prev-verdict-source-lane --delta --out-dir` | Build and publish an immutable content-addressed Anchor Pack with lexical cross-lane scan (offline). |
 | `coord-approvals` | mutating | `ACTION` | Manage approval requests written when a managed policy_executor step stopped at NEEDS_CONFIRMATION: list pending requests, approve (unblocks the task and announces it on the shared feed) or reject (keeps it blocked). |
 | `coord-archive-stale` | irreversible | `—` | *未记录* |
 | `coord-argus` | mutating | `ACTION` | Read-only Argus MCP bridge: health probe, system overview, one process. |
@@ -126,6 +127,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-mcp-lifecycle` | mutating | `ACTION` | Inspect/prune AEP's own MCP lifecycle records, never generic processes. |
 | `coord-mechanism-audit` | read-only | `--metrics-file` | Audit recorded mechanism metrics from a JSON/JSONL file and report read-only findings. |
 | `coord-migrate` | mutating | `—` | Discover every agent that left a trace in the coordination zone (sessions, mailboxes, task states, claims, presence, journal, rooms), report each agent's unread mail/feed and ready commands, and with --apply write shared/enrollment. |
+| `coord-model-admission` | mutating | `ACTION` | Validate an exact-tuple model admission registry or check one config tuple (fail-closed, offline). |
 | `coord-nightly-loop` | mutating | `ACTION` | Advance the bounded unattended relay loop by one safe step. |
 | `coord-onboarding` | mutating | `--agent` | Print the onboarding packet for an agent: session state, unread digest and situation commands. |
 | `coord-orca` | mutating | `ACTION` | *未记录* |
@@ -141,6 +143,7 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-relay-drill` | mutating | `—` | One-shot relay drill: plan or execute in-turn multi-agent dispatch. |
 | `coord-release` | mutating | `--agent --task` | Release claims/<TASK>/owner. |
 | `coord-result-check` | read-only | `—` | Verify that declared deliverables exist and match their declared identity. |
+| `coord-review-state` | mutating | `ACTION` | Deterministic chunked-review transport state machine with serialized CAS state file. |
 | `coord-route` | read-only | `--observation --window` | Replay a routing decision from recorded receipts, offline. |
 | `coord-runtime` | read-only | `—` | Read-only proof of interpreter self-sufficiency; never installs or writes. |
 | `coord-safety-gate` | read-only | `—` | Decide allow, confirm or deny for one proposed desktop input before it happens: dangerous shell text and Windows destructive/encoded commands are denied, confirmation floors (terminal input, sensitive fields, secret text, high-risk verbs, close/delete shortcuts, multiline typing) always ask, and turbo never waives a floor. |

@@ -1,7 +1,7 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 103,
+    "mutating": 106,
     "read-only": 31
   },
   "commands": [
@@ -639,6 +639,141 @@
       "documented": true,
       "name": "coord-agentd",
       "purpose": "Resident loopback service: readiness, dispatch queue and order state.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "choices": [
+            "build"
+          ],
+          "dest": "action",
+          "flags": [],
+          "kind": "positional",
+          "required": true
+        },
+        {
+          "dest": "lane",
+          "flags": [
+            "--lane"
+          ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "task_id",
+          "flags": [
+            "--task-id"
+          ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "revision",
+          "flags": [
+            "--revision"
+          ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "prev_verdict",
+          "flags": [
+            "--prev-verdict"
+          ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "prev_verdict_source_lane",
+          "flags": [
+            "--prev-verdict-source-lane"
+          ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "delta",
+          "flags": [
+            "--delta"
+          ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "default": "shared",
+          "dest": "delta_source_lane",
+          "flags": [
+            "--delta-source-lane"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": [],
+          "dest": "artifact",
+          "flags": [
+            "--artifact"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": [],
+          "dest": "forbidden_term",
+          "flags": [
+            "--forbidden-term"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 12000,
+          "dest": "max_bytes",
+          "flags": [
+            "--max-bytes"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": 2097152,
+          "dest": "max_input_bytes",
+          "flags": [
+            "--max-input-bytes"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "out_dir",
+          "flags": [
+            "--out-dir"
+          ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "default": "anchor_pack",
+          "dest": "name",
+          "flags": [
+            "--name"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "generated_at",
+          "flags": [
+            "--generated-at"
+          ],
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-anchor-pack",
+      "purpose": "Build and publish an immutable content-addressed Anchor Pack with lexical cross-lane scan (offline).",
       "risk": "mutating"
     },
     {
@@ -5855,6 +5990,42 @@
       "arguments": [
         {
           "choices": [
+            "check",
+            "validate"
+          ],
+          "dest": "action",
+          "flags": [],
+          "kind": "positional",
+          "required": true
+        },
+        {
+          "dest": "registry",
+          "flags": [
+            "--registry"
+          ],
+          "help": "registry JSON path (default: AEP_MODEL_ADMISSION_REGISTRY or repo config/model_admission.json)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "config",
+          "flags": [
+            "--config"
+          ],
+          "help": "config JSON file path or inline JSON object (for check)",
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-model-admission",
+      "purpose": "Validate an exact-tuple model admission registry or check one config tuple (fail-closed, offline).",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "choices": [
             "report",
             "run",
             "status",
@@ -6580,6 +6751,33 @@
       "name": "coord-result-check",
       "purpose": "Verify that declared deliverables exist and match their declared identity.",
       "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
+          "choices": [
+            "ack",
+            "finalize",
+            "init",
+            "sent"
+          ],
+          "dest": "action",
+          "flags": [],
+          "kind": "positional",
+          "nargs": "A...",
+          "required": true
+        }
+      ],
+      "documented": true,
+      "name": "coord-review-state",
+      "purpose": "Deterministic chunked-review transport state machine with serialized CAS state file.",
+      "risk": "mutating",
+      "subcommands": [
+        "ack",
+        "finalize",
+        "init",
+        "sent"
+      ]
     },
     {
       "arguments": [
@@ -9954,6 +10152,25 @@
           "flags": [
             "--propose-model"
           ],
+          "help": "consistency check only: must equal model-config model_id",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "admission_registry",
+          "flags": [
+            "--admission-registry"
+          ],
+          "help": "exact-tuple model admission registry JSON; required with --propose",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "model_config",
+          "flags": [
+            "--model-config"
+          ],
+          "help": "model config tuple JSON file; required with --propose",
           "kind": "option",
           "required": false
         }
@@ -10098,9 +10315,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 150,
-  "digest": "sha256:8e6397a9c68e4398d07fe876569440a59269fa9e97e86ac97f3095684837f963",
-  "documented": 114,
+  "count": 153,
+  "digest": "sha256:9f5411eb4f2f741267ff46bb511e68a4f078272675af56cea6886e14d3fb168d",
+  "documented": 117,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {
