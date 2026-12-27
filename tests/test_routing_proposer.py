@@ -5,7 +5,7 @@ import json
 import unittest
 from pathlib import Path
 
-from agent_evolution_protocol.routing import classify_intent_with_proposal
+from agent_evolution_protocol.routing import _classify_intent_with_unadmitted_proposal as classify_intent_with_proposal
 from agent_evolution_protocol.routing_proposer import SCENARIOS, build_prompt, ollama_proposer
 
 ROUTING_SOURCE = Path(__file__).resolve().parents[1] / "src" / "agent_evolution_protocol" / "routing.py"
@@ -51,7 +51,7 @@ class ParsingTests(unittest.TestCase):
         def dead(_text):
             raise OSError("connection refused")
 
-        result = classify_intent_with_proposal("shipping improvement", propose=ollama_proposer(ask=dead), legacy_unadmitted=True)
+        result = classify_intent_with_proposal("shipping improvement", propose=ollama_proposer(ask=dead))
         self.assertEqual("project-orientation", result["scenario"])
         self.assertTrue(result["requires_clarification"])
         self.assertEqual("proposer-failed:OSError", result["proposal"]["reason"])

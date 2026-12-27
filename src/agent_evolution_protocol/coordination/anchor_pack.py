@@ -16,6 +16,7 @@ so stat/read TOCTOU cannot exceed the cap.
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -36,6 +37,7 @@ DEFAULT_MAX_INPUT_BYTES = 2 * 1024 * 1024
 MANIFEST_MAX_BYTES = 64 * 1024
 PUBLISH_LOCK_TIMEOUT = 30.0
 _NUMERIC_REVISION = re.compile(r"^\d+$")
+_UTC_ISO = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 LANE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -82,6 +84,15 @@ def _sha256_text(text: str) -> str:
     return _sha256_bytes(text.encode("utf-8"))
 
 
+def _parse_utc(value: Any):
+    if type(value) is not str or not _UTC_ISO.match(value):
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+
+
 def _validate_lane(lane: Any) -> str:
     if type(lane) is not str or not LANE_RE.match(lane):
         raise AnchorPackError("invalid_lane", "lane must match [a-z][a-z0-9_-]{0,31}")
@@ -125,27 +136,42 @@ def prepare_input(path: str | os.PathLike[str], *, kind: str, label: str,
     except UnicodeDecodeError as exc:
         raise AnchorPackError("invalid_utf8", f"{kind} {label}: {exc}") from exc
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    encoded = text.encode("utf-8")
     return {
         "kind": kind,
         "label": label,
         "source_lane": source_lane,
+        "origin": "file",
         "text": text,
-        "bytes": len(data),
-        "sha256": _sha256_bytes(data),
+        "bytes": len(encoded),
+        "sha256": _sha256_bytes(encoded),
+        "source_bytes": len(data),
+        "source_sha256": _sha256_bytes(data),
     }
 
 
 def material_from_text(kind: str, label: str, source_lane: str, text: str) -> dict[str, Any]:
-    """Build a material object from in-memory text (for tests and embedding callers)."""
-    raw = text.encode("utf-8")
+    """Build a memory material whose canonical bytes/hash are over normalized text.
+
+    ``bytes``/``sha256`` always describe the normalized LF text that is scanned
+    and packed; ``source_bytes``/``source_sha256`` describe the original raw
+    input (identical to text bytes/hash for in-memory materials, and the raw
+    file bytes for ``prepare_input``).  ``_validate_materials`` re-derives the
+    text identity from ``text`` so a caller cannot forge ``bytes``/``sha256``.
+    """
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    encoded = normalized.encode("utf-8")
+    digest = _sha256_bytes(encoded)
     return {
         "kind": kind,
         "label": label,
         "source_lane": source_lane,
+        "origin": "memory",
         "text": normalized,
-        "bytes": len(raw),
-        "sha256": _sha256_bytes(raw),
+        "bytes": len(encoded),
+        "sha256": digest,
+        "source_bytes": len(encoded),
+        "source_sha256": digest,
     }
 
 
@@ -206,7 +232,8 @@ def _validate_materials(lane: str, materials: list[dict[str, Any]]) -> tuple[dic
     for item in materials:
         if not isinstance(item, dict):
             raise AnchorPackError("invalid_arguments", "material must be an object")
-        for field in ("kind", "label", "source_lane", "text", "bytes", "sha256"):
+        for field in ("kind", "label", "source_lane", "origin", "text", "bytes", "sha256",
+                      "source_bytes", "source_sha256"):
             if field not in item:
                 raise AnchorPackError("invalid_arguments", f"material missing {field}")
         kind = item["kind"]
@@ -219,8 +246,23 @@ def _validate_materials(lane: str, materials: list[dict[str, Any]]) -> tuple[dic
             raise AnchorPackError("invalid_source_lane", f"invalid source lane: {source_lane!r}")
         if type(item["text"]) is not str:
             raise AnchorPackError("invalid_arguments", "material text must be a string")
-        if type(item["bytes"]) is not int or item["bytes"] < 0 or not _HEX64.match(str(item["sha256"])):
-            raise AnchorPackError("invalid_arguments", "material bytes/sha256 invalid")
+        encoded = item["text"].encode("utf-8")
+        expected_bytes = len(encoded)
+        expected_sha = _sha256_bytes(encoded)
+        if (type(item["bytes"]) is not int or item["bytes"] != expected_bytes
+                or type(item["sha256"]) is not str or item["sha256"] != expected_sha):
+            raise AnchorPackError("material_integrity_mismatch",
+                                  f"material {label} bytes/sha256 do not match text")
+        origin = item["origin"]
+        if origin not in ("file", "memory"):
+            raise AnchorPackError("invalid_arguments", "material origin must be file or memory")
+        if type(item["source_bytes"]) is not int or item["source_bytes"] < 0 \
+                or type(item["source_sha256"]) is not str or not _HEX64.match(item["source_sha256"]):
+            raise AnchorPackError("invalid_arguments", "material source bytes/sha256 invalid")
+        if origin == "memory" and (item["source_bytes"] != expected_bytes
+                                   or item["source_sha256"] != expected_sha):
+            raise AnchorPackError("material_integrity_mismatch",
+                                  f"memory material {label} source identity mismatch")
         if kind == "prev_verdict":
             if prev is not None:
                 raise AnchorPackError("invalid_arguments", "exactly one prev_verdict is required")
@@ -262,6 +304,9 @@ def build_pack_from_materials(*, lane: str, task_id: str, revision: str,
                               f"max_bytes must be within {MIN_MAX_BYTES}..{MAX_MAX_BYTES}")
     if generated_at is not None:
         _validate_text_field(generated_at, "generated_at")
+        if _parse_utc(generated_at) is None:
+            raise AnchorPackError("invalid_arguments",
+                                  "generated_at must be a real UTC ISO-8601 timestamp YYYY-MM-DDTHH:MM:SSZ")
     if not isinstance(forbidden_terms, (list, tuple)):
         raise AnchorPackError("invalid_arguments", "forbidden_terms must be a list")
     explicit_terms: list[str] = []
@@ -293,7 +338,8 @@ def build_pack_from_materials(*, lane: str, task_id: str, revision: str,
     for item in ordered:
         header_lines.append(
             f"- kind={item['kind']} label={item['label']} source_lane={item['source_lane']} "
-            f"bytes={item['bytes']} sha256={item['sha256']}"
+            f"origin={item['origin']} bytes={item['bytes']} sha256={item['sha256']} "
+            f"source_sha256={item['source_sha256']}"
         )
     header_text = "\n".join(header_lines) + "\n"
 
@@ -346,8 +392,11 @@ def build_pack_from_materials(*, lane: str, task_id: str, revision: str,
             "kind": item["kind"],
             "label": item["label"],
             "source_lane": item["source_lane"],
+            "origin": item["origin"],
             "bytes": item["bytes"],
             "sha256": item["sha256"],
+            "source_bytes": item["source_bytes"],
+            "source_sha256": item["source_sha256"],
             "scan_profile": profile,
             "scanned_bytes": len(item["text"].encode("utf-8")),
             "scan_passed": True,
@@ -445,8 +494,11 @@ def _write_pointer_atomic(path: Path, data: bytes) -> None:
 
 
 @contextlib.contextmanager
-def _publish_lock(directory: Path, name: str, *, timeout: float = PUBLISH_LOCK_TIMEOUT):
-    """Serialize publications per prefix with a stable OS lock file."""
+def _publish_lock(directory: Path, name: str, *, timeout: float | None = None):
+    """Serialize publications per prefix with a stable OS lock file and bounded wait."""
+    wait = PUBLISH_LOCK_TIMEOUT if timeout is None else float(timeout)
+    if not (wait >= 0.0):
+        raise AnchorPackError("invalid_arguments", "lock timeout must be >= 0")
     lock_path = directory / f"{name}.publish.lock"
     handle = open(lock_path, "a+b")
     try:
@@ -458,15 +510,15 @@ def _publish_lock(directory: Path, name: str, *, timeout: float = PUBLISH_LOCK_T
                 handle.write(b"\0")
                 handle.flush()
             handle.seek(0)
-            deadline = time.monotonic() + timeout
+            deadline = time.monotonic() + wait
             while True:
                 try:
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     break
-                except OSError:
+                except OSError as exc:
                     if time.monotonic() >= deadline:
                         raise AnchorPackError("publish_lock_timeout",
-                                              "anchor pack publish lock timed out")
+                                              "anchor pack publish lock timed out") from exc
                     time.sleep(0.01)
             try:
                 yield
@@ -475,9 +527,22 @@ def _publish_lock(directory: Path, name: str, *, timeout: float = PUBLISH_LOCK_T
                     handle.seek(0)
                     msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
+            import errno
             import fcntl
 
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise AnchorPackError("publish_lock_failed",
+                                              f"anchor pack publish lock failed: {exc}") from exc
+                    if time.monotonic() >= deadline:
+                        raise AnchorPackError("publish_lock_timeout",
+                                              "anchor pack publish lock timed out") from exc
+                    time.sleep(0.01)
             try:
                 yield
             finally:
@@ -503,13 +568,21 @@ def _read_pointer(path: Path) -> dict[str, Any] | None:
 
 def _check_pointer_ordering(existing: dict[str, Any], new_revision: str,
                             new_pack_sha: str, new_generated_at: str | None) -> None:
-    """Refuse a stale concurrent publication from overwriting a newer pointer."""
+    """Refuse a stale or incomparable publication from overwriting a newer pointer.
+
+    * both revisions numeric strings: integer comparison;
+    * one numeric and one non-numeric: fail closed ``incomparable_revision``;
+    * both non-numeric: both sides need valid canonical UTC ``generated_at``
+      timestamps; missing/invalid timestamps fail closed ``incomparable_revision``;
+    * equal ordering key with a different digest fails ``version_conflict``.
+    """
     old_sha = existing.get("pack_sha256")
     if old_sha == new_pack_sha:
         return
     old_revision = existing.get("revision")
-    if (type(old_revision) is str and _NUMERIC_REVISION.match(old_revision)
-            and _NUMERIC_REVISION.match(str(new_revision))):
+    old_is_num = type(old_revision) is str and bool(_NUMERIC_REVISION.match(old_revision))
+    new_is_num = type(new_revision) is str and bool(_NUMERIC_REVISION.match(new_revision))
+    if old_is_num and new_is_num:
         old_value = int(old_revision)
         new_value = int(new_revision)
         if new_value < old_value:
@@ -521,23 +594,36 @@ def _check_pointer_ordering(existing: dict[str, Any], new_revision: str,
                 "version_conflict",
                 f"revision {new_revision} already points to a different pack digest")
         return
-    old_generated = existing.get("generated_at")
-    if (type(old_generated) is str and type(new_generated_at) is str
-            and new_generated_at < old_generated):
+    if old_is_num != new_is_num:
+        raise AnchorPackError(
+            "incomparable_revision",
+            "cannot order a numeric revision against a non-numeric revision")
+    old_dt = _parse_utc(existing.get("generated_at"))
+    new_dt = _parse_utc(new_generated_at)
+    if old_dt is None or new_dt is None:
+        raise AnchorPackError(
+            "incomparable_revision",
+            "non-numeric revisions require valid canonical UTC generated_at on both sides")
+    if new_dt < old_dt:
         raise AnchorPackError(
             "stale_publication",
             "generated_at is older than the current pointer")
+    if new_dt == old_dt:
+        raise AnchorPackError(
+            "version_conflict",
+            "generated_at equals the current pointer but the pack digest differs")
 
 
 def publish_anchor_pack(out_dir: str | os.PathLike[str], name: str, pack_text: str,
-                        manifest: dict[str, Any]) -> dict[str, Any]:
+                        manifest: dict[str, Any],
+                        *, lock_timeout: float | None = None) -> dict[str, Any]:
     """Publish immutable version files, verify them, then atomically swap the pointer.
 
-    Publications per ``name`` are serialized with a stable OS lock file.  The
-    pointer is the single commit point and carries the manifest revision; a
-    numerically older revision (or same revision with a different digest) is
-    refused with ``stale_publication`` / ``version_conflict`` so an old build
-    cannot overwrite a newer one.
+    Publications per ``name`` are serialized with a stable OS lock file and
+    bounded wait.  The pointer is the single commit point and carries the
+    manifest revision; older or incomparable revisions are refused with
+    ``stale_publication`` / ``incomparable_revision`` / ``version_conflict`` so
+    an old build cannot overwrite a newer one.
     """
     _validate_label(name)
     directory = Path(out_dir)
@@ -556,7 +642,7 @@ def publish_anchor_pack(out_dir: str | os.PathLike[str], name: str, pack_text: s
     pack_path = directory / pack_name
     manifest_path = directory / manifest_name
     pointer_path = directory / pointer_name
-    with _publish_lock(directory, name):
+    with _publish_lock(directory, name, timeout=lock_timeout):
         existing_pointer = _read_pointer(pointer_path)
         new_revision = manifest.get("revision")
         new_generated_at = manifest.get("generated_at")

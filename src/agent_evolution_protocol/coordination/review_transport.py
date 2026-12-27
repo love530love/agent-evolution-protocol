@@ -229,15 +229,15 @@ def mark_acked(state: dict[str, Any], index: int, ack_text: str) -> dict[str, An
     if type(ack_text) is not str:
         return _result(False, "invalid_ack", state)
     cleaned = ack_text.strip()
-    if len(cleaned) > MAX_ACK_CHARS:
-        return _result(False, "ack_too_long", state)
-    marker = f"收到 {index}/{state['total_chunks']}"
-    if marker not in cleaned:
-        return _result(False, "invalid_ack", state)
     if chunk["state"] == "ACKED":
         if chunk["ack_text"] == cleaned:
             return _result(True, "already_acked", state)
         return _result(False, "conflicting_ack", state)
+    if len(cleaned) > MAX_ACK_CHARS:
+        return _result(False, "ack_too_long", state)
+    marker = f"收到 {index}/{state['total_chunks']}"
+    if cleaned != marker:
+        return _result(False, "invalid_ack", state)
     new_state = copy.deepcopy(state)
     target = new_state["chunks"][index - 1]
     target["state"] = "ACKED"
@@ -339,8 +339,17 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
 
 
 @contextlib.contextmanager
-def _state_lock(path: Path, *, timeout: float = DEFAULT_LOCK_TIMEOUT):
-    """Exclusive OS lock on a dedicated, stable ``<state>.lock`` file."""
+def _state_lock(path: Path, *, timeout: float | None = None):
+    """Exclusive OS lock on a dedicated, stable ``<state>.lock`` file.
+
+    Both Windows (``msvcrt.locking``) and POSIX (``fcntl.flock``) use bounded
+    non-blocking polling against the same monotonic deadline; contention beyond
+    ``timeout`` raises ``ReviewTransportError("lock_timeout")``.  Only lock
+    contention errors are retried; other OS errors fail immediately.
+    """
+    wait = DEFAULT_LOCK_TIMEOUT if timeout is None else float(timeout)
+    if not (wait >= 0.0):
+        raise ReviewTransportError("invalid_arguments", "lock timeout must be >= 0")
     lock_path = Path(str(path) + ".lock")
     parent = lock_path.parent if str(lock_path.parent) else Path(".")
     if not parent.exists():
@@ -355,14 +364,14 @@ def _state_lock(path: Path, *, timeout: float = DEFAULT_LOCK_TIMEOUT):
                 handle.write(b"\0")
                 handle.flush()
             handle.seek(0)
-            deadline = time.monotonic() + timeout
+            deadline = time.monotonic() + wait
             while True:
                 try:
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     break
-                except OSError:
+                except OSError as exc:
                     if time.monotonic() >= deadline:
-                        raise ReviewTransportError("lock_timeout", "state lock acquisition timed out")
+                        raise ReviewTransportError("lock_timeout", "state lock acquisition timed out") from exc
                     time.sleep(0.01)
             try:
                 yield
@@ -371,9 +380,20 @@ def _state_lock(path: Path, *, timeout: float = DEFAULT_LOCK_TIMEOUT):
                     handle.seek(0)
                     msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
+            import errno
             import fcntl
 
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise ReviewTransportError("lock_failed", f"state lock failed: {exc}") from exc
+                    if time.monotonic() >= deadline:
+                        raise ReviewTransportError("lock_timeout", "state lock acquisition timed out") from exc
+                    time.sleep(0.01)
             try:
                 yield
             finally:
@@ -384,13 +404,14 @@ def _state_lock(path: Path, *, timeout: float = DEFAULT_LOCK_TIMEOUT):
 
 
 def create_state_file(path: str | os.PathLike[str], *, tag_prefix: str,
-                      package_sha256: str, total_chunks: int) -> dict[str, Any]:
+                      package_sha256: str, total_chunks: int,
+                      lock_timeout: float | None = None) -> dict[str, Any]:
     """Create a new state file under the lock; never overwrite an existing one."""
     target = Path(path)
     parent = target.parent if str(target.parent) else Path(".")
     parent.mkdir(parents=True, exist_ok=True)
     state = init_state(tag_prefix, package_sha256, total_chunks)
-    with _state_lock(target):
+    with _state_lock(target, timeout=lock_timeout):
         if target.exists():
             raise ReviewTransportError("state_exists", f"state file already exists: {target}")
         _write_state_atomic(target, state)
@@ -398,12 +419,12 @@ def create_state_file(path: str | os.PathLike[str], *, tag_prefix: str,
 
 
 def update_state_file(path: str | os.PathLike[str], transition: Callable[[dict[str, Any]], dict[str, Any]],
-                      *, expected_revision: int) -> dict[str, Any]:
+                      *, expected_revision: int, lock_timeout: float | None = None) -> dict[str, Any]:
     """Serialized read-check-transition-atomic-replace with mandatory CAS revision."""
     if not _is_int(expected_revision) or expected_revision < 0:
         raise ReviewTransportError("invalid_arguments", "expected_revision must be a non-negative int")
     target = Path(path)
-    with _state_lock(target):
+    with _state_lock(target, timeout=lock_timeout):
         state = load_state_file(target)
         if state["revision"] != expected_revision:
             return _result(False, "revision_conflict", state,

@@ -169,6 +169,34 @@ class RegistryValidationTests(unittest.TestCase):
             with self.assertRaises(ma.AdmissionError):
                 ma.load_registry(bad_json)
 
+    def test_json_duplicate_keys_are_rejected_everywhere(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dup_registry = Path(tmp) / "dup_registry.json"
+            dup_registry.write_text(
+                '{"schema": "aep-model-admission-v1", "entries": [], "entries": []}',
+                encoding="utf-8")
+            with self.assertRaises(ma.AdmissionError) as ctx:
+                ma.load_registry(dup_registry)
+            self.assertEqual(ctx.exception.reason, "invalid_registry")
+            dup_entry = Path(tmp) / "dup_entry.json"
+            dup_entry.write_text(
+                '{"schema": "aep-model-admission-v1", "entries": [{"admission_id": "a", '
+                '"admission_status": "revoked", "admission_status": "admitted"}]}',
+                encoding="utf-8")
+            with self.assertRaises(ma.AdmissionError):
+                ma.load_registry(dup_entry)
+            dup_cfg = Path(tmp) / "dup_cfg.json"
+            dup_cfg.write_text(
+                json.dumps(base_config()).replace(
+                    '"max_tokens": 512', '"max_tokens": 512, "max_tokens": 120'),
+                encoding="utf-8")
+            with self.assertRaises(ma.AdmissionError) as ctx:
+                ma.load_config(dup_cfg)
+            self.assertEqual(ctx.exception.reason, "invalid_config")
+            with self.assertRaises(ma.AdmissionError) as ctx:
+                ma.parse_config('{"provider": "x", "provider": "y"}')
+            self.assertEqual(ctx.exception.reason, "invalid_config")
+
     def test_baseline_registry_matches_evaluated_results(self):
         baseline_path = ROOT / "config" / "model_admission.json"
         reg = ma.load_registry(baseline_path)
@@ -279,9 +307,17 @@ class RoutingAdmissionGateTests(unittest.TestCase):
         self.assertEqual(result3["proposal"]["reason"], "proposer-not-admitted:admission_revoked")
         self.assertEqual(result3["proposal"]["admission"]["reason"], "admission_revoked")
 
-    def test_legacy_unadmitted_is_explicit_and_audited(self):
-        result = routing.classify_intent_with_proposal(
-            "shipping improvement", propose=lambda text: "review-only", legacy_unadmitted=True)
+    def test_public_api_has_no_unadmitted_bypass_flag(self):
+        import inspect
+        params = inspect.signature(routing.classify_intent_with_proposal).parameters
+        self.assertNotIn("legacy_unadmitted", params)
+        with self.assertRaises(TypeError):
+            routing.classify_intent_with_proposal(
+                "shipping improvement", propose=lambda text: "review-only", legacy_unadmitted=True)
+
+    def test_private_offline_helper_is_separate_and_audited(self):
+        result = routing._classify_intent_with_unadmitted_proposal(
+            "shipping improvement", propose=lambda text: "review-only")
         self.assertTrue(result["proposal"]["applied"])
         self.assertTrue(result["proposal"]["legacy_unadmitted"])
         self.assertEqual(result["scenario"], "review-only")
@@ -425,41 +461,152 @@ class RoutingAdmissionGateTests(unittest.TestCase):
 
 
 class RoutingProposerConfigBindingTests(unittest.TestCase):
-    def test_builder_uses_admitted_config_for_http_payload(self):
+    @staticmethod
+    def ollama_config(**overrides):
+        cfg = base_config(
+            provider="ollama",
+            model_id="qwen3:4b",
+            model_version="2026-12-27T00:00:00Z",
+            quant="Q4_K_M",
+            model_artifact_sha256="e" * 64,
+        )
+        cfg.update(overrides)
+        return ma.normalize_config(cfg)
+
+    @staticmethod
+    def verifier_for(cfg):
+        def verify(normalized):
+            self_check = {
+                "provider": normalized["provider"],
+                "model_id": normalized["model_id"],
+                "model_version": normalized["model_version"],
+                "quant": normalized["quant"],
+                "model_artifact_sha256": normalized["model_artifact_sha256"],
+            }
+            return self_check
+        return verify
+
+    def test_builder_uses_admitted_config_and_verifies_runtime_identity(self):
         captured = []
 
         def fake_post(url, payload, timeout):
             captured.append((url, payload, timeout))
             return {"message": {"content": json.dumps({"scenario": "review-only", "unknown": False})}}
 
-        cfg = ma.normalize_config(base_config(enable_thinking=True, max_tokens=512, temperature=0.0))
+        cfg = self.ollama_config()
         with patch.object(routing_proposer, "_post_json", fake_post):
             propose, request_config = routing_proposer.build_ollama_proposer_from_config(
-                cfg, endpoint="http://127.0.0.1:11434", timeout=3.5)
+                cfg, endpoint="http://127.0.0.1:11434", timeout=3.5,
+                runtime_verifier=self.verifier_for(cfg))
             result = propose("shipping improvement")
         self.assertEqual(request_config, cfg)
-        self.assertEqual(result, {"scenario": "review-only", "source": "ollama:qwen3-4b-q4_k_m"})
+        self.assertEqual(result, {"scenario": "review-only", "source": "ollama:qwen3:4b"})
+        self.assertRegex(propose.runtime_evidence_digest, r"^[0-9a-f]{64}$")
         self.assertEqual(len(captured), 1)
         url, payload, timeout = captured[0]
         self.assertTrue(url.endswith("/api/chat"))
         self.assertEqual(timeout, 3.5)
-        self.assertEqual(payload["model"], "qwen3-4b-q4_k_m")
+        self.assertEqual(payload["model"], "qwen3:4b")
         self.assertIs(payload["think"], True)
         self.assertEqual(payload["options"]["num_predict"], 512)
         self.assertEqual(payload["options"]["temperature"], 0.0)
+        self.assertEqual(payload["messages"][0]["content"], routing_proposer.build_prompt())
 
     def test_builder_abstains_and_handles_bad_json(self):
-        cfg = ma.normalize_config(base_config(enable_thinking=False, max_tokens=120))
+        cfg = self.ollama_config(enable_thinking=False, max_tokens=120)
         for raw, expected in (
             ("not json", None),
             (json.dumps({"scenario": "project-orientation", "unknown": True}), None),
             (json.dumps({"scenario": "invented"}), None),
-            (json.dumps({"scenario": "status-report", "unknown": False}), {"scenario": "status-report", "source": "ollama:qwen3-4b-q4_k_m"}),
+            (json.dumps({"scenario": "status-report", "unknown": False}), {"scenario": "status-report", "source": "ollama:qwen3:4b"}),
         ):
             propose, request_config = routing_proposer.build_ollama_proposer_from_config(
-                cfg, ask=lambda _text, _raw=raw: _raw)
+                cfg, ask=lambda _text, _raw=raw: _raw, runtime_verifier=self.verifier_for(cfg))
             self.assertEqual(propose("x"), expected)
             self.assertEqual(request_config, cfg)
+
+    def test_builder_fails_closed_on_prompt_provider_and_runtime_mismatch(self):
+        cfg = self.ollama_config()
+        with self.assertRaises(routing_proposer.ProposerBindingError) as ctx:
+            routing_proposer.build_ollama_proposer_from_config(
+                ma.normalize_config(base_config()), runtime_verifier=self.verifier_for(cfg))
+        self.assertEqual(ctx.exception.reason, "provider_transport_mismatch")
+
+        bad_prompt = self.ollama_config(prompt_profile_sha256="b" * 64)
+        with self.assertRaises(routing_proposer.ProposerBindingError) as ctx:
+            routing_proposer.build_ollama_proposer_from_config(
+                bad_prompt, runtime_verifier=self.verifier_for(bad_prompt))
+        self.assertEqual(ctx.exception.reason, "prompt_profile_mismatch")
+
+        def wrong_digest(normalized):
+            evidence = self.verifier_for(normalized)(normalized)
+            evidence["model_artifact_sha256"] = "f" * 64
+            return evidence
+
+        with self.assertRaises(routing_proposer.ProposerBindingError) as ctx:
+            routing_proposer.build_ollama_proposer_from_config(cfg, runtime_verifier=wrong_digest)
+        self.assertEqual(ctx.exception.reason, "runtime_identity_mismatch")
+
+        def broken(_cfg):
+            raise OSError("ollama down")
+
+        with self.assertRaises(routing_proposer.ProposerBindingError) as ctx:
+            routing_proposer.build_ollama_proposer_from_config(cfg, runtime_verifier=broken)
+        self.assertEqual(ctx.exception.reason, "runtime_verification_failed")
+
+        with self.assertRaises(routing_proposer.ProposerBindingError) as ctx:
+            routing_proposer.build_ollama_proposer_from_config(cfg, runtime_verifier=lambda _c: "bad")
+        self.assertEqual(ctx.exception.reason, "runtime_verification_failed")
+
+    def test_default_runtime_verifier_reads_ollama_tags_inventory(self):
+        cfg = self.ollama_config()
+        tags = {"models": [{
+            "name": "qwen3:4b",
+            "modified_at": "2026-12-27T00:00:00Z",
+            "digest": "e" * 64,
+            "details": {"quantization_level": "Q4_K_M"},
+        }]}
+        with patch.object(routing_proposer, "_get_json", return_value=tags) as m_get:
+            propose, request_config = routing_proposer.build_ollama_proposer_from_config(
+                cfg, endpoint="http://127.0.0.1:11434", timeout=2.0,
+                ask=lambda _t: json.dumps({"scenario": "review-only"}))
+        self.assertEqual(request_config, cfg)
+        self.assertEqual(propose("x")["scenario"], "review-only")
+        self.assertEqual(m_get.call_args.args[0], "http://127.0.0.1:11434/api/tags")
+        self.assertEqual(m_get.call_args.args[1], 2.0)
+
+        wrong_tags = {"models": [{**tags["models"][0], "digest": "f" * 64}]}
+        with patch.object(routing_proposer, "_get_json", return_value=wrong_tags):
+            with self.assertRaises(routing_proposer.ProposerBindingError) as ctx:
+                routing_proposer.build_ollama_proposer_from_config(cfg, ask=lambda _t: "{}")
+        self.assertEqual(ctx.exception.reason, "runtime_identity_mismatch")
+
+    def test_routing_surfaces_runtime_binding_failure_and_audit_digest(self):
+        cfg = self.ollama_config()
+        reg = registry(entry(config=cfg, provider="ollama"))
+
+        def failing_factory(_normalized):
+            raise routing_proposer.ProposerBindingError("prompt_profile_mismatch")
+
+        denied = routing.classify_intent_with_admitted_proposal(
+            "shipping improvement", registry=reg, model_config=cfg,
+            propose_factory=failing_factory)
+        self.assertFalse(denied["proposal"]["applied"])
+        self.assertEqual(denied["proposal"]["reason"],
+                         "proposer-runtime-binding-failed:prompt_profile_mismatch")
+
+        def good_factory(normalized):
+            propose, request_config = routing_proposer.build_ollama_proposer_from_config(
+                normalized, runtime_verifier=self.verifier_for(normalized),
+                ask=lambda _t: json.dumps({"scenario": "review-only"}))
+            return propose, request_config
+
+        admitted = routing.classify_intent_with_admitted_proposal(
+            "shipping improvement", registry=reg, model_config=cfg,
+            propose_factory=good_factory)
+        self.assertTrue(admitted["proposal"]["applied"])
+        self.assertRegex(admitted["proposal"]["runtime_evidence_digest"], r"^[0-9a-f]{64}$")
+        self.assertEqual(admitted["scenario"], "review-only")
 
 
 class ModelAdmissionCliTests(unittest.TestCase):
@@ -531,7 +678,7 @@ class StaticGuardsTests(unittest.TestCase):
     def test_new_modules_import_only_stdlib_and_no_network(self):
         allowed = {
             "__future__", "contextlib", "copy", "datetime", "hashlib", "json", "math",
-            "os", "pathlib", "re", "tempfile", "time", "typing", "unicodedata", "fcntl", "msvcrt",
+            "os", "pathlib", "re", "tempfile", "time", "typing", "unicodedata", "fcntl", "msvcrt", "errno",
         }
         network = {"urllib", "http", "socket", "ssl", "requests", "httpx", "aiohttp"}
         for name in ("model_admission.py", "anchor_pack.py", "review_transport.py"):
@@ -549,11 +696,18 @@ class StaticGuardsTests(unittest.TestCase):
 
     def test_route_cli_never_passes_legacy_unadmitted(self):
         source = (ROOT / "src" / "agent_evolution_protocol" / "cli.py").read_text(encoding="utf-8")
+        self.assertNotIn("legacy_unadmitted", source)
+        self.assertNotIn("_classify_intent_with_unadmitted_proposal", source)
         tree = ast.parse(source)
         route_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "route_intent")
         for node in ast.walk(route_fn):
             if isinstance(node, ast.keyword):
                 self.assertNotEqual(node.arg, "legacy_unadmitted")
+        public_params = ast.parse(
+            (ROOT / "src" / "agent_evolution_protocol" / "routing.py").read_text(encoding="utf-8"))
+        public_fn = next(node for node in public_params.body
+                         if isinstance(node, ast.FunctionDef) and node.name == "classify_intent_with_proposal")
+        self.assertNotIn("legacy_unadmitted", [arg.arg for arg in public_fn.args.args + public_fn.args.kwonlyargs])
 
     def test_default_registry_path_is_package_relative_not_cwd(self):
         with tempfile.TemporaryDirectory() as tmp:

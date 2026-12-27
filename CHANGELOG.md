@@ -14,16 +14,24 @@ and never grants execution permission.
   temperature, prompt_profile_sha256, model_artifact_sha256)`; `bool` is never
   accepted as `int`, temperatures normalize to finite floats, SHA-256 values
   require lowercase 64 hex, unknown/missing fields, duplicate ids, ambiguous or
-  conflicting matches all fail closed. `routing.classify_intent_with_proposal`
+  conflicting matches all fail closed; JSON registry/config parsing rejects
+  duplicate object keys. `routing.classify_intent_with_proposal`
   now fails closed when a proposer is supplied without registry/config (missing
-  registry/config never calls the proposer); the legacy offline-evaluation/test
-  path requires an explicit `legacy_unadmitted=True`. New
+  registry/config never calls the proposer). There is no public unadmitted
+  bypass flag: offline evaluation uses the separate private
+  `routing._classify_intent_with_unadmitted_proposal` helper only. New
   `routing.classify_intent_with_admitted_proposal` binds the actual request:
   `propose_factory(normalized_config)` returns `(propose, request_config)` and
   the host re-normalizes and hashes `request_config`, refusing any mismatch
   (`proposer-config-mismatch`) with zero proposer calls.
-  `routing_proposer.build_ollama_proposer_from_config` builds HTTP parameters
-  from the admitted config; `aep route --propose` now requires
+  `routing_proposer.build_ollama_proposer_from_config` requires
+  `provider=ollama`, verifies `prompt_profile_sha256` against the actual
+  `build_prompt()` bytes, and verifies runtime `provider/model_id/
+  model_version/quant/model_artifact_sha256` against Ollama's local
+  `/api/tags` inventory (or an injected verifier) before building any HTTP
+  request; mismatches fail closed with `proposer-runtime-binding-failed:<reason>`
+  and the evidence digest is recorded. `resolve_registry_path` documents that
+  only the default fallback is CWD-independent. `aep route --propose` now requires
   `--admission-registry` and `--model-config` (`--propose-model` is only a
   consistency check). Baseline registry `config/model_admission.json` admits
   only Qwen3-4B `thinking=True, max_tokens=512, temperature=0.0` from the
@@ -34,14 +42,16 @@ and never grants execution permission.
   schema `aep-review-transport-v1`. Chunk states `PENDING -> SENT -> ACKED |
   SUPERSEDED_BY_FINAL`; `mark_sent` is idempotent for the same digest and
   rejects a different digest (`conflicting_chunk_digest`); `mark_acked` requires
-  the exact `收到 k/N` marker within 64 chars and rejects conflicting ACKs;
+  exact equality with `收到 k/N` within 64 chars (negated or decorated text such
+  as `未收到 1/2` is rejected `invalid_ack`) and rejects conflicting ACKs;
   `finalize_with_verdict` is an explicit host action requiring every chunk sent,
   `min_chars` plus ordered required markers, marks still-unacked SENT chunks
   `SUPERSEDED_BY_FINAL` with the verdict digest, is idempotent for the same
   verdict and rejects a conflicting verdict. State-file mutations require
   `expected_revision` and serialize the whole read-check-write-replace critical
-  section under a dedicated OS lock (`fcntl.flock` / `msvcrt.locking`) with
-  atomic replace; stale revisions return `revision_conflict` without lost
+  section under a dedicated OS lock with bounded non-blocking polling on both
+  Windows (`msvcrt.locking`) and POSIX (`fcntl.flock LOCK_NB`, raising
+  `lock_timeout`); stale revisions return `revision_conflict` without lost
   updates, and corrupt state files fail closed. New CLI:
   `coord-review-state init|sent|ack|finalize`.
 - **Immutable Anchor Pack publication (`coordination/anchor_pack.py`)**:
@@ -53,18 +63,24 @@ and never grants execution permission.
   previous verdict, attribution/code-safe for delta and artifacts, session
   fingerprints and other-lane URLs), honest manifest fields
   (`forbidden_terms_scan_passed`, `cross_lane_isolation_proven: false`,
-  `source_attestation: "caller-declared"`) and hard size caps (no truncation).
+  `source_attestation: "caller-declared"`), canonical text bytes/SHA-256 plus
+  source bytes/SHA-256 integrity checks for every material (memory materials
+  cannot forge hashes) and hard size caps (no truncation).
   Publishes content-addressed immutable files
   `<prefix>.<pack_sha256>.txt` / `.manifest.json` and atomically swaps
   `<prefix>.latest.json` last under a per-prefix OS publish lock; old versions are
-  never overwritten or deleted, and a numerically older revision or same-revision
-  different digest is refused (`stale_publication` / `version_conflict`).
-  New CLI: `coord-anchor-pack build`.
+  never overwritten or deleted. Revision ordering fails closed: numeric
+  revisions compare as integers, mixed numeric/non-numeric revisions are
+  refused (`incomparable_revision`), non-numeric revisions require valid
+  canonical UTC `generated_at` on both sides, older revisions raise
+  `stale_publication`, and equal ordering keys with a different digest raise
+  `version_conflict`; the publish lock uses bounded polling on Windows and POSIX
+  (`publish_lock_timeout`). New CLI: `coord-anchor-pack build`.
 - **Unchanged boundaries**: `tests/test_coord_live.py`, `safety_gate`, ledger
   30s lock/fsync, `native/` packaging, `SCHEMA` of `aep-winprobe-v1` and all
   existing offline behavior remain untouched; `--propose` now fails closed
   without an admission registry/config, and existing offline evaluation harness
-  calls explicitly mark `legacy_unadmitted=True`.
+  calls use the private unadmitted helper.
 
 ## 0.7.33 — Cross-platform LF-only SHA256SUMS Checksum Format Hotfix
 

@@ -221,6 +221,22 @@ def validate_registry(registry: Any) -> dict[str, Any]:
     return {"schema": SCHEMA, "entries": normalized_entries}
 
 
+def _no_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _strict_json_loads(text: str, *, reason: str) -> Any:
+    try:
+        return json.loads(text, object_pairs_hook=_no_duplicate_keys)
+    except (TypeError, json.JSONDecodeError, ValueError) as exc:
+        raise AdmissionError(reason, f"JSON invalid: {exc}") from exc
+
+
 def load_registry(path: str | os.PathLike[str]) -> dict[str, Any]:
     """Read and validate a registry file; all errors are fail-closed invalid_registry."""
     try:
@@ -231,10 +247,7 @@ def load_registry(path: str | os.PathLike[str]) -> dict[str, Any]:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise AdmissionError("invalid_registry", f"registry is not valid UTF-8: {exc}") from exc
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise AdmissionError("invalid_registry", f"registry JSON invalid: {exc}") from exc
+    data = _strict_json_loads(text, reason="invalid_registry")
     return validate_registry(data)
 
 
@@ -248,27 +261,26 @@ def load_config(path: str | os.PathLike[str]) -> dict[str, Any]:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise AdmissionError("invalid_config", f"config is not valid UTF-8: {exc}") from exc
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise AdmissionError("invalid_config", f"config JSON invalid: {exc}") from exc
+    data = _strict_json_loads(text, reason="invalid_config")
     return normalize_config(data)
 
 
 def parse_config(text: str) -> dict[str, Any]:
-    """Parse an inline JSON config string and normalize it."""
-    try:
-        data = json.loads(text)
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise AdmissionError("invalid_config", f"config JSON invalid: {exc}") from exc
+    """Parse an inline JSON config string and normalize it (duplicate keys rejected)."""
+    if type(text) is not str:
+        raise AdmissionError("invalid_config", "config JSON must be text")
+    data = _strict_json_loads(text, reason="invalid_config")
     return normalize_config(data)
 
 
 def resolve_registry_path(explicit: str | os.PathLike[str] | None = None) -> Path:
     """Resolve registry path: explicit > env AEP_MODEL_ADMISSION_REGISTRY > repo config/.
 
-    Never resolves against the current working directory; the package-relative
-    fallback keeps CLI behavior stable regardless of where it is invoked.
+    The default fallback is anchored to the package source tree and never depends
+    on the current working directory.  Explicit paths and the environment
+    variable are used verbatim (relative values therefore resolve against the
+    caller's current working directory by normal filesystem semantics); callers
+    that need CWD independence must pass an absolute path.
     """
     if explicit is not None and str(explicit).strip():
         return Path(explicit)

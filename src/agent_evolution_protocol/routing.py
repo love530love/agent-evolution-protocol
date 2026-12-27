@@ -209,10 +209,41 @@ def _run_proposal_pipeline(intent: str, *, task: str = "", config: dict | None =
     return verdict
 
 
+def _classify_intent_with_unadmitted_proposal(intent: str, *, task: str = "",
+                                              config: dict | None = None,
+                                              propose=None) -> dict:
+    """Internal offline-evaluation/test helper; never a production admission bypass.
+
+    Kept separate from the public ``classify_intent_with_proposal`` so no boolean
+    argument on a production API can disable admission checks.  Offline shadow
+    evaluation harnesses call this directly; CLI paths never reference it.
+    """
+    return _run_proposal_pipeline(intent, task=task, config=config, propose=propose,
+                                  legacy_unadmitted=True)
+
+
+def _rule_veto_precheck(intent: str, *, task: str, config: dict | None,
+                        admission: dict) -> dict | None:
+    """Return a verdict without invoking any proposer when rules already settle it."""
+    verdict = classify_intent(intent, task=task, config=config)
+    proposal = {"applied": False, "scenario": None, "reason": "not-consulted",
+                "source": None, "admission": admission}
+    verdict["proposal"] = proposal
+    if verdict["read_only_explicit"]:
+        proposal["reason"] = "vetoed-explicit-read-only"
+        return verdict
+    if not verdict["unknown"]:
+        proposal["reason"] = "rules-matched"
+        return verdict
+    if verdict["ambiguity"]:
+        proposal["reason"] = "vetoed-ambiguity"
+        return verdict
+    return None
+
+
 def classify_intent_with_proposal(intent: str, *, task: str = "", config: dict | None = None,
                                   propose=None, admission_registry: dict | None = None,
-                                  model_config: dict | None = None,
-                                  legacy_unadmitted: bool = False) -> dict:
+                                  model_config: dict | None = None) -> dict:
     """Deterministic verdict first; a proposal may only fill a gap, never widen the answer.
 
     ``propose`` is injected — this module imports no model and opens no socket, so the default
@@ -227,16 +258,13 @@ def classify_intent_with_proposal(intent: str, *, task: str = "", config: dict |
       4. write proposals keep ``requires_clarification`` — a guessed write is confirmed once.
          Read-only proposals clear it, because getting those wrong costs a no-op.
 
-    Production calls with ``propose`` must supply an exact-tuple admission registry and
-    model config (fail-closed otherwise) and the proposer must expose the matching
-    ``request_config``. ``legacy_unadmitted=True`` is an explicit offline-evaluation/test
-    escape hatch only; production CLI paths never pass it.
+    This public API has no unadmitted bypass flag: supplying ``propose`` requires an
+    exact-tuple admission registry, a model config, and a proposer bound to the matching
+    ``request_config``; any gap fails closed before the proposer is called.  Offline
+    evaluation uses the separate private helper above.
     """
     if propose is None:
         return _run_proposal_pipeline(intent, task=task, config=config, propose=None)
-    if legacy_unadmitted:
-        return _run_proposal_pipeline(intent, task=task, config=config, propose=propose,
-                                      legacy_unadmitted=True)
     from .coordination import model_admission
 
     if admission_registry is None:
@@ -258,6 +286,9 @@ def classify_intent_with_proposal(intent: str, *, task: str = "", config: dict |
         return _rejected_proposal_verdict(
             intent, task=task, config=config,
             reason=f"proposer-not-admitted:{admission['reason']}", admission=admission)
+    precheck = _rule_veto_precheck(intent, task=task, config=config, admission=admission)
+    if precheck is not None:
+        return precheck
     request_config = getattr(propose, "request_config", None)
     if not isinstance(request_config, dict):
         return _rejected_proposal_verdict(
@@ -275,8 +306,12 @@ def classify_intent_with_proposal(intent: str, *, task: str = "", config: dict |
         return _rejected_proposal_verdict(
             intent, task=task, config=config, reason="proposer-config-mismatch",
             admission=admission)
-    return _run_proposal_pipeline(intent, task=task, config=config, propose=propose,
-                                  admission=admission, request_config_digest=request_digest)
+    result = _run_proposal_pipeline(intent, task=task, config=config, propose=propose,
+                                    admission=admission, request_config_digest=request_digest)
+    runtime_digest = getattr(propose, "runtime_evidence_digest", None)
+    if isinstance(runtime_digest, str):
+        result["proposal"]["runtime_evidence_digest"] = runtime_digest
+    return result
 
 
 def _unpack_factory_result(built):
@@ -308,6 +343,9 @@ def classify_intent_with_admitted_proposal(intent: str, *, task: str = "",
         return _rejected_proposal_verdict(
             intent, task=task, config=config,
             reason=f"proposer-not-admitted:{admission['reason']}", admission=admission)
+    precheck = _rule_veto_precheck(intent, task=task, config=config, admission=admission)
+    if precheck is not None:
+        return precheck
     if not callable(propose_factory):
         return _rejected_proposal_verdict(
             intent, task=task, config=config, reason="proposer-factory-invalid",
@@ -315,6 +353,12 @@ def classify_intent_with_admitted_proposal(intent: str, *, task: str = "",
     try:
         built = propose_factory(dict(admission["normalized_config"]))
     except Exception as exc:
+        binding_reason = getattr(exc, "reason", None)
+        if type(exc).__name__ == "ProposerBindingError" and isinstance(binding_reason, str):
+            return _rejected_proposal_verdict(
+                intent, task=task, config=config,
+                reason=f"proposer-runtime-binding-failed:{binding_reason}",
+                admission=admission)
         return _rejected_proposal_verdict(
             intent, task=task, config=config,
             reason=f"proposer-failed:{exc.__class__.__name__}", admission=admission)
@@ -335,5 +379,9 @@ def classify_intent_with_admitted_proposal(intent: str, *, task: str = "",
         return _rejected_proposal_verdict(
             intent, task=task, config=config, reason="proposer-config-mismatch",
             admission=admission)
-    return _run_proposal_pipeline(intent, task=task, config=config, propose=propose,
-                                  admission=admission, request_config_digest=request_digest)
+    result = _run_proposal_pipeline(intent, task=task, config=config, propose=propose,
+                                    admission=admission, request_config_digest=request_digest)
+    runtime_digest = getattr(propose, "runtime_evidence_digest", None)
+    if isinstance(runtime_digest, str):
+        result["proposal"]["runtime_evidence_digest"] = runtime_digest
+    return result

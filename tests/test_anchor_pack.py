@@ -66,12 +66,44 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(manifest1["pack_sha256"],
                          __import__("hashlib").sha256(pack1.encode("utf-8")).hexdigest())
 
-    def test_generated_at_only_when_explicit(self):
+    def test_generated_at_only_when_explicit_and_canonical_utc(self):
         _, manifest_absent = build()
         self.assertNotIn("generated_at", manifest_absent)
         pack, manifest = build(generated_at="2026-12-27T12:00:00Z")
         self.assertIn("generated_at: 2026-12-27T12:00:00Z", pack)
         self.assertEqual(manifest["generated_at"], "2026-12-27T12:00:00Z")
+        for bad in ("2026-12-27 12:00:00", "2026-12-27T12:00:00+08:00", "2026-02-30T12:00:00Z", "not-a-time"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ap.AnchorPackError) as ctx:
+                    build(generated_at=bad)
+                self.assertEqual(ctx.exception.reason, "invalid_arguments")
+
+    def test_material_integrity_mismatches_are_rejected(self):
+        prev = ap.material_from_text("prev_verdict", "prev_verdict", "chatgpt", "prev")
+        delta = ap.material_from_text("delta", "delta", "shared", "delta")
+        self.assertEqual(delta["origin"], "memory")
+        self.assertEqual(delta["bytes"], len("delta".encode("utf-8")))
+        self.assertEqual(delta["source_sha256"], delta["sha256"])
+        for field, value in (("bytes", 999), ("sha256", "a" * 64),
+                             ("source_bytes", 999), ("source_sha256", "b" * 64)):
+            with self.subTest(field=field):
+                tampered = dict(delta)
+                tampered[field] = value
+                with self.assertRaises(ap.AnchorPackError) as ctx:
+                    ap.build_pack_from_materials(lane="chatgpt", task_id="T", revision="1",
+                                                 materials=[prev, tampered])
+                self.assertEqual(ctx.exception.reason, "material_integrity_mismatch")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "delta.txt"
+            target.write_text("delta body", encoding="utf-8")
+            file_delta = ap.prepare_input(target, kind="delta", label="delta", source_lane="shared")
+            self.assertEqual(file_delta["origin"], "file")
+            tampered = dict(file_delta)
+            tampered["bytes"] = tampered["bytes"] + 1
+            with self.assertRaises(ap.AnchorPackError) as ctx:
+                ap.build_pack_from_materials(lane="chatgpt", task_id="T", revision="1",
+                                             materials=[prev, tampered])
+            self.assertEqual(ctx.exception.reason, "material_integrity_mismatch")
 
     def test_artifacts_are_sorted_and_labels_unique(self):
         _, manifest = build(artifacts=[("zeta", "z", "shared"), ("alpha", "a", "shared")])
@@ -281,6 +313,91 @@ class PublishTests(unittest.TestCase):
             pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
             self.assertEqual(pointer["revision"], "2")
             self.assertEqual(pointer["pack_sha256"], manifest2["pack_sha256"])
+
+    def test_non_numeric_and_mixed_revisions_fail_closed(self):
+        pack2, manifest2 = build(prev="rev2", delta="d2", revision="2")
+        legacy_pack, legacy_manifest = build(prev="legacy", delta="d", revision="legacy",
+                                             generated_at="2026-12-27T13:00:00Z")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "a"
+            ap.publish_anchor_pack(out, "anchor_pack", pack2, manifest2)
+            pointer = out / "anchor_pack.latest.json"
+            before = pointer.read_bytes()
+            with self.assertRaises(ap.AnchorPackError) as ctx:
+                ap.publish_anchor_pack(out, "anchor_pack", legacy_pack, legacy_manifest)
+            self.assertEqual(ctx.exception.reason, "incomparable_revision")
+            self.assertEqual(pointer.read_bytes(), before)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "b"
+            ap.publish_anchor_pack(out, "anchor_pack", legacy_pack, legacy_manifest)
+            pointer = out / "anchor_pack.latest.json"
+            before = pointer.read_bytes()
+            with self.assertRaises(ap.AnchorPackError) as ctx:
+                ap.publish_anchor_pack(out, "anchor_pack", pack2, manifest2)
+            self.assertEqual(ctx.exception.reason, "incomparable_revision")
+            self.assertEqual(pointer.read_bytes(), before)
+
+        # non-numeric ordering requires valid canonical UTC timestamps on both sides
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "c"
+            alpha_pack, alpha_manifest = build(prev="alpha", delta="d1", revision="alpha",
+                                               generated_at="2026-12-27T12:00:00Z")
+            beta_pack, beta_manifest = build(prev="beta", delta="d2", revision="beta",
+                                             generated_at="2026-12-27T13:00:00Z")
+            gamma_pack, gamma_manifest = build(prev="gamma", delta="d3", revision="gamma",
+                                               generated_at="2026-12-27T11:00:00Z")
+            same_time_pack, same_time_manifest = build(prev="same", delta="d4", revision="delta",
+                                                       generated_at="2026-12-27T13:00:00Z")
+            ap.publish_anchor_pack(out, "anchor_pack", alpha_pack, alpha_manifest)
+            ap.publish_anchor_pack(out, "anchor_pack", beta_pack, beta_manifest)
+            pointer = out / "anchor_pack.latest.json"
+            before = pointer.read_bytes()
+            with self.assertRaises(ap.AnchorPackError) as ctx:
+                ap.publish_anchor_pack(out, "anchor_pack", gamma_pack, gamma_manifest)
+            self.assertEqual(ctx.exception.reason, "stale_publication")
+            with self.assertRaises(ap.AnchorPackError) as ctx:
+                ap.publish_anchor_pack(out, "anchor_pack", same_time_pack, same_time_manifest)
+            self.assertEqual(ctx.exception.reason, "version_conflict")
+            self.assertEqual(pointer.read_bytes(), before)
+            self.assertEqual(json.loads(before.decode("utf-8"))["revision"], "beta")
+
+        existing = {"pack_sha256": "a" * 64, "revision": "alpha",
+                    "generated_at": "2026-12-27T12:00:00Z"}
+        for new_rev, new_generated in (("beta", None), ("beta", "2026-12-27T12:00:00+08:00"),
+                                       ("beta", "2026-02-30T12:00:00Z")):
+            with self.subTest(new_rev=new_rev, new_generated=new_generated):
+                with self.assertRaises(ap.AnchorPackError) as ctx:
+                    ap._check_pointer_ordering(existing, new_rev, "b" * 64, new_generated)
+                self.assertEqual(ctx.exception.reason, "incomparable_revision")
+
+    def test_publish_lock_timeout_is_bounded(self):
+        holder_script = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from agent_evolution_protocol.coordination import anchor_pack as ap\n"
+            "out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)\n"
+            "with ap._publish_lock(out, 'anchor_pack', timeout=5.0):\n"
+            "    print('READY', flush=True)\n"
+            "    time.sleep(1.5)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "packs"
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+            holder = subprocess.Popen(
+                [sys.executable, "-B", "-c", holder_script, str(out)],
+                cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                ready = holder.stdout.readline().strip()
+                self.assertEqual(ready, "READY", holder.stderr.read() if ready != "READY" else "")
+                with self.assertRaises(ap.AnchorPackError) as ctx:
+                    with ap._publish_lock(out, "anchor_pack", timeout=0.05):
+                        pass
+                self.assertEqual(ctx.exception.reason, "publish_lock_timeout")
+            finally:
+                holder.communicate(timeout=30)
+            self.assertEqual(holder.returncode, 0)
 
     def test_version_write_failure_leaves_old_pointer_and_no_partial_file(self):
         old_pack, old_manifest = build(prev="old", delta="d1")

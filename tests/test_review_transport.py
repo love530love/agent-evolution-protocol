@@ -113,6 +113,18 @@ class MarkAckedTests(unittest.TestCase):
         self.assertEqual(again["reason"], "already_acked")
         self.assertEqual(rt.mark_acked(ok["state"], 1, "收到 1/2 ok")["reason"], "conflicting_ack")
 
+    def test_negative_or_decorated_ack_text_is_rejected(self):
+        state = rt.init_state("R19", PKG, 2)
+        sent = rt.mark_sent(state, 1, H1)["state"]
+        for bad in ("未收到 1/2", "尚未收到 1/2", "实际上没有收到 1/2", "收到 1/2，但内容不完整",
+                    "收到 1/2 ok", "prefix 收到 1/2", "收到 2/2", "收到 1/3"):
+            with self.subTest(bad=bad):
+                result = rt.mark_acked(sent, 1, bad)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["reason"], "invalid_ack")
+                self.assertEqual(result["state"]["revision"], 1)
+                self.assertEqual(result["state"]["chunks"][0]["state"], "SENT")
+
     def test_out_of_order_ack_for_sent_chunks_is_allowed(self):
         state = rt.init_state("R19", PKG, 2)
         state = rt.mark_sent(state, 1, H1)["state"]
@@ -265,6 +277,35 @@ class StateFileCasTests(unittest.TestCase):
                             "--index", "1", "--chunk-sha256", H1, "--expected-revision", "0"])
             self.assertEqual(proc.returncode, 1)
             self.assertEqual(json.loads(proc.stdout)["reason"], "state_missing")
+
+    def test_lock_timeout_is_bounded_and_leaves_state_unchanged(self):
+        holder_script = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from agent_evolution_protocol.coordination import review_transport as rt\n"
+            "with rt._state_lock(Path(sys.argv[1]), timeout=5.0):\n"
+            "    print('READY', flush=True)\n"
+            "    time.sleep(1.5)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            rt.create_state_file(path, tag_prefix="R19", package_sha256=PKG, total_chunks=1)
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+            holder = subprocess.Popen(
+                [sys.executable, "-B", "-c", holder_script, str(path)],
+                cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                ready = holder.stdout.readline().strip()
+                self.assertEqual(ready, "READY", holder.stderr.read() if ready != "READY" else "")
+                with self.assertRaises(rt.ReviewTransportError) as ctx:
+                    rt.update_state_file(path, lambda s: rt.mark_sent(s, 1, H1),
+                                         expected_revision=0, lock_timeout=0.05)
+                self.assertEqual(ctx.exception.reason, "lock_timeout")
+                self.assertEqual(rt.load_state_file(path)["revision"], 0)
+            finally:
+                holder.communicate(timeout=30)
+            self.assertEqual(holder.returncode, 0)
 
     def test_corrupt_state_file_is_never_overwritten_by_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
