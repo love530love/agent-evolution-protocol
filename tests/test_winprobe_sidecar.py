@@ -727,17 +727,19 @@ class BoundedOutputUnitTests(unittest.TestCase):
     """T1-T6 bounded pipe reader tests (run cross-platform via fake Popen)."""
 
     class _FakePopen:
-        def __init__(self, out=b"", err=b"", rc=0, hang=False, out_stream=None):
+        def __init__(self, out=b"", err=b"", rc=0, hang=False, out_stream=None,
+                     running_until_kill=False):
             self.stdout = out_stream if out_stream is not None else io.BytesIO(out)
             self.stderr = io.BytesIO(err)
             self.returncode = rc
             self._hang = hang
+            self._running_until_kill = running_until_kill
             self._killed = False
             self.kill_calls = 0
             self.wait_timeouts = []
 
         def poll(self):
-            if self._hang and not self._killed:
+            if (self._hang or self._running_until_kill) and not self._killed:
                 return None
             return self.returncode
 
@@ -775,7 +777,8 @@ class BoundedOutputUnitTests(unittest.TestCase):
         self.assertEqual(fake.kill_calls, 0)
 
     def test_t3_stdout_limit_plus_one_overflow_kills_own_proc_once(self):
-        fake = self._FakePopen(out=b"A" * (winprobe.MAX_STDOUT_BYTES + 1))
+        # Model an actively running writer (not yet exited) so kill on overflow is exercised.
+        fake = self._FakePopen(out=b"A" * (winprobe.MAX_STDOUT_BYTES + 1), running_until_kill=True)
         t0 = time.monotonic()
         with self.assertRaises(winprobe.WinprobeError) as ctx:
             self._run_with_fake(fake, timeout=5.0)
@@ -786,15 +789,25 @@ class BoundedOutputUnitTests(unittest.TestCase):
         self.assertLess(elapsed, 4.0)
         self.assertTrue(fake.wait_timeouts and fake.wait_timeouts[0] <= 2.0)
 
+    def test_t3b_already_exited_overflow_still_fails_closed(self):
+        # Process already exited (poll() returns rc immediately): reason must STILL be
+        # output_too_large (never normal exit / nonzero_exit), kill is only needed if alive.
+        for rc in (0, 3):
+            fake = self._FakePopen(out=b"A" * (winprobe.MAX_STDOUT_BYTES + 1), rc=rc)
+            with self.assertRaises(winprobe.WinprobeError) as ctx:
+                self._run_with_fake(fake, timeout=5.0)
+            self.assertEqual(ctx.exception.reason, "output_too_large")
+            self.assertIn(fake.kill_calls, (0, 1))
+
     def test_t4_stderr_overflow_and_priority_over_nonzero_exit(self):
-        fake_err = self._FakePopen(err=b"E" * (winprobe.MAX_STDERR_BYTES + 1))
+        fake_err = self._FakePopen(err=b"E" * (winprobe.MAX_STDERR_BYTES + 1), running_until_kill=True)
         with self.assertRaises(winprobe.WinprobeError) as ctx:
             self._run_with_fake(fake_err)
         self.assertEqual(ctx.exception.reason, "output_too_large")
         self.assertEqual(ctx.exception.detail, "stderr")
         self.assertEqual(fake_err.kill_calls, 1)
 
-        # Overflow must beat nonzero_exit even when child exits rc=3.
+        # Overflow must beat nonzero_exit (child exits rc=3 and output exceeds cap).
         fake_rc3 = self._FakePopen(out=b"A" * (winprobe.MAX_STDOUT_BYTES + 1), rc=3)
         with mock.patch.object(winprobe, "WIN32_PLATFORM", True), \
                 mock.patch.object(winprobe, "find_binary", return_value=Path("fake.exe")), \
@@ -846,6 +859,26 @@ class BoundedOutputUnitTests(unittest.TestCase):
         finally:
             release.set()
             time.sleep(0.05)
+
+    def test_nonfinite_and_nonpositive_timeouts_never_bypass_deadline(self):
+        # R16 review P1-01: NaN / +/-inf must not defeat wall deadline.
+        for bad in (float("nan"), float("inf"), float("-inf"), "nan", "inf", 1e309):
+            fake = self._FakePopen(hang=True)
+            with mock.patch.object(winprobe, "DEFAULT_TIMEOUT", 0.2):
+                t0 = time.monotonic()
+                with self.assertRaises(winprobe.WinprobeError) as ctx:
+                    self._run_with_fake(fake, timeout=bad)
+            self.assertEqual(ctx.exception.reason, "timeout", repr(bad))
+            self.assertEqual(fake.kill_calls, 1, repr(bad))
+            self.assertLess(time.monotonic() - t0, 2.0, repr(bad))
+        for nonpos in (0, -3.5):
+            fake = self._FakePopen(hang=True)
+            t0 = time.monotonic()
+            with self.assertRaises(winprobe.WinprobeError) as ctx:
+                self._run_with_fake(fake, timeout=nonpos)
+            self.assertEqual(ctx.exception.reason, "timeout")
+            self.assertEqual(fake.kill_calls, 1)
+            self.assertLess(time.monotonic() - t0, 1.5)
 
     def test_module_has_no_subprocess_run_call_and_only_one_popen_site(self):
         tree = ast.parse(Path(winprobe.__file__).read_text(encoding="utf-8"))

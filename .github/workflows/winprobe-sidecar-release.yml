@@ -7,13 +7,9 @@
 name: winprobe-sidecar-provenance
 
 on:
-  workflow_dispatch:
-    inputs:
-      release_tag:
-        description: 'Existing GitHub Release tag to attach sidecar assets to (empty = artifact only)'
-        required: false
-        default: ''
-        type: string
+  # Manual dispatch builds, attests, self-verifies and uploads a workflow artifact ONLY
+  # (never mutates a GitHub Release). Release publication happens solely on winprobe-v* tags.
+  workflow_dispatch: {}
   push:
     tags:
       - 'winprobe-v*'

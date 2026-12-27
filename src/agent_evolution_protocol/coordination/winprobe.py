@@ -47,6 +47,7 @@ import ctypes
 from ctypes import wintypes
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -313,7 +314,10 @@ def _execute_sidecar(argv: list[str], timeout_s: float) -> tuple[int, bytes]:
     """
     try:
         budget = float(timeout_s)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        budget = DEFAULT_TIMEOUT
+    if not math.isfinite(budget):
+        # NaN would defeat `remaining <= 0`; +/-inf would defeat wall deadline.
         budget = DEFAULT_TIMEOUT
     if budget <= 0:
         budget = 0.001
