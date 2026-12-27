@@ -1,0 +1,115 @@
+"""Canonical, deterministic error code catalog and safe error formatting.
+
+Error codes identify a failure stage and a deterministic remediation. They never
+authorize execution, never prove a remote side effect, and never disclose
+credentials or raw configuration secrets.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+CATALOG_SCHEMA = "aep-error-catalog-v1"
+
+# (code, stage, severity, reason, suggested_action, external_side_effect)
+_CATALOG_ROWS = (
+    ("AEP-G1-001", "G1", "FAIL", "Model configuration tuple failed strict type or schema validation.",
+     "Fix the tuple fields and rerun configuration validation; no model call was made.", "none"),
+    ("AEP-G1-002", "G1", "FAIL", "Duplicate JSON key detected in model admission material.",
+     "Remove duplicate keys from the JSON input and retry admission.", "none"),
+    ("AEP-G1-003", "G1", "FAIL", "Model configuration is absent from the exact admission registry.",
+     "Register an exact 9-field config tuple through human authorization.", "none"),
+    ("AEP-G1-004", "G1", "FAIL", "Runtime identity does not match admitted configuration.",
+     "Verify model configuration and rerun admission.", "none"),
+    ("AEP-G1-005", "G1", "FAIL", "Runtime evidence changed between pre-flight and post-flight checks.",
+     "Freeze the endpoint/model and rerun the request from a clean state.", "uncertain"),
+    ("AEP-G2-001", "G2", "FAIL", "Anchor Pack pointer is missing, unreadable, or not valid JSON.",
+     "Restore the pointer from a verified content-addressed manifest.", "none"),
+    ("AEP-G2-002", "G2", "FAIL", "Anchor Pack digest does not match the referenced immutable file.",
+     "Reject the pack; regenerate from source and republish with a newer revision.", "none"),
+    ("AEP-G2-003", "G2", "FAIL", "Anchor Pack revision is stale or incomparable with the current pointer.",
+     "Use a strictly newer revision or identical content with an identical manifest digest.", "none"),
+    ("AEP-G2-004", "G2", "FAIL", "Anchor Pack manifest exceeds bounded read limits or omits honesty flags.",
+     "Repair the manifest with explicit cross_lane_isolation_proven and bounded size.", "none"),
+    ("AEP-G3-001", "G3", "FAIL", "Review Transport ACK is not an exact full-string match for 收到 k/N.",
+     "Resend the exact expected ACK text for the current expected_revision.", "none"),
+    ("AEP-G3-002", "G3", "FAIL", "Review Transport expected_revision CAS mismatch.",
+     "Read the current state and reissue the transition against the observed revision.", "none"),
+    ("AEP-G3-003", "G3", "FAIL", "Review Transport lock could not be acquired within the bounded timeout.",
+     "Retry after the competing writer releases the OS lock; do not widen the timeout.", "none"),
+    ("AEP-G3-004", "G3", "FAIL", "Review Transport state file is corrupt or contains an illegal transition.",
+     "Quarantine the state and restore from the last verified checkpoint.", "none"),
+    ("AEP-DIAG-001", "DIAG", "FAIL", "Red-line file hash differs from the release baseline.",
+     "Halt release work; restore the exact baseline file before any further edits.", "none"),
+    ("AEP-DIAG-002", "DIAG", "FAIL", "Governance SCHEMA constant is missing or changed.",
+     "Restore the SCHEMA identifier; do not modify it in feature branches.", "none"),
+    ("AEP-DIAG-003", "DIAG", "WARN", "One or more canonical JSON Schema files are missing or unreadable.",
+     "Restore the schema file from the exact release commit.", "none"),
+    ("AEP-DIAG-004", "DIAG", "WARN", "Lock residue detected in the inspected root.",
+     "Inspect for a live writer before removing stale locks; never kill by name or PID.", "none"),
+    ("AEP-DIAG-005", "DIAG", "FAIL", "Evidence coverage is incomplete or the gate log contains a non-known failure.",
+     "Collect the missing evidence and rerun the exact commit gate; do not modify tests to pass.", "none"),
+    ("AEP-DIAG-006", "DIAG", "FAIL", "Release preflight is blocked by red-line diff or baseline mismatch.",
+     "Stay on the current commit and escalate to human authorization.", "none"),
+)
+
+ERROR_CATALOG: dict[str, dict[str, str]] = {
+    code: {
+        "code": code,
+        "stage": stage,
+        "severity": severity,
+        "reason": reason,
+        "suggested_action": suggested_action,
+        "external_side_effect": side_effect,
+    }
+    for code, stage, severity, reason, suggested_action, side_effect in _CATALOG_ROWS
+}
+
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)\b(authorization|bearer|api[_-]?key|token|secret|password|passwd)\b\s*[:=]\s*\S+"),
+    re.compile(r"(?i)Bearer\s+[A-Za-z0-9._~+/-]+=*"),
+)
+
+
+def catalog() -> dict[str, Any]:
+    """Return a deterministic copy of the error catalog."""
+    return {"schema": CATALOG_SCHEMA, "codes": [ERROR_CATALOG[c] for c in sorted(ERROR_CATALOG)]}
+
+
+def redact(text: Any) -> str:
+    """Remove credential-looking substrings from diagnostic output."""
+    s = str(text)
+    for pattern in _SECRET_PATTERNS:
+        s = pattern.sub("<redacted>", s)
+    return s
+
+
+def format_error(
+    code: str,
+    *,
+    expected: Any = None,
+    observed: Any = None,
+    decision: str = "DENIED",
+    detail: str | None = None,
+) -> str:
+    """Render a structured, actionable error block without leaking secrets."""
+    if code not in ERROR_CATALOG:
+        raise KeyError(f"unknown error code: {code}")
+    entry = ERROR_CATALOG[code]
+    lines = [
+        f"{entry['code']}: {code.split('-', 2)[-1].replace('_', ' ')}",
+        "Stage: " + entry["stage"],
+        "Decision: " + decision,
+    ]
+    if expected is not None:
+        lines.append("Expected:\n  " + redact(expected))
+    if observed is not None:
+        lines.append("Observed:\n  " + redact(observed))
+    lines.append("Reason: " + entry["reason"])
+    if detail:
+        lines.append("Detail: " + redact(detail))
+    lines.append("Suggested action: " + entry["suggested_action"])
+    lines.append("External side effect (known): " + entry["external_side_effect"])
+    lines.append("No task execution was authorized.")
+    return "\n".join(lines)

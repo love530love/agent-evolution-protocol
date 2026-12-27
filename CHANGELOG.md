@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.8.1 — Read-Only Diagnostics & Evidence Integrity (R21)
+
+Pure-stdlib, read-only additions only; zero production behavior changes and zero
+modifications to protected red-line files. No auto-dispatch, auto-merge or
+auto-release capability is added.
+
+- **Governance doctor (`aep doctor --governance`)**: schema
+  `aep-governance-doctor-v1`. Reports red-line SHA-256 against the v0.8.0
+  baseline, `safety_gate.SCHEMA` via AST parsing, seven canonical JSON Schema
+  digests, model-admission config validity, lock residue, content-addressed
+  Anchor Pack pointer integrity and G3 state sanity. Read-only with `mutations: []`;
+  exits 2 only on FAIL.
+- **Canonical error catalog (`diagnostics/error_codes.py`)**: schema
+  `aep-error-catalog-v1`; structured `format_error` includes code, stage,
+  decision, expected/observed, reason, suggested action, known external side
+  effect and credential redaction.
+- **Evidence coverage (`diagnostics/evidence.py`)**: schema
+  `aep-evidence-coverage-v1`. Deterministic `classify_gate_log` marks
+  `KNOWN_RACE_PASS_WITH_NOTE` only when the sole failure is
+  `tests/test_coord_live.py:168`; any other or unparsable failure blocks.
+- **Independent review helpers (`aep review bundle`, `aep review lint`)**:
+  byte-bounded exact-commit review chunks with red-line hashes and `收到 k/N`
+  protocol headers; offline structural verdict validator.
+- **Read-only release preflight (`aep release check`)**: schema
+  `aep-release-check-v1`. Checks red-line diff, SCHEMA constant and evidence
+  coverage; never pushes, tags, merges or publishes; human authorization stays
+  mandatory.
+
 ## 0.8.0 — Multi-Vendor Readiness Hardening (R19)
 
 Adds three optional, offline, stdlib-only governance tools (approved by two

@@ -655,7 +655,56 @@ def audit(args: argparse.Namespace) -> None:
         raise ProtocolError("ledger audit failed")
 
 
-def coord_doctor(args: argparse.Namespace) -> None:
+def run_governance_doctor(args: argparse.Namespace) -> int:
+    from agent_evolution_protocol.diagnostics import doctor as governance_doctor
+    repo_root = getattr(args, "repo_root", None)
+    root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[2]
+    workspace = getattr(args, "workspace", None)
+    coord = getattr(args, "coord_root", None)
+    report = governance_doctor.run_doctor(
+        root,
+        workspace=Path(workspace) if workspace else None,
+        coord_root=Path(coord) if coord else None,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    return 2 if report["status"] == "FAIL" else 0
+
+
+def run_review_bundle(args: argparse.Namespace) -> int:
+    from agent_evolution_protocol.diagnostics import review_bundle
+    repo_root = getattr(args, "repo_root", None)
+    root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[2]
+    report = review_bundle.build_review_bundle(
+        root, commit=args.commit, split_bytes=args.split_bytes, max_chunks=args.max_chunks,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def run_verdict_lint(args: argparse.Namespace) -> int:
+    from agent_evolution_protocol.diagnostics import verdict_lint
+    report = verdict_lint.lint_verdict(Path(args.verdict_file), commit=getattr(args, "commit", None))
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    return 2 if report["status"] == "FAIL" else 0
+
+
+def run_release_check(args: argparse.Namespace) -> int:
+    from agent_evolution_protocol.diagnostics import release_check
+    repo_root = getattr(args, "repo_root", None)
+    root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[2]
+    report = release_check.run_release_check(
+        root, base_commit=args.base_commit,
+        pytest_log=Path(args.pytest_log) if getattr(args, "pytest_log", None) else None,
+        unittest_log=Path(args.unittest_log) if getattr(args, "unittest_log", None) else None,
+        schema_log=Path(args.schema_log) if getattr(args, "schema_log", None) else None,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    return 2 if report["decision"] == "BLOCKED" else 0
+
+
+def coord_doctor(args: argparse.Namespace) -> int | None:
+    if getattr(args, "governance", False):
+        return run_governance_doctor(args)
     root = coord_root(args)
     if getattr(args, "windows_probe", False):
         from agent_evolution_protocol.coordination import windows_probe_doctor
@@ -5827,7 +5876,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     doctor_cmd.add_argument("--windows-probe", action="store_true",
                             help="read-only Windows environment probe: UIA, RapidOCR/screenshot, clipboard, PowerShell policy, roles.json health")
+    doctor_cmd.add_argument("--governance", action="store_true",
+                            help="read-only governance diagnostics: red-line hashes, SCHEMA constant, canonical schemas, lock residue, Anchor Pack pointers and G3 states")
+    doctor_cmd.add_argument("--repo-root", type=Path, help="repository root for --governance (default: package install root)")
+    doctor_cmd.add_argument("--workspace", type=Path, help="workspace root for --governance Anchor Pack pointer checks")
     doctor_cmd.set_defaults(func=coord_doctor)
+    review = commands.add_parser("review", help="read-only independent review helpers")
+    review_actions = review.add_subparsers(dest="review_action", required=True)
+    bundle = review_actions.add_parser("bundle", description="Generate byte-bounded exact-commit review chunks with red-line hashes and 收到 k/N protocol headers.")
+    bundle.add_argument("--commit", required=True, help="exact commit SHA to review")
+    bundle.add_argument("--split-bytes", type=int, default=2800)
+    bundle.add_argument("--max-chunks", type=int, default=64)
+    bundle.add_argument("--repo-root", type=Path)
+    bundle.set_defaults(func=run_review_bundle)
+    lint = review_actions.add_parser("lint", description="Offline structural validation of an independent AI verdict file.")
+    lint.add_argument("verdict_file", type=Path)
+    lint.add_argument("--commit", help="exact commit hash that must appear in the verdict")
+    lint.set_defaults(func=run_verdict_lint)
+    release = commands.add_parser("release", help="read-only release preflight; never publishes")
+    release_actions = release.add_subparsers(dest="release_action", required=True)
+    release_check_cmd = release_actions.add_parser("check", description="Read-only red-line diff, SCHEMA and evidence coverage preflight; human authorization remains mandatory.")
+    release_check_cmd.add_argument("--base", "--base-commit", dest="base_commit", required=True)
+    release_check_cmd.add_argument("--pytest-log", type=Path)
+    release_check_cmd.add_argument("--unittest-log", type=Path)
+    release_check_cmd.add_argument("--schema-log", type=Path)
+    release_check_cmd.add_argument("--repo-root", type=Path)
+    release_check_cmd.set_defaults(func=run_release_check)
     workspace = commands.add_parser("workspace-init", description="Initialise a workspace: write .aep/workspace.json, AEP_JOIN.md and (with --agents-md) an AGENTS.md join block; optionally scaffold coordination shared/roles.json with --roles-scaffold."); workspace.add_argument("--workspace"); workspace.add_argument("--coord-dir"); workspace.add_argument("--kernel-dir"); workspace.add_argument("--default-task"); workspace.add_argument("--agents-md", action="store_true"); workspace.add_argument("--roles-scaffold", action="store_true", help="also write a default coordination shared/roles.json (commander/executor/catfish pools) when absent"); workspace.add_argument("--commander", default=None, help="with --roles-scaffold: agent to declare as commander candidate"); workspace.set_defaults(func=workspace_init)
     inspect = commands.add_parser("inspect", description="Read-only system inspection: sessions, unread mail, wake queue, stale wake requests and recent kernel checkpoints."); inspect.add_argument("--stale-wake-hours", type=float, default=24); inspect.add_argument("--checkpoint-limit", type=int, default=5); inspect.add_argument("--markdown", action="store_true"); inspect.set_defaults(func=inspect_system)
     join = commands.add_parser("join", description="Join the workspace collaboration as one agent: prints the continuation plan, unread mail digest, claim guidance and join verdict (JSON or --markdown)."); join.add_argument("--agent", required=True); join.add_argument("--task"); join.add_argument("--workspace"); join.add_argument("--requested-session-id"); join.add_argument("--allow-new-session", action="store_true"); join.add_argument("--markdown", action="store_true"); join.set_defaults(func=join_agent)
