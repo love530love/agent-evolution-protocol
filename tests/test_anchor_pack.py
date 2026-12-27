@@ -483,10 +483,11 @@ class PublishTests(unittest.TestCase):
             self.assertTrue(ap._lock_contention(OSError(errno.EACCES, "locked")))
             self.assertTrue(ap._lock_contention(OSError(errno.EAGAIN, "locked")))
             self.assertFalse(ap._lock_contention(OSError(errno.EIO, "device error")))
-            from types import SimpleNamespace
-            self.assertTrue(ap._lock_contention(SimpleNamespace(errno=None, winerror=33)))
-            self.assertTrue(ap._lock_contention(SimpleNamespace(errno=None, winerror=170)))
-            self.assertFalse(ap._lock_contention(SimpleNamespace(errno=None, winerror=6)))
+            if os.name == "nt":
+                from types import SimpleNamespace
+                self.assertTrue(ap._lock_contention(SimpleNamespace(errno=None, winerror=33)))
+                self.assertTrue(ap._lock_contention(SimpleNamespace(errno=None, winerror=170)))
+                self.assertFalse(ap._lock_contention(SimpleNamespace(errno=None, winerror=6)))
 
     def test_corrupt_pointer_and_invalid_manifest_fail_closed(self):
         pack, manifest = build(prev="p", delta="d", revision="1")

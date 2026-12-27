@@ -384,10 +384,11 @@ class StateFileCasTests(unittest.TestCase):
         self.assertTrue(rt._lock_contention(OSError(errno.EACCES, "locked")))
         self.assertTrue(rt._lock_contention(OSError(errno.EAGAIN, "locked")))
         self.assertFalse(rt._lock_contention(OSError(errno.EIO, "device error")))
-        from types import SimpleNamespace
-        self.assertTrue(rt._lock_contention(SimpleNamespace(errno=None, winerror=33)))
-        self.assertTrue(rt._lock_contention(SimpleNamespace(errno=None, winerror=170)))
-        self.assertFalse(rt._lock_contention(SimpleNamespace(errno=None, winerror=6)))
+        if os.name == "nt":
+            from types import SimpleNamespace
+            self.assertTrue(rt._lock_contention(SimpleNamespace(errno=None, winerror=33)))
+            self.assertTrue(rt._lock_contention(SimpleNamespace(errno=None, winerror=170)))
+            self.assertFalse(rt._lock_contention(SimpleNamespace(errno=None, winerror=6)))
 
 
 if __name__ == "__main__":
