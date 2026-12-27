@@ -19,9 +19,11 @@ SRC = ROOT / "src"
 def run_cli(args, cwd=None):
     env = os.environ.copy()
     env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run(
         [sys.executable, "-B", "-m", "agent_evolution_protocol", *args],
-        cwd=str(cwd or ROOT), env=env, capture_output=True, text=True, timeout=120,
+        cwd=str(cwd or ROOT), env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=120,
     )
 
 
@@ -385,6 +387,7 @@ class PublishTests(unittest.TestCase):
             out = Path(tmp) / "packs"
             env = os.environ.copy()
             env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+            env["PYTHONIOENCODING"] = "utf-8"
             holder = subprocess.Popen(
                 [sys.executable, "-B", "-c", holder_script, str(out)],
                 cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -480,12 +483,10 @@ class PublishTests(unittest.TestCase):
             self.assertTrue(ap._lock_contention(OSError(errno.EACCES, "locked")))
             self.assertTrue(ap._lock_contention(OSError(errno.EAGAIN, "locked")))
             self.assertFalse(ap._lock_contention(OSError(errno.EIO, "device error")))
-            win = OSError("locked")
-            win.winerror = 33
-            self.assertTrue(ap._lock_contention(win))
-            win_other = OSError("bad handle")
-            win_other.winerror = 6
-            self.assertFalse(ap._lock_contention(win_other))
+            from types import SimpleNamespace
+            self.assertTrue(ap._lock_contention(SimpleNamespace(errno=None, winerror=33)))
+            self.assertTrue(ap._lock_contention(SimpleNamespace(errno=None, winerror=170)))
+            self.assertFalse(ap._lock_contention(SimpleNamespace(errno=None, winerror=6)))
 
     def test_corrupt_pointer_and_invalid_manifest_fail_closed(self):
         pack, manifest = build(prev="p", delta="d", revision="1")

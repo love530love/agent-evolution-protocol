@@ -24,9 +24,11 @@ VERDICT = "总体判断：方向成立。\n" + ("详细论证内容。" * 20) + 
 def run_cli(args, cwd=None):
     env = os.environ.copy()
     env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run(
         [sys.executable, "-B", "-m", "agent_evolution_protocol", *args],
-        cwd=str(cwd or ROOT), env=env, capture_output=True, text=True, timeout=120,
+        cwd=str(cwd or ROOT), env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=120,
     )
 
 
@@ -292,6 +294,7 @@ class StateFileCasTests(unittest.TestCase):
             rt.create_state_file(path, tag_prefix="R19", package_sha256=PKG, total_chunks=1)
             env = os.environ.copy()
             env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+            env["PYTHONIOENCODING"] = "utf-8"
             holder = subprocess.Popen(
                 [sys.executable, "-B", "-c", holder_script, str(path)],
                 cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -381,12 +384,10 @@ class StateFileCasTests(unittest.TestCase):
         self.assertTrue(rt._lock_contention(OSError(errno.EACCES, "locked")))
         self.assertTrue(rt._lock_contention(OSError(errno.EAGAIN, "locked")))
         self.assertFalse(rt._lock_contention(OSError(errno.EIO, "device error")))
-        win = OSError("locked")
-        win.winerror = 33
-        self.assertTrue(rt._lock_contention(win))
-        win_other = OSError("bad handle")
-        win_other.winerror = 6
-        self.assertFalse(rt._lock_contention(win_other))
+        from types import SimpleNamespace
+        self.assertTrue(rt._lock_contention(SimpleNamespace(errno=None, winerror=33)))
+        self.assertTrue(rt._lock_contention(SimpleNamespace(errno=None, winerror=170)))
+        self.assertFalse(rt._lock_contention(SimpleNamespace(errno=None, winerror=6)))
 
 
 if __name__ == "__main__":

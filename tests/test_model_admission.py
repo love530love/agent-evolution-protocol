@@ -59,9 +59,11 @@ def registry(*entries):
 def run_cli(args, cwd=None):
     env = os.environ.copy()
     env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run(
         [sys.executable, "-B", "-m", "agent_evolution_protocol", *args],
-        cwd=str(cwd or ROOT), env=env, capture_output=True, text=True, timeout=120,
+        cwd=str(cwd or ROOT), env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=120,
     )
 
 
