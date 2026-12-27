@@ -693,9 +693,18 @@ class R16VersionAndProvenanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
             exe = Path(td) / "aep-winprobe.exe"
             exe.write_bytes(b"MZ fake binary for hash test" * 100)
-            digest = mod.write_and_verify_sums(exe, Path(td) / "SHA256SUMS")
+            sums_path = Path(td) / "SHA256SUMS"
+            digest = mod.write_and_verify_sums(exe, sums_path)
             self.assertEqual(digest, winprobe.sha256_file(exe))
+            # Exact LF bytes (cross-platform `sha256sum -c` compatible, zero CR bytes).
+            self.assertEqual(sums_path.read_bytes(), f"{digest}  aep-winprobe.exe\n".encode("ascii"))
+            self.assertNotIn(b"\r", sums_path.read_bytes())
             self.assertEqual(mod.main(["--repo-root", str(REPO_ROOT), "--exe", str(exe)]), 0)
+            # CRLF checksum file must be rejected by strict verification (never masked by universal newlines).
+            sums_path.write_bytes(f"{digest}  aep-winprobe.exe\r\n".encode("ascii"))
+            with self.assertRaises(SystemExit):
+                mod.main(["--repo-root", str(REPO_ROOT), "--exe", str(exe)])
+            mod.write_and_verify_sums(exe, sums_path)
             exe.write_bytes(exe.read_bytes() + b"tampered")
             with self.assertRaises(SystemExit):
                 mod.main(["--repo-root", str(REPO_ROOT), "--exe", str(exe)])

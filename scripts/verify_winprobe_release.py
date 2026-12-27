@@ -63,15 +63,16 @@ def check_versions(repo_root: Path, expected: str = "0.2.0") -> dict:
 
 def write_and_verify_sums(exe: Path, out_sums: Path) -> str:
     digest = sha256_file(exe)
-    out_sums.write_text(f"{digest}  {exe.name}\n", encoding="ascii")
-    # Re-read and verify SHA256SUMS independently of the in-memory digest.
-    lines = out_sums.read_text(encoding="ascii").splitlines()
-    if len(lines) != 1:
-        raise SystemExit("SHA256SUMS must have exactly one entry")
-    recorded_hash, recorded_name = lines[0].split("  ", 1)
+    expected_bytes = f"{digest}  {exe.name}\n".encode("ascii")
+    # Explicit newline="\n": Windows default text write would emit CRLF, which breaks
+    # `sha256sum -c` on Git Bash / Linux / macOS (CR becomes part of filename).
+    with open(out_sums, "wb") as raw_out:
+        raw_out.write(expected_bytes)
+    # Re-read raw bytes (no universal-newline hiding of \r) and verify byte-for-byte.
+    actual_raw = out_sums.read_bytes()
     actual = sha256_file(exe)
-    if recorded_name != exe.name or recorded_hash != actual or len(recorded_hash) != 64:
-        raise SystemExit("SHA256SUMS does not match built binary hash")
+    if b"\r" in actual_raw or actual_raw != f"{actual}  {exe.name}\n".encode("ascii"):
+        raise SystemExit("SHA256SUMS raw LF bytes do not match built binary hash")
     return actual
 
 
@@ -93,9 +94,9 @@ def main(argv=None) -> int:
             digest = write_and_verify_sums(exe, exe.parent / "SHA256SUMS")
         else:
             digest = sha256_file(exe)
-            sums = (exe.parent / "SHA256SUMS").read_text(encoding="ascii")
-            if f"{digest}  {exe.name}\n" not in sums:
-                raise SystemExit("SHA256SUMS file mismatch with binary")
+            sums_raw = (exe.parent / "SHA256SUMS").read_bytes()
+            if b"\r" in sums_raw or sums_raw != f"{digest}  {exe.name}\n".encode("ascii"):
+                raise SystemExit("SHA256SUMS file raw LF bytes mismatch with binary")
         if args.expect_sha256 and digest != args.expect_sha256.lower():
             raise SystemExit(f"SHA-256 mismatch: expected {args.expect_sha256}, got {digest}")
         report["exe"] = str(exe)

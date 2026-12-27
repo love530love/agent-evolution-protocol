@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.7.33 — Cross-platform LF-only SHA256SUMS Checksum Format Hotfix
+
+Supersedes `0.7.32` with a one-line interoperability fix in `scripts/verify_winprobe_release.py`
+(discovered by running real GNU `sha256sum -c` on the CI-published `winprobe-v0.2.0` assets):
+
+- On Windows CI, `Path.write_text(..., encoding="ascii")` defaulted to `newline=None`, emitting
+  CRLF (`\r\n`) line endings in `SHA256SUMS`. GNU `sha256sum -c` on Git Bash / Linux / macOS then
+  failed (`No such file or directory`) because `\r` was treated as part of the filename.
+  Python's universal-newline `read_text` masked the issue during the in-workflow self-check.
+- Fix: write raw ASCII bytes `f"{digest}  {exe.name}\n".encode("ascii")` and verify raw bytes
+  (`read_bytes()`, asserting no `b"\r"` and exact byte equality with the binary's SHA-256).
+- Added regression assertions for exact LF bytes and explicit rejection of CRLF `SHA256SUMS`.
+- The Rust sidecar binary itself is unchanged (`tool_version` stays `0.2.0`, schema stays
+  `aep-winprobe-v1`); `winprobe-v0.2.0` CI-built & SLSA-attested binary remains valid and
+  authoritative (`SHA-256 e9d7d6833bd929a083d8d9767065c4201b1e3ef30f6cca9c6fd86ffa926a4782`).
+
 ## 0.7.32 — aep-winprobe v0.2.0 Hardening and SLSA Build Provenance (R16)
 
 Implements the dual-AI approved R16 scope on top of `0.7.31` (branch review and full
