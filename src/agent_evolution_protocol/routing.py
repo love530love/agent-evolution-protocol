@@ -139,25 +139,29 @@ def classify_intent(intent: str, *, task: str = "", config: dict | None = None) 
     }
 
 
-def classify_intent_with_proposal(intent: str, *, task: str = "", config: dict | None = None,
-                                  propose=None) -> dict:
-    """Deterministic verdict first; a proposal may only fill a gap, never widen the answer.
+def _rejected_proposal_verdict(intent: str, *, task: str, config: dict | None,
+                               reason: str, admission: dict | None = None) -> dict:
+    verdict = classify_intent(intent, task=task, config=config)
+    proposal = {"applied": False, "scenario": None, "reason": reason, "source": None}
+    if admission is not None:
+        proposal["admission"] = admission
+    verdict["proposal"] = proposal
+    return verdict
 
-    `propose` is injected — this module imports no model and opens no socket, so the default
-    path stays deterministic and testable. It is consulted on exactly one branch: when the
-    rule engine matched nothing. That is the only place it has information the rules lack.
 
-    Four vetoes survive, because a generator has no channel for them:
-      1. `read_only_explicit` — the user wrote "do not upload". A model reading the noun
-         misses the negation (measured: 4 of 8 such phrases misread), so we do not ask it.
-      2. `ambiguity` — conflicting intents need a human, not a guess.
-      3. unknown scenario names — a proposal outside KEYWORDS is discarded, not mapped.
-      4. write proposals keep `requires_clarification` — a guessed write is confirmed once.
-         Read-only proposals clear it, because getting those wrong costs a no-op.
-    """
+def _run_proposal_pipeline(intent: str, *, task: str = "", config: dict | None = None,
+                           propose=None, admission: dict | None = None,
+                           request_config_digest: str | None = None,
+                           legacy_unadmitted: bool = False) -> dict:
     verdict = classify_intent(intent, task=task, config=config)
     proposal = {"applied": False, "scenario": None, "reason": "not-consulted", "source": None}
     verdict["proposal"] = proposal
+    if admission is not None:
+        proposal["admission"] = admission
+    if request_config_digest is not None:
+        proposal["request_config_digest"] = request_config_digest
+    if legacy_unadmitted:
+        proposal["legacy_unadmitted"] = True
     if propose is None:
         return verdict
     # Ordered most-specific first: an audit trail that says "rules matched" when the real
@@ -203,3 +207,133 @@ def classify_intent_with_proposal(intent: str, *, task: str = "", config: dict |
     else:
         verdict["requires_clarification"] = False
     return verdict
+
+
+def classify_intent_with_proposal(intent: str, *, task: str = "", config: dict | None = None,
+                                  propose=None, admission_registry: dict | None = None,
+                                  model_config: dict | None = None,
+                                  legacy_unadmitted: bool = False) -> dict:
+    """Deterministic verdict first; a proposal may only fill a gap, never widen the answer.
+
+    ``propose`` is injected — this module imports no model and opens no socket, so the default
+    path stays deterministic and testable. It is consulted on exactly one branch: when the
+    rule engine matched nothing. That is the only place it has information the rules lack.
+
+    Four vetoes survive, because a generator has no channel for them:
+      1. ``read_only_explicit`` — the user wrote "do not upload". A model reading the noun
+         misses the negation (measured: 4 of 8 such phrases misread), so we do not ask it.
+      2. ``ambiguity`` — conflicting intents need a human, not a guess.
+      3. unknown scenario names — a proposal outside KEYWORDS is discarded, not mapped.
+      4. write proposals keep ``requires_clarification`` — a guessed write is confirmed once.
+         Read-only proposals clear it, because getting those wrong costs a no-op.
+
+    Production calls with ``propose`` must supply an exact-tuple admission registry and
+    model config (fail-closed otherwise) and the proposer must expose the matching
+    ``request_config``. ``legacy_unadmitted=True`` is an explicit offline-evaluation/test
+    escape hatch only; production CLI paths never pass it.
+    """
+    if propose is None:
+        return _run_proposal_pipeline(intent, task=task, config=config, propose=None)
+    if legacy_unadmitted:
+        return _run_proposal_pipeline(intent, task=task, config=config, propose=propose,
+                                      legacy_unadmitted=True)
+    from .coordination import model_admission
+
+    if admission_registry is None:
+        return _rejected_proposal_verdict(
+            intent, task=task, config=config,
+            reason="proposer-not-admitted:missing_registry",
+            admission={"schema": model_admission.VERDICT_SCHEMA, "admitted": False,
+                       "reason": "missing_registry", "admission_id": None,
+                       "config_digest": None, "normalized_config": None})
+    if model_config is None:
+        return _rejected_proposal_verdict(
+            intent, task=task, config=config,
+            reason="proposer-not-admitted:missing_model_config",
+            admission={"schema": model_admission.VERDICT_SCHEMA, "admitted": False,
+                       "reason": "missing_model_config", "admission_id": None,
+                       "config_digest": None, "normalized_config": None})
+    admission = model_admission.check_admission(admission_registry, model_config)
+    if not admission["admitted"]:
+        return _rejected_proposal_verdict(
+            intent, task=task, config=config,
+            reason=f"proposer-not-admitted:{admission['reason']}", admission=admission)
+    request_config = getattr(propose, "request_config", None)
+    if not isinstance(request_config, dict):
+        return _rejected_proposal_verdict(
+            intent, task=task, config=config, reason="proposer-config-unbound",
+            admission=admission)
+    try:
+        normalized_request = model_admission.normalize_config(request_config)
+    except model_admission.AdmissionError:
+        return _rejected_proposal_verdict(
+            intent, task=task, config=config, reason="proposer-config-mismatch",
+            admission=admission)
+    request_digest = model_admission.config_digest(normalized_request)
+    if (normalized_request != admission["normalized_config"]
+            or request_digest != admission["config_digest"]):
+        return _rejected_proposal_verdict(
+            intent, task=task, config=config, reason="proposer-config-mismatch",
+            admission=admission)
+    return _run_proposal_pipeline(intent, task=task, config=config, propose=propose,
+                                  admission=admission, request_config_digest=request_digest)
+
+
+def _unpack_factory_result(built):
+    if isinstance(built, (tuple, list)) and len(built) == 2:
+        fn, request_config = built
+    elif hasattr(built, "propose") and hasattr(built, "request_config"):
+        fn, request_config = built.propose, built.request_config
+    else:
+        return None, None
+    if not callable(fn) or not isinstance(request_config, dict):
+        return None, None
+    return fn, request_config
+
+
+def classify_intent_with_admitted_proposal(intent: str, *, task: str = "",
+                                           config: dict | None = None, registry,
+                                           model_config, propose_factory) -> dict:
+    """Production admission-gated path: verify config, then bind the actual request.
+
+    ``propose_factory(normalized_config)`` must return ``(propose_callable, request_config)``
+    (or an object with ``.propose`` and ``.request_config``).  The host re-normalizes and
+    hashes ``request_config`` itself; any mismatch with the admitted tuple fails closed
+    without calling the proposer.
+    """
+    from .coordination import model_admission
+
+    admission = model_admission.check_admission(registry, model_config)
+    if not admission["admitted"]:
+        return _rejected_proposal_verdict(
+            intent, task=task, config=config,
+            reason=f"proposer-not-admitted:{admission['reason']}", admission=admission)
+    if not callable(propose_factory):
+        return _rejected_proposal_verdict(
+            intent, task=task, config=config, reason="proposer-factory-invalid",
+            admission=admission)
+    try:
+        built = propose_factory(dict(admission["normalized_config"]))
+    except Exception as exc:
+        return _rejected_proposal_verdict(
+            intent, task=task, config=config,
+            reason=f"proposer-failed:{exc.__class__.__name__}", admission=admission)
+    propose, request_config = _unpack_factory_result(built)
+    if propose is None:
+        return _rejected_proposal_verdict(
+            intent, task=task, config=config, reason="proposer-factory-invalid",
+            admission=admission)
+    try:
+        normalized_request = model_admission.normalize_config(request_config)
+    except model_admission.AdmissionError:
+        return _rejected_proposal_verdict(
+            intent, task=task, config=config, reason="proposer-config-mismatch",
+            admission=admission)
+    request_digest = model_admission.config_digest(normalized_request)
+    if (normalized_request != admission["normalized_config"]
+            or request_digest != admission["config_digest"]):
+        return _rejected_proposal_verdict(
+            intent, task=task, config=config, reason="proposer-config-mismatch",
+            admission=admission)
+    return _run_proposal_pipeline(intent, task=task, config=config, propose=propose,
+                                  admission=admission, request_config_digest=request_digest)

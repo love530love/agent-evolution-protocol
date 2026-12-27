@@ -2,6 +2,8 @@
 
 红皇后—鲶鱼—创造性破坏：多 Agent 自治协作与进化体系。
 
+[多厂商多 Agent 就绪加固（v0.8.0）](docs/MULTI_VENDOR_HARDENING_v0.8.0.zh-CN.md)：新增三项离线、纯标准库治理工具——`coord-model-admission`（精确配置元组模型准入注册表与 fail-closed 门禁，`aep route --propose` 现须提供 `--admission-registry` 与 `--model-config`）、`coord-review-state`（分块评审传输状态机与排他锁 CAS 状态文件）、`coord-anchor-pack`（内容寻址不可变 Anchor Pack 与两级词面防污染扫描）。不开放生产自动派工、自动合码或自动发布；模型准入仅允许受控 advisory 路径，不等于执行授权。
+
 [验证结果接力](docs/VALIDATION_HANDOFF.zh-CN.md)：实际测试的失败、成功和晋级受阻都会留下绑定成员与阶段的不可覆盖回执；接替者的 `brief` 自动带上同阶段失败证据。同一提案禁止并发验证，运行中断且无回执时阻止盲目重跑；`validation-runs --id <ID>` 可只读核查。
 
 [接力归属与历史回执](docs/HANDOFF_OWNERSHIP.zh-CN.md)：区分目标认领、他人认领、过期和释放；保留历史 ACK，但不以此冒充完成或触发重发。

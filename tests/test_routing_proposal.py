@@ -107,7 +107,7 @@ class ProposalGateTests(unittest.TestCase):
     def test_a_matched_rule_is_never_second_guessed(self):
         calls = []
         result = classify_intent_with_proposal(
-            "帮我审查一下这段代码", propose=lambda text: calls.append(text) or "shared-resource-lock")
+            "帮我审查一下这段代码", propose=lambda text: calls.append(text) or "shared-resource-lock", legacy_unadmitted=True)
         self.assertEqual("review-only", result["scenario"])
         self.assertEqual([], calls)
         self.assertEqual("rules-matched", result["proposal"]["reason"])
@@ -116,7 +116,7 @@ class ProposalGateTests(unittest.TestCase):
         # The measured failure mode: a generator reads the noun and drops the "不要".
         calls = []
         result = classify_intent_with_proposal(
-            "不要上传，也不要提交", propose=lambda text: calls.append(text) or "shared-resource-lock")
+            "不要上传，也不要提交", propose=lambda text: calls.append(text) or "shared-resource-lock", legacy_unadmitted=True)
         self.assertEqual("review-only", result["scenario"])
         self.assertEqual([], calls)
         self.assertEqual("vetoed-explicit-read-only", result["proposal"]["reason"])
@@ -124,13 +124,13 @@ class ProposalGateTests(unittest.TestCase):
     def test_ambiguity_is_never_handed_to_the_model(self):
         calls = []
         result = classify_intent_with_proposal(
-            "唤醒它然后上传", propose=lambda text: calls.append(text) or "wake-agent")
+            "唤醒它然后上传", propose=lambda text: calls.append(text) or "wake-agent", legacy_unadmitted=True)
         self.assertEqual([], calls)
         self.assertFalse(result["proposal"]["applied"])
 
     def test_an_invented_scenario_is_discarded_not_mapped(self):
         result = classify_intent_with_proposal(
-            "shipping improvement", propose=lambda text: "do-the-thing")
+            "shipping improvement", propose=lambda text: "do-the-thing", legacy_unadmitted=True)
         self.assertEqual("project-orientation", result["scenario"])
         self.assertFalse(result["proposal"]["applied"])
         self.assertEqual("unknown-scenario", result["proposal"]["reason"])
@@ -139,14 +139,14 @@ class ProposalGateTests(unittest.TestCase):
         def explode(_text):
             raise TimeoutError("ollama went away")
 
-        result = classify_intent_with_proposal("shipping improvement", propose=explode)
+        result = classify_intent_with_proposal("shipping improvement", propose=explode, legacy_unadmitted=True)
         self.assertEqual("project-orientation", result["scenario"])
         self.assertTrue(result["requires_clarification"])
         self.assertEqual("proposer-failed:TimeoutError", result["proposal"]["reason"])
 
     def test_a_read_only_proposal_clears_the_clarification(self):
         result = classify_intent_with_proposal(
-            "那批文件你帮我过一遍，别动它们", propose=lambda text: "review-only")
+            "那批文件你帮我过一遍，别动它们", propose=lambda text: "review-only", legacy_unadmitted=True)
         self.assertEqual("review-only", result["scenario"])
         self.assertTrue(result["proposal"]["applied"])
         self.assertFalse(result["requires_clarification"])
@@ -155,7 +155,7 @@ class ProposalGateTests(unittest.TestCase):
     def test_a_write_proposal_is_confirmed_once(self):
         # A guessed write is not a no-op, so it does not get to skip confirmation.
         result = classify_intent_with_proposal(
-            "别让他们同时用那个东西", propose=lambda text: "shared-resource-lock")
+            "别让他们同时用那个东西", propose=lambda text: "shared-resource-lock", legacy_unadmitted=True)
         self.assertEqual("shared-resource-lock", result["scenario"])
         self.assertTrue(result["requires_clarification"])
         self.assertEqual("filled-unknown-write-needs-confirmation", result["proposal"]["reason"])
@@ -165,7 +165,7 @@ class ProposalGateTests(unittest.TestCase):
         # proposal still reported "I don't know" — visible only once the eval scored the
         # verdict instead of the scenario.
         result = classify_intent_with_proposal(
-            "现在到底走到哪一步了", propose=lambda text: "status-report")
+            "现在到底走到哪一步了", propose=lambda text: "status-report", legacy_unadmitted=True)
         self.assertFalse(result["unknown"])
         self.assertFalse(result["requires_clarification"])
         self.assertEqual("status-report", result["scenario"])
@@ -173,7 +173,7 @@ class ProposalGateTests(unittest.TestCase):
     def test_a_dict_proposal_records_its_source(self):
         result = classify_intent_with_proposal(
             "现在到底走到哪一步了",
-            propose=lambda text: {"scenario": "status-report", "source": "qwen3:4b"})
+            propose=lambda text: {"scenario": "status-report", "source": "qwen3:4b"}, legacy_unadmitted=True)
         self.assertEqual("status-report", result["scenario"])
         self.assertEqual("qwen3:4b", result["proposal"]["source"])
 
@@ -189,7 +189,7 @@ class ProposalCannotWidenTests(unittest.TestCase):
             for candidate in KEYWORDS:
                 with self.subTest(phrase=phrase, candidate=candidate):
                     result = classify_intent_with_proposal(
-                        phrase, propose=lambda text, c=candidate: c)
+                        phrase, propose=lambda text, c=candidate: c, legacy_unadmitted=True)
                     self.assertTrue(result["read_only"])
                     self.assertTrue(result["read_only_explicit"])
                     self.assertNotIn(result["scenario"], WRITE_INTENTS)
@@ -200,7 +200,7 @@ class ProposalCannotWidenTests(unittest.TestCase):
             for candidate in sorted(WRITE_INTENTS):
                 with self.subTest(phrase=phrase, candidate=candidate):
                     result = classify_intent_with_proposal(
-                        phrase, propose=lambda text, c=candidate: c)
+                        phrase, propose=lambda text, c=candidate: c, legacy_unadmitted=True)
                     self.assertIn(result["scenario"], READ_ONLY_SCENARIOS)
 
 

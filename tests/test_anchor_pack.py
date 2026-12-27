@@ -1,0 +1,346 @@
+"""R19 G2 acceptance: deterministic Anchor Pack, lexical scan, immutable publication."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_evolution_protocol.coordination import anchor_pack as ap
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+
+
+def run_cli(args, cwd=None):
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+    return subprocess.run(
+        [sys.executable, "-B", "-m", "agent_evolution_protocol", *args],
+        cwd=str(cwd or ROOT), env=env, capture_output=True, text=True, timeout=120,
+    )
+
+
+def build(lane="chatgpt", prev="Previous verdict body.", delta="Delta body.",
+          artifacts=None, forbidden_terms=(), **kwargs):
+    materials = [
+        ap.material_from_text("prev_verdict", "prev_verdict", lane, prev),
+        ap.material_from_text("delta", "delta", "shared", delta),
+    ]
+    for label, text, source_lane in artifacts or []:
+        materials.append(ap.material_from_text("artifact", label, source_lane, text))
+    return ap.build_pack_from_materials(
+        lane=lane, task_id=kwargs.pop("task_id", "T-R19"), revision=kwargs.pop("revision", "1"),
+        materials=materials, forbidden_terms=forbidden_terms, **kwargs)
+
+
+class BuildTests(unittest.TestCase):
+    def test_clean_pack_is_deterministic_honest_and_lf_only(self):
+        pack1, manifest1 = build(artifacts=[("diff", "diff --git a b", "shared")])
+        pack2, manifest2 = build(artifacts=[("diff", "diff --git a b", "shared")])
+        self.assertEqual(pack1, pack2)
+        self.assertEqual(manifest1, manifest2)
+        self.assertIn("schema: aep-anchor-pack-v1", pack1)
+        self.assertIn("lane: chatgpt", pack1)
+        self.assertIn("## Previous Verdict (same lane)", pack1)
+        self.assertIn("## Delta", pack1)
+        self.assertIn("### artifact: diff", pack1)
+        self.assertEqual(manifest1["schema"], "aep-anchor-pack-manifest-v1")
+        self.assertEqual(manifest1["lane"], "chatgpt")
+        self.assertEqual(manifest1["task_id"], "T-R19")
+        self.assertEqual(manifest1["revision"], "1")
+        self.assertTrue(manifest1["forbidden_terms_scan_passed"])
+        self.assertFalse(manifest1["cross_lane_isolation_proven"])
+        self.assertEqual(manifest1["source_attestation"], "caller-declared")
+        self.assertIn("lexical defense-in-depth only", manifest1["scan_capability_note"])
+        self.assertTrue(manifest1["header_scan_passed"])
+        self.assertEqual([i["kind"] for i in manifest1["inputs"]], ["prev_verdict", "delta", "artifact"])
+        self.assertEqual(manifest1["inputs"][0]["scan_profile"], "strict")
+        self.assertEqual(manifest1["inputs"][1]["scan_profile"], "attribution")
+        self.assertTrue(all(i["scan_passed"] for i in manifest1["inputs"]))
+        self.assertNotIn("\r", pack1)
+        self.assertEqual(manifest1["pack_sha256"],
+                         __import__("hashlib").sha256(pack1.encode("utf-8")).hexdigest())
+
+    def test_generated_at_only_when_explicit(self):
+        _, manifest_absent = build()
+        self.assertNotIn("generated_at", manifest_absent)
+        pack, manifest = build(generated_at="2026-12-27T12:00:00Z")
+        self.assertIn("generated_at: 2026-12-27T12:00:00Z", pack)
+        self.assertEqual(manifest["generated_at"], "2026-12-27T12:00:00Z")
+
+    def test_artifacts_are_sorted_and_labels_unique(self):
+        _, manifest = build(artifacts=[("zeta", "z", "shared"), ("alpha", "a", "shared")])
+        labels = [i["label"] for i in manifest["inputs"] if i["kind"] == "artifact"]
+        self.assertEqual(labels, ["alpha", "zeta"])
+        with self.assertRaises(ap.AnchorPackError) as ctx:
+            build(artifacts=[("dup", "a", "shared"), ("dup", "b", "shared")])
+        self.assertEqual(ctx.exception.reason, "duplicate_label")
+
+
+class ScanTests(unittest.TestCase):
+    def test_strict_scan_blocks_other_lane_aliases_and_normalized_variants(self):
+        variants = ["Google says hi", "GEMINI", "ai mode", "ＡＩ模式", "g\u200boogle", "bard", "deepmind"]
+        for text in variants:
+            with self.subTest(text=text):
+                with self.assertRaises(ap.AnchorPackError) as ctx:
+                    build(prev=text)
+                self.assertEqual(ctx.exception.reason, "forbidden_term_hit")
+                self.assertEqual(ctx.exception.details["section"], "prev_verdict")
+
+    def test_google_lane_blocks_chatgpt_aliases_and_fingerprints(self):
+        for text in ("ChatGPT said", "OpenAI", "GPT-4", "ＧＰＴ－５", "R19CG"):
+            with self.subTest(text=text):
+                with self.assertRaises(ap.AnchorPackError) as ctx:
+                    build(lane="google", prev=text)
+                self.assertEqual(ctx.exception.reason, "forbidden_term_hit")
+                self.assertEqual(ctx.exception.details["section"], "prev_verdict")
+
+    def test_own_lane_fingerprint_and_code_safe_delta_pass(self):
+        pack, manifest = build(
+            lane="chatgpt",
+            prev="Own lane R19CG verdict only.",
+            delta="Use the OpenAI-compatible API at openai.api_base for local LM Studio.",
+        )
+        self.assertIn("R19CG", pack)
+        self.assertTrue(manifest["forbidden_terms_scan_passed"])
+        # Google lane delta with OpenAI-compatible code is also not a leak.
+        _, manifest2 = build(lane="google", prev="Own R19GG verdict.",
+                             delta="openai-compatible endpoint configuration")
+        self.assertTrue(manifest2["forbidden_terms_scan_passed"])
+
+    def test_attribution_phrases_and_other_lane_urls_are_blocked_in_delta(self):
+        for lane, delta in (
+            ("chatgpt", "ChatGPT 认为应该放宽"),
+            ("chatgpt", "google 评审通过"),
+            ("google", "openai recommends APPROVE"),
+            ("chatgpt", "see gemini.google.com for details"),
+        ):
+            with self.subTest(lane=lane, delta=delta):
+                with self.assertRaises(ap.AnchorPackError) as ctx:
+                    build(lane=lane, delta=delta)
+                self.assertEqual(ctx.exception.reason, "forbidden_term_hit")
+                self.assertEqual(ctx.exception.details["section"], "delta")
+
+    def test_explicit_terms_cover_header_delta_and_artifact(self):
+        with self.assertRaises(ap.AnchorPackError) as ctx:
+            build(forbidden_terms=["内部代号"], task_id="内部代号")
+        self.assertEqual(ctx.exception.details["section"], "header")
+        with self.assertRaises(ap.AnchorPackError) as ctx:
+            build(forbidden_terms=["内部代号"], delta="包含内部代号的内容")
+        self.assertEqual(ctx.exception.details["section"], "delta")
+        with self.assertRaises(ap.AnchorPackError) as ctx:
+            build(forbidden_terms=["内部代号"], artifacts=[("diff", "x 内部代号", "shared")])
+        self.assertEqual(ctx.exception.details["section"], "artifact:diff")
+
+    def test_unknown_lane_requires_explicit_forbidden_terms(self):
+        with self.assertRaises(ap.AnchorPackError) as ctx:
+            build(lane="otherlane")
+        self.assertEqual(ctx.exception.reason, "forbidden_terms_required")
+        _, manifest = build(lane="otherlane", forbidden_terms=["secretword"])
+        self.assertTrue(manifest["forbidden_terms_scan_passed"])
+
+    def test_source_lane_declarations_are_enforced(self):
+        with self.assertRaises(ap.AnchorPackError) as ctx:
+            ap.build_pack_from_materials(
+                lane="chatgpt", task_id="T", revision="1",
+                materials=[
+                    ap.material_from_text("prev_verdict", "prev_verdict", "google", "x"),
+                    ap.material_from_text("delta", "delta", "shared", "y"),
+                ])
+        self.assertEqual(ctx.exception.reason, "source_lane_mismatch")
+        with self.assertRaises(ap.AnchorPackError) as ctx:
+            ap.build_pack_from_materials(
+                lane="chatgpt", task_id="T", revision="1",
+                materials=[
+                    ap.material_from_text("prev_verdict", "prev_verdict", "chatgpt", "x"),
+                    ap.material_from_text("delta", "delta", "google", "y"),
+                ])
+        self.assertEqual(ctx.exception.reason, "source_lane_forbidden")
+        with self.assertRaises(ap.AnchorPackError) as ctx:
+            ap.build_pack_from_materials(
+                lane="chatgpt", task_id="T", revision="1",
+                materials=[
+                    ap.material_from_text("prev_verdict", "prev_verdict", "chatgpt", "x"),
+                    ap.material_from_text("delta", "delta", "shared", "y"),
+                    ap.material_from_text("artifact", "art", "google", "z"),
+                ])
+        self.assertEqual(ctx.exception.reason, "source_lane_forbidden")
+
+
+class SizeAndReadLimitTests(unittest.TestCase):
+    def test_input_bounded_read_and_utf8_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            big = Path(tmp) / "big.txt"
+            big.write_text("x" * 100, encoding="utf-8")
+            with self.assertRaises(ap.AnchorPackError) as ctx:
+                ap.prepare_input(big, kind="delta", label="delta", source_lane="shared", max_input_bytes=10)
+            self.assertEqual(ctx.exception.reason, "input_too_large")
+            bad = Path(tmp) / "bad.txt"
+            bad.write_bytes(b"\xff\xfe")
+            with self.assertRaises(ap.AnchorPackError) as ctx:
+                ap.prepare_input(bad, kind="delta", label="delta", source_lane="shared")
+            self.assertEqual(ctx.exception.reason, "invalid_utf8")
+
+    def test_pack_size_cap_rejects_without_truncation(self):
+        with self.assertRaises(ap.AnchorPackError) as ctx:
+            build(prev="P" * 400, delta="D" * 400, max_bytes=300)
+        self.assertEqual(ctx.exception.reason, "pack_too_large")
+        with self.assertRaises(ap.AnchorPackError) as ctx:
+            build(max_bytes=10)
+        self.assertEqual(ctx.exception.reason, "invalid_arguments")
+
+
+class PublishTests(unittest.TestCase):
+    def test_publish_immutable_version_and_pointer(self):
+        pack, manifest = build()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "packs"
+            result = ap.publish_anchor_pack(out, "anchor_pack", pack, manifest)
+            self.assertTrue(result["published"])
+            pack_path = out / result["pack_file"]
+            manifest_path = out / result["manifest_file"]
+            pointer_path = out / result["pointer_file"]
+            self.assertTrue(pack_path.exists() and manifest_path.exists() and pointer_path.exists())
+            self.assertEqual(pack_path.read_bytes(), pack.encode("utf-8"))
+            pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+            self.assertEqual(pointer["schema"], ap.POINTER_SCHEMA)
+            self.assertEqual(pointer["pack_file"], result["pack_file"])
+            self.assertEqual(pointer["manifest_sha256"], result["manifest_sha256"])
+            self.assertEqual(pointer["pack_sha256"], result["pack_sha256"])
+            self.assertEqual(result["version_files"], {"pack": "created", "manifest": "created"})
+
+            # Re-publish identical content is idempotent and reuses immutable files.
+            again = ap.publish_anchor_pack(out, "anchor_pack", pack, manifest)
+            self.assertEqual(again["version_files"], {"pack": "exists_identical", "manifest": "exists_identical"})
+            self.assertEqual(pack_path.read_bytes(), pack.encode("utf-8"))
+
+            # A different payload at the same digest filename is refused, not overwritten.
+            with self.assertRaises(ap.AnchorPackError) as ctx:
+                ap.publish_anchor_pack(out, "anchor_pack", pack, {**manifest, "pack_sha256": "b" * 64})
+            self.assertEqual(ctx.exception.reason, "manifest_mismatch")
+            tampered = pack_path.read_bytes() + b"tamper"
+            original = pack_path.read_bytes()
+            pack_path.write_bytes(tampered)
+            with self.assertRaises(ap.AnchorPackError) as ctx:
+                ap.publish_anchor_pack(out, "anchor_pack", pack, manifest)
+            self.assertEqual(ctx.exception.reason, "version_file_conflict")
+            pack_path.write_bytes(original)
+
+    def test_pointer_failure_preserves_previous_version_and_pointer(self):
+        old_pack, old_manifest = build(prev="old verdict", delta="old delta")
+        new_pack, new_manifest = build(prev="new verdict", delta="new delta", revision="2")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "packs"
+            old_result = ap.publish_anchor_pack(out, "anchor_pack", old_pack, old_manifest)
+            pointer_path = out / old_result["pointer_file"]
+            old_pointer_bytes = pointer_path.read_bytes()
+            old_pack_path = out / old_result["pack_file"]
+
+            real_replace = ap._atomic_replace
+            pointer_calls = {"n": 0}
+
+            def failing_replace(src, dst):
+                if Path(dst) == pointer_path:
+                    pointer_calls["n"] += 1
+                    raise OSError("simulated crash before pointer swap")
+                return real_replace(src, dst)
+
+            with patch.object(ap, "_atomic_replace", failing_replace):
+                with self.assertRaises(ap.AnchorPackError) as ctx:
+                    ap.publish_anchor_pack(out, "anchor_pack", new_pack, new_manifest)
+            self.assertEqual(ctx.exception.reason, "pointer_publish_failed")
+            self.assertEqual(pointer_calls["n"], 1)
+            self.assertEqual(pointer_path.read_bytes(), old_pointer_bytes)
+            self.assertEqual(old_pack_path.read_bytes(), old_pack.encode("utf-8"))
+            pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+            self.assertEqual(pointer["pack_sha256"], old_result["pack_sha256"])
+
+
+    def test_stale_revision_and_same_revision_conflicts_are_refused(self):
+        pack2, manifest2 = build(prev="rev2", delta="d2", revision="2")
+        pack1, manifest1 = build(prev="rev1", delta="d1", revision="1")
+        pack2b, manifest2b = build(prev="rev2b", delta="d2b", revision="2")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "packs"
+            ap.publish_anchor_pack(out, "anchor_pack", pack2, manifest2)
+            pointer_path = out / "anchor_pack.latest.json"
+            before = pointer_path.read_bytes()
+            with self.assertRaises(ap.AnchorPackError) as ctx:
+                ap.publish_anchor_pack(out, "anchor_pack", pack1, manifest1)
+            self.assertEqual(ctx.exception.reason, "stale_publication")
+            self.assertEqual(pointer_path.read_bytes(), before)
+            with self.assertRaises(ap.AnchorPackError) as ctx:
+                ap.publish_anchor_pack(out, "anchor_pack", pack2b, manifest2b)
+            self.assertEqual(ctx.exception.reason, "version_conflict")
+            self.assertEqual(pointer_path.read_bytes(), before)
+            pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+            self.assertEqual(pointer["revision"], "2")
+            self.assertEqual(pointer["pack_sha256"], manifest2["pack_sha256"])
+
+    def test_version_write_failure_leaves_old_pointer_and_no_partial_file(self):
+        old_pack, old_manifest = build(prev="old", delta="d1")
+        new_pack, new_manifest = build(prev="new", delta="d2", revision="2")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "packs"
+            old_result = ap.publish_anchor_pack(out, "anchor_pack", old_pack, old_manifest)
+            pointer_path = out / old_result["pointer_file"]
+            old_pointer = pointer_path.read_bytes()
+            with patch.object(ap, "_atomic_replace", side_effect=OSError("simulated replace failure")):
+                with self.assertRaises(ap.AnchorPackError) as ctx:
+                    ap.publish_anchor_pack(out, "anchor_pack", new_pack, new_manifest)
+            self.assertEqual(ctx.exception.reason, "version_publish_failed")
+            self.assertEqual(pointer_path.read_bytes(), old_pointer)
+            new_pack_path = out / f"anchor_pack.{__import__('hashlib').sha256(new_pack.encode('utf-8')).hexdigest()}.txt"
+            self.assertFalse(new_pack_path.exists())
+            self.assertEqual(list(out.glob("*.tmp")), [])
+
+
+class CliTests(unittest.TestCase):
+    def test_cli_build_and_reject(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prev = Path(tmp) / "prev.txt"
+            delta = Path(tmp) / "delta.txt"
+            art = Path(tmp) / "diff.txt"
+            out = Path(tmp) / "packs"
+            prev.write_text("上一轮本 Lane 裁决摘要", encoding="utf-8")
+            delta.write_text("增量 diff 内容", encoding="utf-8")
+            art.write_text("diff --git a b", encoding="utf-8")
+            base_args = ["coord-anchor-pack", "build", "--lane", "chatgpt", "--task-id", "T-1",
+                         "--revision", "1", "--prev-verdict", str(prev),
+                         "--prev-verdict-source-lane", "chatgpt", "--delta", str(delta),
+                         "--delta-source-lane", "shared", "--artifact", f"diff={art}",
+                         "--out-dir", str(out), "--name", "anchor_pack"]
+            proc = run_cli(base_args)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertTrue(payload["published"])
+            self.assertTrue((out / "anchor_pack.latest.json").exists())
+            manifest = json.loads((out / payload["manifest_file"]).read_text(encoding="utf-8"))
+            self.assertFalse(manifest["cross_lane_isolation_proven"])
+
+            out2 = Path(tmp) / "packs2"
+            bad_args = list(base_args)
+            bad_args[bad_args.index(str(out))] = str(out2)
+            bad_args += ["--forbidden-term", "增量"]
+            proc = run_cli(bad_args)
+            self.assertEqual(proc.returncode, 1)
+            error = json.loads(proc.stdout)
+            self.assertEqual(error["reason"], "forbidden_term_hit")
+            self.assertEqual(error["details"]["section"], "delta")
+            self.assertFalse(out2.exists() and any(out2.iterdir()))
+
+            proc = run_cli(["coord-anchor-pack", "build", "--lane", "chatgpt", "--task-id", "T",
+                            "--revision", "1", "--prev-verdict", str(prev),
+                            "--prev-verdict-source-lane", "google", "--delta", str(delta),
+                            "--out-dir", str(Path(tmp) / "packs3")])
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(json.loads(proc.stdout)["reason"], "source_lane_mismatch")
+
+
+if __name__ == "__main__":
+    unittest.main()

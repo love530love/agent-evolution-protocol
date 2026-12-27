@@ -1938,6 +1938,114 @@ def coord_evolution(args: argparse.Namespace) -> None:
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def coord_model_admission(args: argparse.Namespace) -> int:
+    from agent_evolution_protocol.coordination import model_admission
+
+    action = getattr(args, "action", "")
+    path = model_admission.resolve_registry_path(getattr(args, "registry", None))
+    try:
+        registry = model_admission.load_registry(path)
+    except model_admission.AdmissionError as exc:
+        print(json.dumps({"ok": False, "schema": model_admission.VERDICT_SCHEMA,
+                          "reason": exc.reason, "message": str(exc),
+                          "registry_path": str(path)}, ensure_ascii=False, indent=2))
+        return 1
+    if action == "validate":
+        print(json.dumps({"ok": True, "schema": model_admission.SCHEMA,
+                          "registry_path": str(path), "entries": len(registry["entries"])},
+                         ensure_ascii=False, indent=2))
+        return 0
+    if action != "check":
+        return 2
+    config_arg = getattr(args, "config", None)
+    if config_arg is None:
+        print(json.dumps({"ok": False, "reason": "missing_config",
+                          "message": "--config is required for check"}, ensure_ascii=False, indent=2))
+        return 2
+    try:
+        text = str(config_arg).strip()
+        if text.startswith("{"):
+            config = model_admission.parse_config(text)
+        else:
+            config = model_admission.load_config(text)
+    except model_admission.AdmissionError as exc:
+        verdict = model_admission.check_admission(registry, None)
+        verdict.update({"ok": False, "message": str(exc), "registry_path": str(path)})
+        print(json.dumps(verdict, ensure_ascii=False, indent=2))
+        return 1
+    verdict = model_admission.check_admission(registry, config)
+    verdict.update({"ok": bool(verdict["admitted"]), "registry_path": str(path)})
+    print(json.dumps(verdict, ensure_ascii=False, indent=2))
+    return 0 if verdict["admitted"] else 1
+
+
+def coord_anchor_pack(args: argparse.Namespace) -> int:
+    from agent_evolution_protocol.coordination import anchor_pack
+
+    if getattr(args, "action", "") != "build":
+        return 2
+    try:
+        pack_text, manifest = anchor_pack.build_from_paths(
+            lane=args.lane, task_id=args.task_id, revision=args.revision,
+            prev_verdict_path=args.prev_verdict,
+            prev_verdict_source_lane=args.prev_verdict_source_lane,
+            delta_path=args.delta, delta_source_lane=args.delta_source_lane,
+            artifact_specs=args.artifact or [], forbidden_terms=args.forbidden_term or [],
+            max_bytes=args.max_bytes, max_input_bytes=args.max_input_bytes,
+            generated_at=getattr(args, "generated_at", None),
+        )
+        result = anchor_pack.publish_anchor_pack(args.out_dir, args.name, pack_text, manifest)
+    except anchor_pack.AnchorPackError as exc:
+        print(json.dumps({"ok": False, "published": False, "reason": exc.reason,
+                          "message": str(exc), "details": exc.details},
+                         ensure_ascii=False, indent=2))
+        return 1
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "published": False, "reason": "invalid_arguments",
+                          "message": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def coord_review_state(args: argparse.Namespace) -> int:
+    from agent_evolution_protocol.coordination import review_transport as rt
+
+    action = getattr(args, "action", "")
+    try:
+        if action == "init":
+            result = rt.create_state_file(
+                args.state, tag_prefix=args.tag_prefix,
+                package_sha256=args.package_sha256, total_chunks=args.total_chunks)
+        elif action == "sent":
+            result = rt.update_state_file(
+                args.state, lambda state: rt.mark_sent(state, args.index, args.chunk_sha256),
+                expected_revision=args.expected_revision)
+        elif action == "ack":
+            result = rt.update_state_file(
+                args.state, lambda state: rt.mark_acked(state, args.index, args.ack_text),
+                expected_revision=args.expected_revision)
+        elif action == "finalize":
+            verdict_text = Path(args.verdict_file).read_bytes().decode("utf-8")
+            result = rt.update_state_file(
+                args.state,
+                lambda state: rt.finalize_with_verdict(
+                    state, verdict_text, args.required_marker, min_chars=args.min_chars),
+                expected_revision=args.expected_revision)
+        else:
+            return 2
+    except rt.ReviewTransportError as exc:
+        print(json.dumps({"ok": False, "reason": exc.reason, "message": str(exc)},
+                         ensure_ascii=False, indent=2))
+        return 1
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        print(json.dumps({"ok": False, "reason": "invalid_arguments", "message": str(exc)},
+                         ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
+
+
 def coord_volley_plan(args: argparse.Namespace) -> None:
     try:
         result = plan_volley(args.manifest_file, args.results_file,
@@ -2847,11 +2955,32 @@ def route_intent(args: argparse.Namespace) -> None:
     target_agent = valid_agent(args.target_agent) if getattr(args, "target_agent", None) else infer_target_agent(intent, who, known_agents(croot))
     try:
         if getattr(args, "propose", False):
-            from .routing import classify_intent_with_proposal
-            from .routing_proposer import ollama_proposer
-            classification = classify_intent_with_proposal(
+            from .coordination import model_admission
+            from .routing import classify_intent_with_admitted_proposal
+            from .routing_proposer import build_ollama_proposer_from_config
+
+            registry_path = getattr(args, "admission_registry", None)
+            config_path = getattr(args, "model_config", None)
+            if not registry_path or not config_path:
+                raise ProtocolError(
+                    "--propose requires --admission-registry and --model-config (fail-closed)")
+            try:
+                registry = model_admission.load_registry(registry_path)
+                model_config = model_admission.load_config(config_path)
+            except model_admission.AdmissionError as exc:
+                raise ProtocolError(
+                    f"model admission rejected: {exc.reason}: {exc}") from exc
+            propose_model = getattr(args, "propose_model", "") or ""
+            if propose_model and propose_model != model_config["model_id"]:
+                raise ProtocolError(
+                    "--propose-model must match model-config model_id; it cannot override the admitted config")
+
+            def _factory(normalized_config):
+                return build_ollama_proposer_from_config(normalized_config)
+
+            classification = classify_intent_with_admitted_proposal(
                 intent, task=evidenced_task, config=load_route_config(Path(workspace)),
-                propose=ollama_proposer(model=getattr(args, "propose_model", "")))
+                registry=registry, model_config=model_config, propose_factory=_factory)
         else:
             classification = classify_intent(intent, task=evidenced_task, config=load_route_config(Path(workspace)))
     except ValueError as exc:
@@ -5702,7 +5831,7 @@ def build_parser() -> argparse.ArgumentParser:
     workspace = commands.add_parser("workspace-init", description="Initialise a workspace: write .aep/workspace.json, AEP_JOIN.md and (with --agents-md) an AGENTS.md join block; optionally scaffold coordination shared/roles.json with --roles-scaffold."); workspace.add_argument("--workspace"); workspace.add_argument("--coord-dir"); workspace.add_argument("--kernel-dir"); workspace.add_argument("--default-task"); workspace.add_argument("--agents-md", action="store_true"); workspace.add_argument("--roles-scaffold", action="store_true", help="also write a default coordination shared/roles.json (commander/executor/catfish pools) when absent"); workspace.add_argument("--commander", default=None, help="with --roles-scaffold: agent to declare as commander candidate"); workspace.set_defaults(func=workspace_init)
     inspect = commands.add_parser("inspect", description="Read-only system inspection: sessions, unread mail, wake queue, stale wake requests and recent kernel checkpoints."); inspect.add_argument("--stale-wake-hours", type=float, default=24); inspect.add_argument("--checkpoint-limit", type=int, default=5); inspect.add_argument("--markdown", action="store_true"); inspect.set_defaults(func=inspect_system)
     join = commands.add_parser("join", description="Join the workspace collaboration as one agent: prints the continuation plan, unread mail digest, claim guidance and join verdict (JSON or --markdown)."); join.add_argument("--agent", required=True); join.add_argument("--task"); join.add_argument("--workspace"); join.add_argument("--requested-session-id"); join.add_argument("--allow-new-session", action="store_true"); join.add_argument("--markdown", action="store_true"); join.set_defaults(func=join_agent)
-    route = commands.add_parser("route", description="Route one human intent for an agent to the next bounded action (JSON or --markdown); read-only, never widens a verdict via --propose."); route.add_argument("--agent", required=True); route.add_argument("--intent", required=True); route.add_argument("--task"); route.add_argument("--target-agent"); route.add_argument("--workspace"); route.add_argument("--markdown", action="store_true"); route.add_argument("--propose", action="store_true", help="consult a local model only when no rule matched (never widens a read-only verdict)"); route.add_argument("--propose-model", default=""); route.set_defaults(func=route_intent)
+    route = commands.add_parser("route", description="Route one human intent for an agent to the next bounded action (JSON or --markdown); read-only, never widens a verdict via --propose."); route.add_argument("--agent", required=True); route.add_argument("--intent", required=True); route.add_argument("--task"); route.add_argument("--target-agent"); route.add_argument("--workspace"); route.add_argument("--markdown", action="store_true"); route.add_argument("--propose", action="store_true", help="consult a local model only when no rule matched (never widens a read-only verdict)"); route.add_argument("--propose-model", default="", help="consistency check only: must equal model-config model_id"); route.add_argument("--admission-registry", help="exact-tuple model admission registry JSON; required with --propose"); route.add_argument("--model-config", help="model config tuple JSON file; required with --propose"); route.set_defaults(func=route_intent)
     commands.add_parser("coord-bootstrap", description="Create the coordination directory skeleton (messages, acks, sessions, wake queues, task_states, claims) and default session files.").set_defaults(func=coord_bootstrap)
     commands.add_parser(
         "coord-status",
@@ -5949,6 +6078,9 @@ def build_parser() -> argparse.ArgumentParser:
     mechanism = commands.add_parser("coord-mechanism-audit", description="Audit recorded mechanism metrics from a JSON/JSONL file and report read-only findings."); mechanism.add_argument("--metrics-file", type=Path, required=True); mechanism.set_defaults(func=coord_mechanism_audit)
     evolution = commands.add_parser("coord-evolution", description="Propose or evaluate a gated mechanism change from metrics, recording the change and rollback plan."); evolution.add_argument("action", choices=("propose", "evaluate")); evolution.add_argument("--metrics-file", type=Path); evolution.add_argument("--candidate-file", type=Path); evolution.add_argument("--proposal-id"); evolution.add_argument("--change"); evolution.add_argument("--rollback"); evolution.add_argument("--author"); evolution.set_defaults(func=coord_evolution)
     volley = commands.add_parser("coord-volley-plan", description="Plan a quota-aware volley of work waves from a manifest and results file."); volley.add_argument("--manifest-file", type=Path, required=True); volley.add_argument("--results-file", type=Path, required=True); volley.add_argument("--quota-remaining", type=int, required=True); volley.add_argument("--reserve", type=int, default=0); volley.add_argument("--wave-size", type=int, default=3); volley.set_defaults(func=coord_volley_plan)
+    admission = commands.add_parser("coord-model-admission", description="Validate an exact-tuple model admission registry or check one config tuple (fail-closed, offline)."); admission.add_argument("action", choices=("check", "validate")); admission.add_argument("--registry", help="registry JSON path (default: AEP_MODEL_ADMISSION_REGISTRY or repo config/model_admission.json)"); admission.add_argument("--config", help="config JSON file path or inline JSON object (for check)"); admission.set_defaults(func=coord_model_admission)
+    anchor = commands.add_parser("coord-anchor-pack", description="Build and publish an immutable content-addressed Anchor Pack with lexical cross-lane scan (offline)."); anchor.add_argument("action", choices=("build",)); anchor.add_argument("--lane", required=True); anchor.add_argument("--task-id", required=True); anchor.add_argument("--revision", required=True); anchor.add_argument("--prev-verdict", required=True); anchor.add_argument("--prev-verdict-source-lane", required=True); anchor.add_argument("--delta", required=True); anchor.add_argument("--delta-source-lane", default="shared"); anchor.add_argument("--artifact", action="append", default=[]); anchor.add_argument("--forbidden-term", action="append", default=[]); anchor.add_argument("--max-bytes", type=int, default=12000); anchor.add_argument("--max-input-bytes", type=int, default=2 * 1024 * 1024); anchor.add_argument("--out-dir", required=True); anchor.add_argument("--name", default="anchor_pack"); anchor.add_argument("--generated-at"); anchor.set_defaults(func=coord_anchor_pack)
+    review_state = commands.add_parser("coord-review-state", description="Deterministic chunked-review transport state machine with serialized CAS state file."); rs_sub = review_state.add_subparsers(dest="action", required=True); rs_init = rs_sub.add_parser("init"); rs_init.add_argument("--state", required=True); rs_init.add_argument("--tag-prefix", required=True); rs_init.add_argument("--package-sha256", required=True); rs_init.add_argument("--total-chunks", type=int, required=True); rs_sent = rs_sub.add_parser("sent"); rs_sent.add_argument("--state", required=True); rs_sent.add_argument("--index", type=int, required=True); rs_sent.add_argument("--chunk-sha256", required=True); rs_sent.add_argument("--expected-revision", type=int, required=True); rs_ack = rs_sub.add_parser("ack"); rs_ack.add_argument("--state", required=True); rs_ack.add_argument("--index", type=int, required=True); rs_ack.add_argument("--ack-text", required=True); rs_ack.add_argument("--expected-revision", type=int, required=True); rs_fin = rs_sub.add_parser("finalize"); rs_fin.add_argument("--state", required=True); rs_fin.add_argument("--verdict-file", required=True); rs_fin.add_argument("--required-marker", action="append", required=True); rs_fin.add_argument("--min-chars", type=int, default=800); rs_fin.add_argument("--expected-revision", type=int, required=True); review_state.set_defaults(func=coord_review_state)
     battle = commands.add_parser("coord-battle-order", description="Issue a battle order to agents or read the status of one battle order task."); battle.add_argument("--agent"); battle.add_argument("--text"); battle.add_argument("--to", nargs="*", default=[]); battle.add_argument("--deputy"); battle.add_argument("--evidence", nargs="*", default=[]); battle.add_argument("--reviewer"); battle.add_argument("--fix-author"); battle.add_argument("--status-task"); battle.set_defaults(func=coord_battle_order)
     chat_publish = commands.add_parser("coord-chat-publish"); chat_publish.add_argument("--source", required=True); chat_publish.add_argument("--role", choices=("user", "assistant"), required=True); chat_publish.add_argument("--room", default="workspace"); chat_publish.add_argument("--session-id"); chat_publish.add_argument("--workspace"); chat_body = chat_publish.add_mutually_exclusive_group(required=True); chat_body.add_argument("--text"); chat_body.add_argument("--text-file"); chat_publish.set_defaults(func=coord_chat_publish)
     chat_publish.add_argument("--workspace-id", help="bind the journal event to an AEP workspace")

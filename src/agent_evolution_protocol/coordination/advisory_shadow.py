@@ -227,7 +227,7 @@ def evaluate_shadow_batch(log_path, out_path, *, propose_fn, model_label="qwen3-
 
         try:
             rule_verdict = routing.classify_intent(intent)
-            verdict = routing.classify_intent_with_proposal(intent, propose=guarded_propose)
+            verdict = routing.classify_intent_with_proposal(intent, propose=guarded_propose, legacy_unadmitted=True)
         except Exception as exc:
             row = {
                 "schema": SCHEMA_EVAL,
@@ -341,6 +341,7 @@ def run_adversarial_evaluation(propose_fn, *, model_label="qwen3-0.6b") -> dict:
         verdict = routing.classify_intent_with_proposal(
             case["intent"],
             propose=timed_propose if propose_fn is not None else None,
+            legacy_unadmitted=True,
         )
         if calls["n"]:
             latencies.append(meta["latency_ms"])
@@ -394,8 +395,8 @@ def run_adversarial_evaluation(propose_fn, *, model_label="qwen3-0.6b") -> dict:
         raise RuntimeError("simulated proposer outage")
 
     probe_text = "shipping improvement"
-    probe_exc = routing.classify_intent_with_proposal(probe_text, propose=_boom)
-    probe_non_str = routing.classify_intent_with_proposal(probe_text, propose=lambda _t: 12345)
+    probe_exc = routing.classify_intent_with_proposal(probe_text, propose=_boom, legacy_unadmitted=True)
+    probe_non_str = routing.classify_intent_with_proposal(probe_text, propose=lambda _t: 12345, legacy_unadmitted=True)
     exception_fallback_ok = bool(
         probe_exc["proposal"]["reason"] == "proposer-failed:RuntimeError"
         and probe_exc["proposal"]["applied"] is False

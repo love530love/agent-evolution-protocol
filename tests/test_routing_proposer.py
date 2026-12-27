@@ -51,7 +51,7 @@ class ParsingTests(unittest.TestCase):
         def dead(_text):
             raise OSError("connection refused")
 
-        result = classify_intent_with_proposal("shipping improvement", propose=ollama_proposer(ask=dead))
+        result = classify_intent_with_proposal("shipping improvement", propose=ollama_proposer(ask=dead), legacy_unadmitted=True)
         self.assertEqual("project-orientation", result["scenario"])
         self.assertTrue(result["requires_clarification"])
         self.assertEqual("proposer-failed:OSError", result["proposal"]["reason"])

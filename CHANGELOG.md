@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.8.0 — Multi-Vendor Readiness Hardening (R19)
+
+Adds three optional, offline, stdlib-only governance tools (approved by two
+independent plan reviews, P0/P1/P2 = 0/0/0). No production auto-dispatch,
+auto-merge or auto-release capability is added; model admission is advisory-only
+and never grants execution permission.
+
+- **Exact-tuple model admission (`coordination/model_admission.py`)**:
+  registry schema `aep-model-admission-v1`, verdict schema
+  `aep-model-admission-verdict-v1`. The admission key is the exact tuple
+  `(provider, model_id, model_version, quant, enable_thinking, max_tokens,
+  temperature, prompt_profile_sha256, model_artifact_sha256)`; `bool` is never
+  accepted as `int`, temperatures normalize to finite floats, SHA-256 values
+  require lowercase 64 hex, unknown/missing fields, duplicate ids, ambiguous or
+  conflicting matches all fail closed. `routing.classify_intent_with_proposal`
+  now fails closed when a proposer is supplied without registry/config (missing
+  registry/config never calls the proposer); the legacy offline-evaluation/test
+  path requires an explicit `legacy_unadmitted=True`. New
+  `routing.classify_intent_with_admitted_proposal` binds the actual request:
+  `propose_factory(normalized_config)` returns `(propose, request_config)` and
+  the host re-normalizes and hashes `request_config`, refusing any mismatch
+  (`proposer-config-mismatch`) with zero proposer calls.
+  `routing_proposer.build_ollama_proposer_from_config` builds HTTP parameters
+  from the admitted config; `aep route --propose` now requires
+  `--admission-registry` and `--model-config` (`--propose-model` is only a
+  consistency check). Baseline registry `config/model_admission.json` admits
+  only Qwen3-4B `thinking=True, max_tokens=512, temperature=0.0` from the
+  2026-12-27 evaluation and explicitly revokes the failing configs (4B
+  thinking=120 / thinking=False and all 0.6B configs). New CLI:
+  `coord-model-admission check|validate`.
+- **Deterministic review transport state machine (`coordination/review_transport.py`)**:
+  schema `aep-review-transport-v1`. Chunk states `PENDING -> SENT -> ACKED |
+  SUPERSEDED_BY_FINAL`; `mark_sent` is idempotent for the same digest and
+  rejects a different digest (`conflicting_chunk_digest`); `mark_acked` requires
+  the exact `收到 k/N` marker within 64 chars and rejects conflicting ACKs;
+  `finalize_with_verdict` is an explicit host action requiring every chunk sent,
+  `min_chars` plus ordered required markers, marks still-unacked SENT chunks
+  `SUPERSEDED_BY_FINAL` with the verdict digest, is idempotent for the same
+  verdict and rejects a conflicting verdict. State-file mutations require
+  `expected_revision` and serialize the whole read-check-write-replace critical
+  section under a dedicated OS lock (`fcntl.flock` / `msvcrt.locking`) with
+  atomic replace; stale revisions return `revision_conflict` without lost
+  updates, and corrupt state files fail closed. New CLI:
+  `coord-review-state init|sent|ack|finalize`.
+- **Immutable Anchor Pack publication (`coordination/anchor_pack.py`)**:
+  schemas `aep-anchor-pack-v1`, `aep-anchor-pack-manifest-v1`,
+  `aep-anchor-pack-pointer-v1`. Builds deterministic self-contained lane packs
+  from same-lane previous verdict + shared/target-lane delta + artifacts, with
+  bounded input reads (`max_input_bytes+1`, strict UTF-8, LF normalization),
+  NFKC/zero-width/whitespace-normalized lexical scanning (strict for header and
+  previous verdict, attribution/code-safe for delta and artifacts, session
+  fingerprints and other-lane URLs), honest manifest fields
+  (`forbidden_terms_scan_passed`, `cross_lane_isolation_proven: false`,
+  `source_attestation: "caller-declared"`) and hard size caps (no truncation).
+  Publishes content-addressed immutable files
+  `<prefix>.<pack_sha256>.txt` / `.manifest.json` and atomically swaps
+  `<prefix>.latest.json` last under a per-prefix OS publish lock; old versions are
+  never overwritten or deleted, and a numerically older revision or same-revision
+  different digest is refused (`stale_publication` / `version_conflict`).
+  New CLI: `coord-anchor-pack build`.
+- **Unchanged boundaries**: `tests/test_coord_live.py`, `safety_gate`, ledger
+  30s lock/fsync, `native/` packaging, `SCHEMA` of `aep-winprobe-v1` and all
+  existing offline behavior remain untouched; `--propose` now fails closed
+  without an admission registry/config, and existing offline evaluation harness
+  calls explicitly mark `legacy_unadmitted=True`.
+
 ## 0.7.33 — Cross-platform LF-only SHA256SUMS Checksum Format Hotfix
 
 Supersedes `0.7.32` with a one-line interoperability fix in `scripts/verify_winprobe_release.py`

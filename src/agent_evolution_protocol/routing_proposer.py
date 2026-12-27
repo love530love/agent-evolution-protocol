@@ -100,3 +100,51 @@ def ollama_proposer(model: str = "", endpoint: str = "", timeout: float = 10.0, 
         return {"scenario": scenario, "source": f"ollama:{model}"}
 
     return propose
+
+
+def build_ollama_proposer_from_config(normalized_config: dict, *, endpoint: str = "",
+                                      timeout: float = 10.0, ask=None):
+    """Build ``(propose, request_config)`` from an admitted, normalized config tuple.
+
+    Every model-behavior parameter in the HTTP request (``model``, ``think``,
+    ``options.num_predict``, ``options.temperature``) comes from the same
+    normalized object that was checked against the admission registry; the
+    caller re-hashes ``request_config`` and refuses to call ``propose`` on any
+    mismatch.  ``ask`` remains injectable for offline tests.
+    """
+    model = normalized_config["model_id"]
+    max_tokens = normalized_config["max_tokens"]
+    temperature = normalized_config["temperature"]
+    enable_thinking = normalized_config["enable_thinking"]
+    request_config = dict(normalized_config)
+    endpoint = (endpoint or os.environ.get("AEP_OLLAMA_ENDPOINT", DEFAULT_ENDPOINT)).rstrip("/")
+    url = f"{endpoint}/api/chat"
+    system = build_prompt()
+
+    def ask_ollama(intent: str) -> str:
+        body = _post_json(url, {
+            "model": model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": intent}],
+            "stream": False,
+            "format": "json",
+            "think": bool(enable_thinking),
+            "options": {"temperature": temperature, "num_predict": max_tokens},
+        }, timeout)
+        return (body.get("message") or {}).get("content") or ""
+
+    ask = ask or ask_ollama
+
+    def propose(intent: str):
+        raw = ask(intent)
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return None
+        if not isinstance(parsed, dict) or parsed.get("unknown") is True:
+            return None
+        scenario = parsed.get("scenario")
+        if not isinstance(scenario, str) or scenario not in SCENARIOS:
+            return None
+        return {"scenario": scenario, "source": f"ollama:{model}"}
+
+    return propose, request_config
