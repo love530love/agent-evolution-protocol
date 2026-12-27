@@ -32,8 +32,11 @@ and never grants execution permission.
   against Ollama's local `/api/tags` inventory plus a response `model` check.
   Any mismatch fails closed with `proposer-runtime-binding-failed:<reason>`
   (including inference-time `runtime_identity_changed` and
-  `runtime_response_model_mismatch`) and the per-request evidence digest is
-  recorded. Test doubles use the private
+  `runtime_response_model_mismatch`). Audit fields distinguish
+  `build_runtime_evidence_digest`, `request_runtime_evidence_digest`,
+  `runtime_evidence_status` and `observed_runtime_evidence_digest`; failed
+  inference paths never reuse the build-time digest as a per-request digest.
+  Test doubles use the private
   `_build_ollama_proposer_from_config_with_hooks`. `resolve_registry_path` documents that
   only the default fallback is CWD-independent. `aep route --propose` now requires
   `--admission-registry` and `--model-config` (`--propose-model` is only a

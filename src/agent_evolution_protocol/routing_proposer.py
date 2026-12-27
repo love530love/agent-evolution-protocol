@@ -180,8 +180,10 @@ def _verify_runtime_identity(normalized_config: dict, verifier) -> tuple[dict, s
                                    "runtime verifier returned a non-object")
     for field in BOUND_RUNTIME_FIELDS:
         if evidence.get(field) != normalized_config.get(field):
-            raise ProposerBindingError("runtime_identity_mismatch",
+            err = ProposerBindingError("runtime_identity_mismatch",
                                        f"runtime {field} does not match admitted config")
+            err.observed_evidence_digest = _runtime_evidence_digest(evidence)
+            raise err
     return {field: evidence[field] for field in BOUND_RUNTIME_FIELDS}, _runtime_evidence_digest(evidence)
 
 
@@ -236,30 +238,64 @@ def _build_ollama_proposer_from_config_with_hooks(normalized_config: dict, *, en
     propose = None
 
     def ask_ollama(intent: str) -> str:
-        pre_evidence, pre_digest = _verify_runtime_identity(normalized_config, verifier)
-        body = _post_json(url, {
-            "model": model,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": intent}],
-            "stream": False,
-            "format": "json",
-            "think": bool(enable_thinking),
-            "options": {"temperature": temperature, "num_predict": max_tokens},
-        }, timeout)
+        # Never let a build-time digest stand in for this request's evidence.
+        if propose is not None:
+            propose.runtime_evidence_digest = None
+            propose.runtime_evidence_status = "request_precheck_pending"
+        try:
+            pre_evidence, pre_digest = _verify_runtime_identity(normalized_config, verifier)
+        except ProposerBindingError as exc:
+            if propose is not None:
+                propose.runtime_evidence_status = "request_precheck_failed"
+            raise
+        if propose is not None:
+            propose.request_runtime_evidence_digest = pre_digest
+            propose.runtime_evidence_digest = pre_digest
+            propose.runtime_evidence_status = "request_preverified"
+        try:
+            body = _post_json(url, {
+                "model": model,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": intent}],
+                "stream": False,
+                "format": "json",
+                "think": bool(enable_thinking),
+                "options": {"temperature": temperature, "num_predict": max_tokens},
+            }, timeout)
+        except Exception:
+            if propose is not None:
+                propose.runtime_evidence_digest = None
+                propose.runtime_evidence_status = "request_failed"
+            raise
         try:
             post_evidence, post_digest = _verify_runtime_identity(normalized_config, verifier)
         except ProposerBindingError as exc:
+            if propose is not None:
+                propose.runtime_evidence_digest = None
+                propose.runtime_evidence_status = ("request_identity_changed"
+                                                   if exc.reason == "runtime_identity_mismatch"
+                                                   else "request_postcheck_failed")
             if exc.reason == "runtime_identity_mismatch":
-                raise ProposerBindingError("runtime_identity_changed",
-                                           "runtime model identity changed during inference") from exc
+                changed = ProposerBindingError("runtime_identity_changed",
+                                               "runtime model identity changed during inference")
+                changed.observed_evidence_digest = getattr(exc, "observed_evidence_digest", None)
+                raise changed from exc
             raise
         if pre_evidence != post_evidence:
+            if propose is not None:
+                propose.runtime_evidence_digest = None
+                propose.runtime_evidence_status = "request_identity_changed"
             raise ProposerBindingError("runtime_identity_changed",
                                        "runtime model identity changed during inference")
         if not isinstance(body, dict) or body.get("model") != model:
+            if propose is not None:
+                propose.runtime_evidence_digest = None
+                propose.runtime_evidence_status = "request_response_model_mismatch"
             raise ProposerBindingError("runtime_response_model_mismatch",
                                        "inference response model does not match admitted model_id")
         if propose is not None:
+            propose.request_post_runtime_evidence_digest = post_digest
             propose.runtime_evidence_digest = pre_digest
+            propose.runtime_evidence_status = "request_verified"
             propose.last_runtime_evidence_digest = pre_digest
         return (body.get("message") or {}).get("content") or ""
 
@@ -280,7 +316,9 @@ def _build_ollama_proposer_from_config_with_hooks(normalized_config: dict, *, en
         return {"scenario": scenario, "source": f"ollama:{model}"}
 
     propose.request_config = request_config
+    propose.build_runtime_evidence_digest = evidence_digest
     propose.runtime_evidence_digest = evidence_digest
-    propose.last_runtime_evidence_digest = evidence_digest
+    propose.runtime_evidence_status = "build_verified"
+    propose.last_runtime_evidence_digest = None
     propose.runtime_evidence_scope = "build_and_inference" if production_transport else "injected_transport"
     return propose, request_config

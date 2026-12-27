@@ -149,6 +149,23 @@ def _rejected_proposal_verdict(intent: str, *, task: str, config: dict | None,
     return verdict
 
 
+def _attach_runtime_audit(proposal: dict, propose, exc: Exception | None = None) -> None:
+    """Attach honest per-request runtime evidence; never reuse build-time digest as request evidence."""
+    build_digest = getattr(propose, "build_runtime_evidence_digest", None)
+    if isinstance(build_digest, str):
+        proposal["build_runtime_evidence_digest"] = build_digest
+    status = getattr(propose, "runtime_evidence_status", None)
+    if isinstance(status, str):
+        proposal["runtime_evidence_status"] = status
+    if exc is not None:
+        observed = getattr(exc, "observed_evidence_digest", None)
+        if isinstance(observed, str):
+            proposal["observed_runtime_evidence_digest"] = observed
+    runtime_digest = getattr(propose, "runtime_evidence_digest", None)
+    if isinstance(runtime_digest, str):
+        proposal["runtime_evidence_digest"] = runtime_digest
+
+
 def _run_proposal_pipeline(intent: str, *, task: str = "", config: dict | None = None,
                            propose=None, admission: dict | None = None,
                            request_config_digest: str | None = None,
@@ -183,13 +200,9 @@ def _run_proposal_pipeline(intent: str, *, task: str = "", config: dict | None =
             proposal["reason"] = f"proposer-runtime-binding-failed:{binding_reason}"
         else:
             proposal["reason"] = f"proposer-failed:{exc.__class__.__name__}"
-        runtime_digest = getattr(propose, "runtime_evidence_digest", None)
-        if isinstance(runtime_digest, str):
-            proposal["runtime_evidence_digest"] = runtime_digest
+        _attach_runtime_audit(proposal, propose, exc)
         return verdict
-    runtime_digest = getattr(propose, "runtime_evidence_digest", None)
-    if isinstance(runtime_digest, str):
-        proposal["runtime_evidence_digest"] = runtime_digest
+    _attach_runtime_audit(proposal, propose)
     if isinstance(suggested, dict):
         proposal["source"] = suggested.get("source")
         suggested = suggested.get("scenario")
@@ -318,9 +331,7 @@ def classify_intent_with_proposal(intent: str, *, task: str = "", config: dict |
             admission=admission)
     result = _run_proposal_pipeline(intent, task=task, config=config, propose=propose,
                                     admission=admission, request_config_digest=request_digest)
-    runtime_digest = getattr(propose, "runtime_evidence_digest", None)
-    if isinstance(runtime_digest, str):
-        result["proposal"]["runtime_evidence_digest"] = runtime_digest
+    _attach_runtime_audit(result["proposal"], propose)
     return result
 
 
@@ -391,7 +402,5 @@ def classify_intent_with_admitted_proposal(intent: str, *, task: str = "",
             admission=admission)
     result = _run_proposal_pipeline(intent, task=task, config=config, propose=propose,
                                     admission=admission, request_config_digest=request_digest)
-    runtime_digest = getattr(propose, "runtime_evidence_digest", None)
-    if isinstance(runtime_digest, str):
-        result["proposal"]["runtime_evidence_digest"] = runtime_digest
+    _attach_runtime_audit(result["proposal"], propose)
     return result
