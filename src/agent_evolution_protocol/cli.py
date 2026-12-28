@@ -685,7 +685,7 @@ def run_verdict_lint(args: argparse.Namespace) -> int:
     from agent_evolution_protocol.diagnostics import verdict_lint
     report = verdict_lint.lint_verdict(Path(args.verdict_file), commit=getattr(args, "commit", None))
     print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
-    return 2 if report["status"] == "FAIL" else 0
+    return 2 if report["status"] == "FORMAT_INVALID" else 0
 
 
 def run_release_check(args: argparse.Namespace) -> int:

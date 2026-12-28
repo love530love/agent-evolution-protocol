@@ -10,6 +10,8 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -45,6 +47,10 @@ G3_STATES = frozenset({
     "PENDING", "SENT", "ACKED", "SUPERSEDED_BY_FINAL", "ACTIVE", "FINALIZED",
 })
 
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+LOCK_SCAN_MAX_FILES = 64
+LOCK_SCAN_MAX_DEPTH = 2
+
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -55,10 +61,14 @@ def sha256_file(path: Path) -> str:
 
 
 def _git(root: Path, *args: str) -> tuple[int, str]:
+    """Run a strictly read-only git command with optional locks disabled."""
+    env = os.environ.copy()
+    env["GIT_OPTIONAL_LOCKS"] = "0"
     try:
         proc = subprocess.run(
-            ["git", *args], cwd=str(root), capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=10, shell=False, check=False,
+            ["git", "--no-optional-locks", *args], cwd=str(root), env=env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, shell=False, check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return 127, str(exc)
@@ -89,27 +99,68 @@ def _literal_schema(path: Path) -> str | None:
     return None
 
 
-def _scan_locks(root: Path | None) -> list[str]:
+def _scan_locks(root: Path | None) -> dict[str, Any]:
+    """Bounded, symlink-safe lock scan that honestly declares coverage limits."""
     if root is None or not root.exists() or not root.is_dir():
-        return []
+        return {"root": None, "max_depth": LOCK_SCAN_MAX_DEPTH, "max_files": LOCK_SCAN_MAX_FILES,
+                "files": [], "count": 0, "count_truncated": False, "depth_pruned": False,
+                "truncated": False, "symlinks_skipped": 0}
+    base = root.resolve()
     found: list[str] = []
-    for dirpath, dirnames, filenames in __import__("os").walk(root):
-        rel = Path(dirpath).relative_to(root)
+    count_truncated = False
+    depth_pruned = False
+    symlinks_skipped = 0
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        rel = Path(dirpath).relative_to(base)
         depth = 0 if str(rel) == "." else len(rel.parts)
-        dirnames[:] = sorted(d for d in dirnames if depth < 2)
+        keep: list[str] = []
+        for d in sorted(dirnames):
+            candidate_dir = Path(dirpath) / d
+            if candidate_dir.is_symlink():
+                symlinks_skipped += 1
+                continue
+            if depth >= LOCK_SCAN_MAX_DEPTH:
+                depth_pruned = True
+                continue
+            keep.append(d)
+        dirnames[:] = keep
         for name in sorted(filenames):
-            if name.endswith(".lock"):
-                found.append(str((Path(dirpath) / name).relative_to(root)).replace("\\", "/"))
-    return found[:64]
+            if not name.endswith(".lock"):
+                continue
+            candidate = Path(dirpath) / name
+            if candidate.is_symlink():
+                symlinks_skipped += 1
+                continue
+            if len(found) >= LOCK_SCAN_MAX_FILES:
+                count_truncated = True
+                break
+            found.append(str(candidate.relative_to(base)).replace("\\", "/"))
+        if count_truncated:
+            break
+    return {
+        "root": str(base), "max_depth": LOCK_SCAN_MAX_DEPTH, "max_files": LOCK_SCAN_MAX_FILES,
+        "files": found, "count": len(found), "count_truncated": count_truncated,
+        "depth_pruned": depth_pruned, "truncated": count_truncated or depth_pruned,
+        "symlinks_skipped": symlinks_skipped,
+    }
 
 
 def _check_anchor_pointers(workspace: Path | None, checks: list[dict[str, Any]], evidence: dict[str, Any]) -> None:
     if workspace is None or not workspace.is_dir():
         return
-    pointers = sorted(workspace.glob("*.latest.json"))[:32]
+    base_dir = workspace.resolve()
+    all_pointers = sorted(workspace.glob("*.latest.json"))
+    pointers = all_pointers[:32]
     evidence["anchor_pack_pointers"] = len(pointers)
+    evidence["anchor_pointer_scan"] = {
+        "root": str(base_dir), "count": len(pointers), "total": len(all_pointers),
+        "truncated": len(all_pointers) > len(pointers), "max_files": 32,
+    }
     for pointer in pointers:
         name = pointer.name
+        if pointer.is_symlink():
+            checks.append(_check(f"anchor_pointer:{name}", "FAIL", "AEP-G2-001", detail="symlink pointer rejected"))
+            continue
         try:
             doc = json.loads(pointer.read_text(encoding="utf-8"))
         except (OSError, ValueError, UnicodeDecodeError) as exc:
@@ -121,28 +172,37 @@ def _check_anchor_pointers(workspace: Path | None, checks: list[dict[str, Any]],
         pack_sha = doc.get("pack_sha256")
         manifest_sha = doc.get("manifest_sha256")
         base = name[: -len(".latest.json")]
-        if not isinstance(pack_sha, str) or len(pack_sha) != 64:
+        if not isinstance(pack_sha, str) or not SHA256_HEX.fullmatch(pack_sha):
             checks.append(_check(f"anchor_pointer:{name}", "FAIL", "AEP-G2-001", detail="invalid pack_sha256"))
             continue
-        pack = workspace / f"{base}.{pack_sha}.txt"
-        manifest = workspace / f"{base}.{pack_sha}.manifest.json"
-        if not pack.is_file() or not manifest.is_file():
-            checks.append(_check(f"anchor_pointer:{name}", "FAIL", "AEP-G2-002",
-                                 expected=f"{base}.{pack_sha}.txt and manifest",
-                                 observed="missing content-addressed files"))
+        if manifest_sha is not None and (not isinstance(manifest_sha, str) or not SHA256_HEX.fullmatch(manifest_sha)):
+            checks.append(_check(f"anchor_pointer:{name}", "FAIL", "AEP-G2-001", detail="invalid manifest_sha256"))
             continue
-        actual_pack = sha256_file(pack)
-        actual_manifest = sha256_file(manifest)
-        if actual_pack != pack_sha:
-            checks.append(_check(f"anchor_pointer:{name}", "FAIL", "AEP-G2-002",
-                                 expected=pack_sha, observed=actual_pack))
-            continue
-        if isinstance(manifest_sha, str) and manifest_sha != actual_manifest:
-            checks.append(_check(f"anchor_pointer:{name}", "FAIL", "AEP-G2-002",
-                                 expected=manifest_sha, observed=actual_manifest))
-            continue
-        checks.append(_check(f"anchor_pointer:{name}", "PASS", pack_sha256=pack_sha,
-                             manifest_sha256=actual_manifest))
+        pack = base_dir / f"{base}.{pack_sha}.txt"
+        manifest = base_dir / f"{base}.{pack_sha}.manifest.json"
+        for candidate in (pack, manifest):
+            if candidate.is_symlink() or base_dir not in candidate.resolve().parents:
+                checks.append(_check(f"anchor_pointer:{name}", "FAIL", "AEP-G2-001",
+                                     detail="content-addressed path escaped workspace"))
+                break
+        else:
+            if not pack.is_file() or not manifest.is_file():
+                checks.append(_check(f"anchor_pointer:{name}", "FAIL", "AEP-G2-002",
+                                     expected=f"{base}.{pack_sha}.txt and manifest",
+                                     observed="missing content-addressed files"))
+                continue
+            actual_pack = sha256_file(pack)
+            actual_manifest = sha256_file(manifest)
+            if actual_pack != pack_sha:
+                checks.append(_check(f"anchor_pointer:{name}", "FAIL", "AEP-G2-002",
+                                     expected=pack_sha, observed=actual_pack))
+                continue
+            if isinstance(manifest_sha, str) and manifest_sha != actual_manifest:
+                checks.append(_check(f"anchor_pointer:{name}", "FAIL", "AEP-G2-002",
+                                     expected=manifest_sha, observed=actual_manifest))
+                continue
+            checks.append(_check(f"anchor_pointer:{name}", "PASS", pack_sha256=pack_sha,
+                                 manifest_sha256=actual_manifest))
 
 
 def _check_review_states(coord_root: Path | None, checks: list[dict[str, Any]]) -> None:
@@ -248,13 +308,34 @@ def run_doctor(
     else:
         checks.append(_check("model_admission_config", "WARN", "AEP-G1-003", observed="MISSING"))
 
-    locks = sorted(set(_scan_locks(workspace) + _scan_locks(coord_root)))
+    lock_a = _scan_locks(workspace)
+    lock_b = _scan_locks(coord_root)
+    locks = sorted(set(lock_a["files"] + lock_b["files"]))
+    lock_truncated = lock_a["truncated"] or lock_b["truncated"]
     evidence["lock_residue"] = locks
+    evidence["lock_scan"] = {
+        "workspace": lock_a,
+        "coord_root": lock_b,
+        "truncated": lock_truncated,
+        "max_files": LOCK_SCAN_MAX_FILES,
+        "max_depth": LOCK_SCAN_MAX_DEPTH,
+    }
     checks.append(_check("lock_residue", "WARN" if locks else "PASS",
                          "AEP-DIAG-004" if locks else None, count=len(locks), files=locks))
+    checks.append(_check("lock_scan_coverage", "WARN" if lock_truncated else "PASS",
+                         "AEP-DIAG-004" if lock_truncated else None,
+                         truncated=lock_truncated, max_files=LOCK_SCAN_MAX_FILES,
+                         max_depth=LOCK_SCAN_MAX_DEPTH,
+                         count_truncated=lock_a["count_truncated"] or lock_b["count_truncated"],
+                         depth_pruned=lock_a["depth_pruned"] or lock_b["depth_pruned"]))
 
     _check_anchor_pointers(workspace, checks, evidence)
     _check_review_states(coord_root, checks)
+    pointer_scan = evidence.get("anchor_pointer_scan", {})
+    if pointer_scan.get("truncated"):
+        checks.append(_check("anchor_pointer_scan_coverage", "WARN", "AEP-DIAG-004",
+                             count=pointer_scan["count"], total=pointer_scan["total"],
+                             max_files=pointer_scan["max_files"]))
 
     counts = {
         "pass": sum(1 for c in checks if c["status"] == "PASS"),

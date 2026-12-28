@@ -8,6 +8,7 @@ by construction; no repository state is modified.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -26,10 +27,13 @@ class ReviewBundleError(ValueError):
 
 
 def _git_show(root: Path, commit: str) -> str:
+    env = os.environ.copy()
+    env["GIT_OPTIONAL_LOCKS"] = "0"
     try:
         proc = subprocess.run(
-            ["git", "show", "--format=", "--no-ext-diff", "--no-color", "--no-renames", commit],
-            cwd=str(root), capture_output=True, text=True,
+            ["git", "--no-optional-locks", "show", "--format=", "--no-ext-diff",
+             "--no-color", "--no-renames", commit],
+            cwd=str(root), env=env, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=30, shell=False, check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -105,7 +109,8 @@ def build_review_bundle(
     header_lines.append("[AEP REVIEW DIFF]")
     header = "\n".join(header_lines) + "\n"
 
-    overhead = _utf8_len("[AEP REVIEW 1/1]\n") + _utf8_len(protocol_footer(1, 1)) + 4
+    # Upper bound for up to 512 chunks: widest index/total digits and longest (non-final) footer.
+    overhead = _utf8_len("[AEP REVIEW 100/100]\n") + _utf8_len(protocol_footer(1, 100)) + 1
     body_limit = split_bytes - overhead
     if body_limit < 100:
         raise ReviewBundleError("split_bytes_too_small_for_header")
@@ -122,14 +127,18 @@ def build_review_bundle(
         if _utf8_len(chunk) > split_bytes:
             raise ReviewBundleError("chunk_exceeds_split_bytes")
 
-    bundle_digest = hashlib.sha256("\n".join(chunks).encode("utf-8")).hexdigest()
+    bundle_text = "\n".join(chunks)
+    bundle_digest = hashlib.sha256(bundle_text.encode("utf-8")).hexdigest()
     return {
         "schema": BUNDLE_SCHEMA,
         "read_only": True,
         "commit": commit,
         "split_bytes": split_bytes,
         "total_chunks": total,
+        "total_bytes": _utf8_len(bundle_text),
         "bundle_sha256": bundle_digest,
+        "diff_sha256": hashlib.sha256(diff.encode("utf-8")).hexdigest(),
+        "header_sha256": hashlib.sha256(header.encode("utf-8")).hexdigest(),
         "red_line_sha256": red_lines,
         "chunks": chunks,
     }

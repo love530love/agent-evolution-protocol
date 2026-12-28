@@ -17,64 +17,124 @@ from .doctor import RED_LINE_BASELINES, sha256_file
 EVIDENCE_SCHEMA = "aep-evidence-coverage-v1"
 KNOWN_RACE = "tests/test_coord_live.py:168"
 
-_FAILED_LINE = re.compile(r"^(?:FAILED|ERROR)\s+(\S+)", re.MULTILINE)
-_PYTEST_SUMMARY = re.compile(
-    r"(?P<passed>\d+)\s+passed\b.*?(?:(?P<failed>\d+)\s+failed\b)?", re.DOTALL
+# Failure item lines are parsed separately from summary lines so that a green
+# or failing summary can never be mistaken for a test identifier.
+_PYTEST_ITEM = re.compile(r"^(?:FAILED|ERROR)\s+(?!\()(\S+)", re.MULTILINE)
+_UNITTEST_ITEM = re.compile(r"^(?:FAIL|ERROR):\s+(\S+)", re.MULTILINE)
+_PYTEST_SUMMARY_LINE = re.compile(
+    r"^(?P<line>\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|subtests passed)\b[^\n]*)$",
+    re.MULTILINE,
 )
-_FAILED_COUNT = re.compile(r"(?P<failed>\d+)\s+failed\b")
-_ERROR_COUNT = re.compile(r"(?P<errors>\d+)\s+error\b")
+_COUNT_TOKEN = re.compile(
+    r"(?P<n>\d+)\s+(?P<kind>subtests passed|passed|failed|errors?|skipped|xfailed|xpassed)"
+)
+_UNITTEST_RAN = re.compile(r"^Ran\s+(?P<total>\d+)\s+tests?\s+in\s+", re.MULTILINE)
 _UNITTEST_OK = re.compile(r"^OK\b", re.MULTILINE)
-_UNITTEST_FAIL = re.compile(r"^(?:FAILED|ERROR):", re.MULTILINE)
+_UNITTEST_FAIL = re.compile(r"^FAILED\s+\((?P<detail>[^)]*)\)", re.MULTILINE)
+_UNITTEST_FAIL_COUNT = re.compile(r"(?:failures|errors)=(\d+)")
+_TRACEBACK = re.compile(r"Traceback \(most recent call last\):|^AssertionError\b", re.MULTILINE)
 
 
 def classify_gate_log(text: str) -> dict[str, Any]:
-    """Classify a local pytest/unittest gate log without ever modifying tests."""
-    failed_ids = sorted(set(_FAILED_LINE.findall(text)))
-    failed_count_match = _FAILED_COUNT.search(text)
-    error_count_match = _ERROR_COUNT.search(text)
-    declared_failed = int(failed_count_match.group("failed")) if failed_count_match else 0
-    declared_errors = int(error_count_match.group("errors")) if error_count_match else 0
+    """Classify a local pytest/unittest gate log without ever modifying tests.
+
+    Audit failure items first, without deduplication. Declared failure counts
+    must match the parsed items exactly, summary formats must not be mixed,
+    and a green summary can never override a failure record or traceback.
+    """
+    if type(text) is not str:
+        return {"classification": "UNKNOWN_BLOCKED", "release_blocked": True,
+                "failed_items": [], "reason": "non-string gate log"}
+    pytest_items = _PYTEST_ITEM.findall(text)  # deliberately not deduplicated
+    unittest_items = _UNITTEST_ITEM.findall(text)
+    failed_items = pytest_items + unittest_items
+    pytest_summaries = [m.group("line") for m in _PYTEST_SUMMARY_LINE.finditer(text)]
+    unittest_ran = _UNITTEST_RAN.findall(text)
     unittest_ok = bool(_UNITTEST_OK.search(text))
-    unittest_fail = bool(_UNITTEST_FAIL.search(text))
-
-    if declared_failed == 0 and declared_errors == 0 and not unittest_fail and not failed_ids:
-        if _PYTEST_SUMMARY.search(text) or unittest_ok:
-            return {
-                "classification": "ALL_GREEN",
-                "release_blocked": False,
-                "failed_items": [],
-                "declared_failed": 0,
-                "declared_errors": 0,
-            }
-        return {
-            "classification": "UNKNOWN_BLOCKED",
-            "release_blocked": True,
-            "failed_items": [],
-            "declared_failed": 0,
-            "declared_errors": 0,
-            "reason": "no parsable green summary",
-        }
-
-    if failed_ids and all(item == KNOWN_RACE or item.startswith(KNOWN_RACE + "::") for item in failed_ids):
-        if declared_failed <= len(failed_ids) and declared_errors == 0 and not unittest_fail:
-            return {
-                "classification": "KNOWN_RACE_PASS_WITH_NOTE",
-                "release_blocked": False,
-                "failed_items": failed_ids,
-                "declared_failed": declared_failed,
-                "declared_errors": declared_errors,
-                "note": "sole failure matches the known race tests/test_coord_live.py:168",
-            }
-
-    return {
-        "classification": "RELEASE_BLOCKED",
-        "release_blocked": True,
-        "failed_items": failed_ids,
-        "declared_failed": declared_failed,
-        "declared_errors": declared_errors,
-        "unittest_fail": unittest_fail,
-        "reason": "non-known or unattributable failure",
+    unittest_fail = _UNITTEST_FAIL.search(text)
+    traceback_present = bool(_TRACEBACK.search(text))
+    base = {
+        "failed_items": failed_items,
+        "pytest_summaries": pytest_summaries,
+        "unittest_failure_summary": unittest_fail.group("detail") if unittest_fail else None,
     }
+
+    def result(kind: str, reason: str | None = None, **fields: Any) -> dict[str, Any]:
+        row = {
+            "classification": kind,
+            "release_blocked": kind != "ALL_GREEN" and kind != "KNOWN_RACE_PASS_WITH_NOTE",
+            **base,
+            **fields,
+        }
+        if reason:
+            row["reason"] = reason
+        if kind == "KNOWN_RACE_PASS_WITH_NOTE":
+            row["note"] = "sole failure matches the known race tests/test_coord_live.py:168"
+        return row
+
+    has_pytest_summary = bool(pytest_summaries)
+    has_unittest_summary = bool(unittest_ran or unittest_ok or unittest_fail)
+    if has_pytest_summary and has_unittest_summary:
+        return result("UNKNOWN_BLOCKED", "mixed pytest and unittest summary formats")
+    if not has_pytest_summary and not has_unittest_summary:
+        return result("UNKNOWN_BLOCKED", "no parsable green summary")
+
+    if has_pytest_summary:
+        if len(set(pytest_summaries)) != 1:
+            return result("UNKNOWN_BLOCKED", "multiple distinct pytest summary lines")
+        counts: dict[str, int] = {}
+        for match in _COUNT_TOKEN.finditer(pytest_summaries[0]):
+            kind = match.group("kind")
+            if kind.startswith("error"):
+                kind = "errors"
+            counts[kind] = counts.get(kind, 0) + int(match.group("n"))
+        declared_failed = counts.get("failed", 0) + counts.get("errors", 0)
+        declared_total = sum(counts.values())
+        if declared_total <= 0:
+            return result("UNKNOWN_BLOCKED", "no test totals in pytest summary")
+        if unittest_items:
+            return result("UNKNOWN_BLOCKED", "mixed pytest and unittest failure item formats")
+        # A green summary followed by a failure record is always a release blocker,
+        # even when the trailing summary line is absent or inconsistent.
+        green_end = max(
+            (m.end() for m in _PYTEST_SUMMARY_LINE.finditer(text)
+             if sum(int(t.group("n")) for t in _COUNT_TOKEN.finditer(m.group("line"))
+                    if t.group("kind") in ("failed", "errors", "error")) == 0),
+            default=-1,
+        )
+        failure_starts = [m.start() for m in _PYTEST_ITEM.finditer(text)]
+        if green_end >= 0 and failure_starts and min(failure_starts) > green_end:
+            return result("RELEASE_BLOCKED", "failure record present after green summary")
+        if declared_failed != len(pytest_items):
+            return result("UNKNOWN_BLOCKED", "declared failure count does not match parsed failure items")
+        if declared_failed == 0:
+            if pytest_items:
+                return result("RELEASE_BLOCKED", "failure record present after green summary")
+            if traceback_present:
+                return result("UNKNOWN_BLOCKED", "unattributed traceback or assertion error")
+            return result("ALL_GREEN", declared_failed=0, declared_errors=0)
+        if all(item == KNOWN_RACE or item.startswith(KNOWN_RACE + "::") for item in pytest_items):
+            return result("KNOWN_RACE_PASS_WITH_NOTE", declared_failed=declared_failed, declared_errors=0)
+        return result("RELEASE_BLOCKED", "non-known failure item",
+                      declared_failed=declared_failed, declared_errors=0)
+
+    # unittest summary path
+    if pytest_items:
+        return result("UNKNOWN_BLOCKED", "mixed pytest and unittest failure item formats")
+    if unittest_fail:
+        declared_failed = sum(int(n) for n in _UNITTEST_FAIL_COUNT.findall(unittest_fail.group("detail")))
+        if declared_failed != len(unittest_items):
+            return result("UNKNOWN_BLOCKED", "declared unittest failure count does not match parsed items")
+        if declared_failed == 0:
+            return result("UNKNOWN_BLOCKED", "unittest failure summary without attributable items")
+        return result("RELEASE_BLOCKED", "unittest failure record present", declared_failed=declared_failed)
+    if unittest_items:
+        return result("UNKNOWN_BLOCKED", "unittest failure items without unittest failure summary")
+    if traceback_present:
+        return result("UNKNOWN_BLOCKED", "unattributed traceback or assertion error")
+    if not unittest_ran:
+        return result("UNKNOWN_BLOCKED", "unittest OK without test count")
+    return result("ALL_GREEN", declared_failed=0, declared_errors=0)
 
 
 def _file_evidence(label: str, path: Path) -> dict[str, Any]:

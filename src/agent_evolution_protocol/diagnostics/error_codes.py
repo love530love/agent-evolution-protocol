@@ -46,8 +46,8 @@ _CATALOG_ROWS = (
      "Restore the SCHEMA identifier; do not modify it in feature branches.", "none"),
     ("AEP-DIAG-003", "DIAG", "WARN", "One or more canonical JSON Schema files are missing or unreadable.",
      "Restore the schema file from the exact release commit.", "none"),
-    ("AEP-DIAG-004", "DIAG", "WARN", "Lock residue detected in the inspected root.",
-     "Inspect for a live writer before removing stale locks; never kill by name or PID.", "none"),
+    ("AEP-DIAG-004", "DIAG", "WARN", "Lock residue or bounded-scan coverage limit detected in the inspected root.",
+     "Inspect for a live writer before removing stale locks; never kill by name or PID; pass the exact coord_root to reduce depth pruning.", "none"),
     ("AEP-DIAG-005", "DIAG", "FAIL", "Evidence coverage is incomplete or the gate log contains a non-known failure.",
      "Collect the missing evidence and rerun the exact commit gate; do not modify tests to pass.", "none"),
     ("AEP-DIAG-006", "DIAG", "FAIL", "Release preflight is blocked by red-line diff or baseline mismatch.",
@@ -67,8 +67,21 @@ ERROR_CATALOG: dict[str, dict[str, str]] = {
 }
 
 _SECRET_PATTERNS = (
-    re.compile(r"(?i)\b(authorization|bearer|api[_-]?key|token|secret|password|passwd)\b\s*[:=]\s*\S+"),
-    re.compile(r"(?i)Bearer\s+[A-Za-z0-9._~+/-]+=*"),
+    # URL userinfo credentials, e.g. https://user:pass@host/path
+    re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s:/@]+:[^\s/@]+@"),
+    # Authorization schemes, case-insensitive
+    re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/-]+=*"),
+    # JSON fields, environment variables, CLI key=value, adjacent sensitive fields
+    re.compile(
+        r"(?i)\b(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+        r"token|secret|password|passwd|credential|private[_-]?key|client[_-]?secret)\b"
+        r"\s*[\"']?\s*[:：=]\s*[\"']?[^\s,;}\]\"']+"
+    ),
+    # Long options, e.g. --api-key=... or --password ...
+    re.compile(
+        r"(?i)--[a-z0-9-]*(?:key|token|secret|password|passwd|credential)[a-z0-9-]*"
+        r"(?:\s*=\s*|\s+)[\"']?[^\s,;}\]\"']+"
+    ),
 )
 
 
