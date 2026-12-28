@@ -164,6 +164,10 @@ def _posix_open_parent(base: Path, parts: list[str]) -> tuple[int, int]:
         return parent_fd, file_fd
     except OSError as exc:
         os.close(parent_fd)
+        if exc.errno == errno.ELOOP:
+            raise PathSafetyError(
+                "symlink_or_reparse_rejected", path=f"{base}/{'/'.join(parts)}"
+            ) from exc
         raise PathSafetyError("open_failed", path=f"{base}/{'/'.join(parts)}:{exc}") from exc
 
 
