@@ -9,10 +9,10 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 > 手改会让 `tests/test_skill_manifest.py` 失败——这是刻意的：
 > 上一版研究文档把 `schema=aep-next-action-v1` 写错了整整两天，因为散文不会报错。
 
-- 命令总数：**155**
-- 风险分布：read-only 33、mutating 106、irreversible 16
-- 用途已记录：**119** / 155（未记录 36，只允许减少）
-- 清单摘要：`sha256:2b63292cfe2a26430ec442d467905648af13fe9ab202ca57ff4f2fbd80430b9e`
+- 命令总数：**161**
+- 风险分布：read-only 37、mutating 108、irreversible 16
+- 用途已记录：**125** / 161（未记录 36，只允许减少）
+- 清单摘要：`sha256:6fd8532962e2e6da38d67e5507ac162b9210950492d9151ff8fca9f94e8c9f79`
 
 风险分级是**声明**而不是推导：未登记的命令一律按 `mutating` 处理。
 把会写的命令标成 `read-only` 是这里唯一有代价的错误，所以默认值朝安全方向倒。
@@ -114,6 +114,9 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-feed` | mutating | `—` | Read the shared feed merging the conversation journal (user instructions, model replies, announcements, progress) and live rooms into one chronological stream with per-agent unread counts. |
 | `coord-governance` | mutating | `ACTION` | *未记录* |
 | `coord-guided-retry` | mutating | `--attempted-action --error` | Classify a failed action and its error into guided retry guidance at a given risk level. |
+| `coord-handoff-pack` | mutating | `--out` | Build a no-clobber canonical cross-session handoff pack binding HEAD, controlled files, Anchor Pack and G3 state. |
+| `coord-handoff-render` | read-only | `--pack` | Read-only deterministic plain-text rendering of a verified cross-session handoff pack. |
+| `coord-handoff-verify` | read-only | `--pack` | Read-only verification of a cross-session handoff pack against the current repository snapshot. |
 | `coord-improvement` | mutating | `ACTION` | *未记录* |
 | `coord-inbox` | mutating | `--agent` | Read one agent's unread mail in full across coordination roots; --ack writes the read receipts. |
 | `coord-join-audit` | mutating | `--root` | Find one task id living in two coordination roots. |
@@ -139,6 +142,9 @@ description: AEP multi-agent coordination CLI surface: run and take over tasks, 
 | `coord-process-probe` | read-only | `--pid` | Read-only probe of one pid: command line, executable path and parent chain via toolhelp and NtQueryInformationProcess. |
 | `coord-project-evidence` | mutating | `ACTION` | Seal, verify or inspect time-bounded advisory evidence from another project. |
 | `coord-provider-catalog` | read-only | `—` | List optional execution providers without installing or probing them. |
+| `coord-provider-health` | mutating | `ACTION` | Mutate the deterministic provider health ledger: init, record a host-observed outcome, or reset an identity lock. |
+| `coord-provider-health-status` | read-only | `--provider --config-digest` | Read-only provider health status showing persisted and derived states separately. |
+| `coord-provider-select` | read-only | `—` | Read-only deterministic provider selection over the G1 admission registry and H1 health ledger. |
 | `coord-providers` | mutating | `ACTION` | List, promote or retire optional execution providers. |
 | `coord-quota-failover` | mutating | `ACTION` | TASK-008B: quota signal normalisation and idempotent failover. |
 | `coord-reasoning` | mutating | `ACTION` | Create a structured reasoning request for a task or read its status from the coordination root. |

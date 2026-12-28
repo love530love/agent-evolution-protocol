@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-evolution-protocol.local/schemas/provider-health-v1.schema.json",
+  "title": "AEP Provider Health State v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "provider", "config_digest", "state", "policy",
+    "consecutive_failures", "cooldown_until_utc", "last_outcome",
+    "last_outcome_certainty", "indeterminate_count", "last_observed_at_utc",
+    "last_observation_seq", "revision", "updated_at_utc",
+    "reset_reason", "reset_at_utc", "reset_actor", "probe_lease"
+  ],
+  "properties": {
+    "schema": {"const": "aep-provider-health-v1"},
+    "provider": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+    "config_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "state": {
+      "type": "string",
+      "enum": ["HEALTHY", "RATE_LIMITED", "QUOTA_EXHAUSTED", "DEGRADED", "IDENTITY_LOCKED"]
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policy_version", "degraded_failure_threshold"],
+      "properties": {
+        "policy_version": {"const": "aep-provider-health-policy-v1"},
+        "degraded_failure_threshold": {"type": "integer", "minimum": 1, "maximum": 100}
+      }
+    },
+    "consecutive_failures": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+    "cooldown_until_utc": {
+      "type": ["string", "null"],
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "last_outcome": {
+      "type": ["string", "null"],
+      "enum": [
+        "success", "rate_limited", "quota_exhausted", "server_error",
+        "timeout", "network_error", "identity_mismatch", null
+      ]
+    },
+    "last_outcome_certainty": {
+      "type": ["string", "null"],
+      "enum": ["CERTAIN", "INDETERMINATE", null]
+    },
+    "indeterminate_count": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+    "last_observed_at_utc": {
+      "type": ["string", "null"],
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "last_observation_seq": {"type": "integer", "minimum": -1, "maximum": 2147483647},
+    "revision": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+    "updated_at_utc": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "reset_reason": {"type": ["string", "null"], "minLength": 1, "maxLength": 500},
+    "reset_at_utc": {
+      "type": ["string", "null"],
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "reset_actor": {
+      "type": ["string", "null"],
+      "pattern": "^[A-Za-z0-9._-]{1,64}$"
+    },
+    "probe_lease": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "lease_id", "config_digest", "owner_id", "acquired_at_utc", "expires_at_utc"
+      ],
+      "properties": {
+        "lease_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "config_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "owner_id": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$"},
+        "acquired_at_utc": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+        },
+        "expires_at_utc": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+        }
+      }
+    }
+  }
+}

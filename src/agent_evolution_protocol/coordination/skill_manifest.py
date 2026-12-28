@@ -72,6 +72,10 @@ READ_ONLY_COMMANDS = frozenset({
     "coord-timeout-recovery",
     # v0.8.1: read-only diagnostics, evidence and review helpers
     "review", "release",
+    # v0.8.2: read-only health/selection/handoff helpers (mutating siblings
+    # coord-provider-health and coord-handoff-pack stay on the safe default)
+    "coord-provider-health-status", "coord-provider-select",
+    "coord-handoff-verify", "coord-handoff-render",
 })
 
 #: Commands whose effect leaves this machine or destroys local state, so no

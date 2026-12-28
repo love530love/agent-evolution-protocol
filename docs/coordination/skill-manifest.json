@@ -1,8 +1,8 @@
 {
   "by_risk": {
     "irreversible": 16,
-    "mutating": 106,
-    "read-only": 33
+    "mutating": 108,
+    "read-only": 37
   },
   "commands": [
     {
@@ -4763,6 +4763,145 @@
     {
       "arguments": [
         {
+          "dest": "out",
+          "flags": [
+            "--out"
+          ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "repo_root",
+          "flags": [
+            "--repo-root"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": [],
+          "dest": "controlled_file",
+          "flags": [
+            "--controlled-file"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "anchor_pointer",
+          "flags": [
+            "--anchor-pointer"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "review_state",
+          "flags": [
+            "--review-state"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": [],
+          "dest": "delta_line",
+          "flags": [
+            "--delta-line"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": [],
+          "dest": "delta_reference",
+          "flags": [
+            "--delta-reference"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "target_role",
+          "flags": [
+            "--target-role"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "commit",
+          "flags": [
+            "--commit"
+          ],
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "created_at_utc",
+          "flags": [
+            "--created-at-utc"
+          ],
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-handoff-pack",
+      "purpose": "Build a no-clobber canonical cross-session handoff pack binding HEAD, controlled files, Anchor Pack and G3 state.",
+      "risk": "mutating"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "pack",
+          "flags": [
+            "--pack"
+          ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "repo_root",
+          "flags": [
+            "--repo-root"
+          ],
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-handoff-render",
+      "purpose": "Read-only deterministic plain-text rendering of a verified cross-session handoff pack.",
+      "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "pack",
+          "flags": [
+            "--pack"
+          ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "repo_root",
+          "flags": [
+            "--repo-root"
+          ],
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-handoff-verify",
+      "purpose": "Read-only verification of a cross-session handoff pack against the current repository snapshot.",
+      "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
           "choices": [
             "advance",
             "brief",
@@ -6526,6 +6665,98 @@
       "documented": true,
       "name": "coord-provider-catalog",
       "purpose": "List optional execution providers without installing or probing them.",
+      "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
+          "choices": [
+            "init",
+            "record",
+            "reset"
+          ],
+          "dest": "action",
+          "flags": [],
+          "kind": "positional",
+          "nargs": "A...",
+          "required": true
+        }
+      ],
+      "documented": true,
+      "name": "coord-provider-health",
+      "purpose": "Mutate the deterministic provider health ledger: init, record a host-observed outcome, or reset an identity lock.",
+      "risk": "mutating",
+      "subcommands": [
+        "init",
+        "record",
+        "reset"
+      ]
+    },
+    {
+      "arguments": [
+        {
+          "dest": "provider",
+          "flags": [
+            "--provider"
+          ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "config_digest",
+          "flags": [
+            "--config-digest"
+          ],
+          "kind": "option",
+          "required": true
+        },
+        {
+          "dest": "now_utc",
+          "flags": [
+            "--now-utc"
+          ],
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-provider-health-status",
+      "purpose": "Read-only provider health status showing persisted and derived states separately.",
+      "risk": "read-only"
+    },
+    {
+      "arguments": [
+        {
+          "dest": "registry",
+          "flags": [
+            "--registry"
+          ],
+          "help": "registry JSON path (default: AEP_MODEL_ADMISSION_REGISTRY or repo config/model_admission.json)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "default": [],
+          "dest": "priority",
+          "flags": [
+            "--priority"
+          ],
+          "help": "config_digest priority entry, repeatable (index 0 is primary)",
+          "kind": "option",
+          "required": false
+        },
+        {
+          "dest": "now_utc",
+          "flags": [
+            "--now-utc"
+          ],
+          "kind": "option",
+          "required": false
+        }
+      ],
+      "documented": true,
+      "name": "coord-provider-select",
+      "purpose": "Read-only deterministic provider selection over the G1 admission registry and H1 health ledger.",
       "risk": "read-only"
     },
     {
@@ -10388,9 +10619,9 @@
       "risk": "mutating"
     }
   ],
-  "count": 155,
-  "digest": "sha256:2b63292cfe2a26430ec442d467905648af13fe9ab202ca57ff4f2fbd80430b9e",
-  "documented": 119,
+  "count": 161,
+  "digest": "sha256:6fd8532962e2e6da38d67e5507ac162b9210950492d9151ff8fca9f94e8c9f79",
+  "documented": 125,
   "generated_from": "agent_evolution_protocol.cli:build_parser",
   "global_arguments": [
     {

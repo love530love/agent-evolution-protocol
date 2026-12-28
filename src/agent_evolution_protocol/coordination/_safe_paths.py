@@ -1,0 +1,491 @@
+"""Internal path-safety, stable-read and atomic-write helpers (stdlib only).
+
+These helpers are shared only by the v0.8.2 provider-health and session-handoff
+modules.  They never import or modify the existing L3 ledger lock implementation.
+
+Security boundary (stated honestly):
+
+* POSIX: directory file descriptors are opened component by component with
+  ``O_DIRECTORY | O_NOFOLLOW`` and every subsequent open/replace uses ``dir_fd``,
+  so the kernel resolves the operation relative to the already verified
+  directory handle.  Platforms lacking those primitives fail closed.
+* Windows: the standard library has no ``openat`` equivalent.  Every component
+  is checked with ``lstat`` for symlinks and reparse points, the opened handle's
+  final path is verified through ``GetFinalPathNameByHandleW``, and ``fstat``
+  identity is compared with ``lstat``.  Any mismatch or unverifiable identity
+  (for example ``st_ino == 0``) fails closed.  This prevents symlink/junction
+  redirection and cooperative concurrent replacement; a same-privilege adversary
+  racing the final path lookup is an explicit known limitation of a stdlib-only
+  implementation and is not claimed to be eliminated.
+"""
+from __future__ import annotations
+
+import contextlib
+import errno
+import math
+import os
+import re
+import secrets
+import stat as stat_module
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+MAX_PATH_LENGTH = 512
+MAX_PATH_COMPONENTS = 64
+DEFAULT_LOCK_TIMEOUT = 2.0
+LOCK_POLL_SECONDS = 0.01
+MAX_LOCK_TIMEOUT = 60.0
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_REPARSE_POINT = getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+class PathSafetyError(ValueError):
+    """A deterministic, fail-closed path or file-identity failure."""
+
+    def __init__(self, detail: str, *, path: str = "", code: str = "AEP-H2-004") -> None:
+        self.code = code
+        self.detail = detail
+        self.path = path
+        super().__init__(f"{code}:{detail}:{path}" if path else f"{code}:{detail}")
+
+
+def validate_relative_path(value: Any, *, field: str = "path") -> str:
+    """Validate a relative POSIX-style path and return it unchanged."""
+    if type(value) is not str or not value:
+        raise PathSafetyError(f"invalid_{field}", path=str(value))
+    if len(value) > MAX_PATH_LENGTH:
+        raise PathSafetyError(f"{field}_too_long", path=value[:80])
+    if _CONTROL_CHARS.search(value) or "\\" in value:
+        raise PathSafetyError(f"{field}_invalid_chars", path=value)
+    if value.startswith("/") or re.match(r"^[A-Za-z]:", value):
+        raise PathSafetyError(f"{field}_absolute_rejected", path=value)
+    parts = value.split("/")
+    if len(parts) > MAX_PATH_COMPONENTS:
+        raise PathSafetyError(f"{field}_too_many_components", path=value)
+    for part in parts:
+        if part in ("", ".", ".."):
+            raise PathSafetyError(f"{field}_traversal_rejected", path=value)
+    return value
+
+
+def validate_safe_label(value: Any, *, field: str = "label", max_length: int = 64) -> str:
+    if type(value) is not str or not re.fullmatch(r"[A-Za-z0-9._-]{1,%d}" % max_length, value):
+        raise PathSafetyError(f"invalid_{field}", path=str(value)[:80])
+    return value
+
+
+def _is_reparse_or_symlink(st: os.stat_result) -> bool:
+    if stat_module.S_ISLNK(st.st_mode):
+        return True
+    attributes = getattr(st, "st_file_attributes", 0)
+    return bool(attributes & _REPARSE_POINT)
+
+
+def _lstat_checked(path: Path, *, code: str = "AEP-H2-004") -> os.stat_result:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise PathSafetyError("file_missing", path=str(path), code=code) from exc
+    except OSError as exc:
+        raise PathSafetyError("lstat_failed", path=f"{path}:{exc}", code=code) from exc
+    if _is_reparse_or_symlink(st):
+        raise PathSafetyError("symlink_or_reparse_rejected", path=str(path), code=code)
+    return st
+
+
+def _windows_final_path(fd: int) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        import msvcrt
+
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = kernel32.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
+        if size == 0 or size >= len(buffer):
+            raise OSError(ctypes.get_last_error(), "GetFinalPathNameByHandleW failed")
+        raw = buffer.value
+    except (OSError, ValueError, AttributeError) as exc:
+        raise PathSafetyError("identity_unverifiable", path=f"final_path:{exc}") from exc
+    if raw.startswith("\\\\?\\UNC\\"):
+        raw = "\\\\" + raw[8:]
+    elif raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+    return os.path.normcase(os.path.abspath(raw))
+
+
+def _verify_fd_identity(fd: int, path: Path) -> os.stat_result:
+    try:
+        opened = os.fstat(fd)
+        listed = os.lstat(path)
+    except OSError as exc:
+        raise PathSafetyError("identity_unverifiable", path=str(path)) from exc
+    if _is_reparse_or_symlink(listed):
+        raise PathSafetyError("symlink_or_reparse_rejected", path=str(path))
+    if os.name == "nt":
+        expected = os.path.normcase(os.path.abspath(str(path)))
+        actual = _windows_final_path(fd)
+        if actual != expected:
+            raise PathSafetyError("final_path_mismatch", path=str(path))
+    if opened.st_dev != listed.st_dev or opened.st_ino != listed.st_ino:
+        raise PathSafetyError("file_identity_mismatch", path=str(path))
+    if opened.st_ino == 0 and os.name == "nt":
+        raise PathSafetyError("identity_unverifiable", path=str(path))
+    if opened.st_size != listed.st_size or opened.st_mtime_ns != listed.st_mtime_ns:
+        raise PathSafetyError("file_identity_mismatch", path=str(path))
+    return opened
+
+
+def _posix_open_dir(base: Path) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if not (getattr(os, "O_DIRECTORY", 0) and getattr(os, "O_NOFOLLOW", 0)):
+        raise PathSafetyError("platform_unsupported", path=str(base))
+    try:
+        return os.open(str(base), flags)
+    except OSError as exc:
+        raise PathSafetyError("directory_open_failed", path=f"{base}:{exc}") from exc
+
+
+def _posix_open_parent(base: Path, parts: list[str]) -> tuple[int, int]:
+    """Return (parent_fd, final_fd) for the final component, all dir_fd based."""
+    flags_dir = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    parent_fd = _posix_open_dir(base)
+    try:
+        for component in parts[:-1]:
+            nxt = os.open(component, flags_dir, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = nxt
+        file_fd = os.open(parts[-1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+        return parent_fd, file_fd
+    except OSError as exc:
+        os.close(parent_fd)
+        raise PathSafetyError("open_failed", path=f"{base}/{'/'.join(parts)}:{exc}") from exc
+
+
+def _windows_verify_components(base: Path, parts: list[str]) -> Path:
+    current = base
+    for component in parts:
+        current = current / component
+        st = _lstat_checked(current)
+        if current != base / "/".join(parts) and not stat_module.S_ISDIR(st.st_mode):
+            raise PathSafetyError("not_a_directory", path=str(current))
+    return current
+
+
+def safe_read_bytes(base: Path, relative: str, *, max_bytes: int, code: str = "AEP-H2-004") -> tuple[bytes, os.stat_result]:
+    """Read a bounded file below ``base`` with stable-read and identity checks."""
+    rel = validate_relative_path(relative)
+    parts = rel.split("/")
+    base = Path(base)
+    if os.name != "nt":
+        parent_fd, file_fd = _posix_open_parent(base, parts)
+        try:
+            opened = os.fstat(file_fd)
+            if opened.st_size > max_bytes:
+                raise PathSafetyError("file_too_large", path=rel, code=code)
+            chunks: list[bytes] = []
+            remaining = max_bytes + 1
+            while remaining > 0:
+                chunk = os.read(file_fd, min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b"".join(chunks)
+            after = os.fstat(file_fd)
+        finally:
+            os.close(file_fd)
+            os.close(parent_fd)
+        if len(data) > max_bytes:
+            raise PathSafetyError("file_too_large", path=rel, code=code)
+        if (after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_ino) != (
+            opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns, opened.st_ino
+        ) or len(data) != opened.st_size:
+            raise PathSafetyError("file_changed_during_read", path=rel, code=code)
+        return data, after
+
+    full = _windows_verify_components(base, parts)
+    try:
+        fd = os.open(str(full), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except OSError as exc:
+        raise PathSafetyError("open_failed", path=f"{rel}:{exc}", code=code) from exc
+    try:
+        opened = _verify_fd_identity(fd, full)
+        if opened.st_size > max_bytes:
+            raise PathSafetyError("file_too_large", path=rel, code=code)
+        chunks = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise PathSafetyError("file_too_large", path=rel, code=code)
+    if (after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_ino) != (
+        opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns, opened.st_ino
+    ) or len(data) != opened.st_size:
+        raise PathSafetyError("file_changed_during_read", path=rel, code=code)
+    return data, after
+
+
+def _lock_contention(exc: OSError) -> bool:
+    if exc.errno in (errno.EACCES, errno.EAGAIN):
+        return True
+    if os.name == "nt" and getattr(exc, "winerror", None) in (33, 170):
+        return True
+    return False
+
+
+def bounded_lock_timeout(timeout: float | None) -> float:
+    if timeout is None:
+        return DEFAULT_LOCK_TIMEOUT
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise PathSafetyError("invalid_lock_timeout")
+    wait = float(timeout)
+    if not math.isfinite(wait) or wait < 0.0 or wait > MAX_LOCK_TIMEOUT:
+        raise PathSafetyError("invalid_lock_timeout")
+    return wait
+
+
+@contextlib.contextmanager
+def file_lock(base_dir: Path, lock_name: str, *, timeout: float | None = None,
+              conflict_code: str = "AEP-H1-002"):
+    """Exclusive OS lock on a verified ``<base_dir>/<lock_name>`` object."""
+    wait = bounded_lock_timeout(timeout)
+    validate_relative_path(lock_name, field="lock_name")
+    base = Path(base_dir)
+    lock_path = base / lock_name
+    if os.name != "nt":
+        dir_fd = _posix_open_dir(base)
+        try:
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(lock_name, flags, 0o600, dir_fd=dir_fd)
+            except OSError as exc:
+                raise PathSafetyError("lock_open_failed", path=str(lock_path), code=conflict_code) from exc
+            try:
+                listed = os.stat(lock_name, dir_fd=dir_fd, follow_symlinks=False)
+                if _is_reparse_or_symlink(listed):
+                    raise PathSafetyError("lock_symlink_rejected", path=str(lock_path), code=conflict_code)
+                opened = os.fstat(fd)
+                if opened.st_dev != listed.st_dev or opened.st_ino != listed.st_ino:
+                    raise PathSafetyError("lock_identity_mismatch", path=str(lock_path), code=conflict_code)
+                import fcntl
+
+                deadline = time.monotonic() + wait
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError as exc:
+                        if not _lock_contention(exc):
+                            raise PathSafetyError("lock_failed", path=str(lock_path), code=conflict_code) from exc
+                        if time.monotonic() >= deadline:
+                            raise PathSafetyError("lock_timeout", path=str(lock_path), code=conflict_code) from exc
+                        time.sleep(LOCK_POLL_SECONDS)
+                try:
+                    yield lock_path
+                finally:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dir_fd)
+        return
+
+    # Windows: verify components, open, verify identity/final path, lock fd.
+    if lock_path.exists() or lock_path.is_symlink():
+        listed = _lstat_checked(lock_path, code=conflict_code)
+        if stat_module.S_ISDIR(listed.st_mode):
+            raise PathSafetyError("lock_is_directory", path=str(lock_path), code=conflict_code)
+    try:
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    except OSError as exc:
+        raise PathSafetyError("lock_open_failed", path=str(lock_path), code=conflict_code) from exc
+    try:
+        opened = _verify_fd_identity(fd, lock_path)
+        if opened.st_size == 0:
+            os.write(fd, b"\0")
+            os.fsync(fd)
+        import msvcrt
+
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as exc:
+                if not _lock_contention(exc):
+                    raise PathSafetyError("lock_failed", path=str(lock_path), code=conflict_code) from exc
+                if time.monotonic() >= deadline:
+                    raise PathSafetyError("lock_timeout", path=str(lock_path), code=conflict_code) from exc
+                time.sleep(LOCK_POLL_SECONDS)
+        try:
+            yield lock_path
+        finally:
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
+
+
+def _verify_output_dir(directory: Path) -> Path:
+    directory = Path(directory)
+    try:
+        st = os.lstat(directory)
+    except FileNotFoundError as exc:
+        raise PathSafetyError("output_directory_missing", path=str(directory)) from exc
+    except OSError as exc:
+        raise PathSafetyError("output_directory_unreadable", path=f"{directory}:{exc}") from exc
+    if _is_reparse_or_symlink(st) or not stat_module.S_ISDIR(st.st_mode):
+        raise PathSafetyError("output_directory_unsafe", path=str(directory))
+    return directory
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
+def atomic_write_replace(directory: Path, filename: str, data: bytes, *,
+                         conflict_code: str = "AEP-H1-002") -> None:
+    """Atomically replace ``directory/filename`` via temp file + fsync + replace."""
+    validate_relative_path(filename, field="filename")
+    directory = _verify_output_dir(directory)
+    if os.name != "nt":
+        dir_fd = _posix_open_dir(directory)
+        tmp_name = ".%s.%s.tmp" % (filename, secrets.token_hex(8))
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+            try:
+                _write_all(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            tmp_name = ""
+            try:
+                os.fsync(dir_fd)
+            except OSError as exc:
+                raise PathSafetyError("directory_fsync_failed", path=str(directory), code=conflict_code) from exc
+        except BaseException:
+            if tmp_name:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+            raise
+        finally:
+            os.close(dir_fd)
+        return
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".%s." % filename, suffix=".tmp", dir=str(directory))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, str(directory / filename))
+        tmp_path = ""
+    finally:
+        if tmp_path:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
+
+def atomic_publish_no_clobber(directory: Path, filename: str, data: bytes, *,
+                              conflict_code: str = "AEP-H2-001") -> None:
+    """Publish ``directory/filename`` only if it does not already exist.
+
+    POSIX uses ``link(2)`` (atomic EEXIST failure); Windows uses ``os.rename``
+    which refuses to overwrite an existing destination.  Temp files are always
+    removed; cleanup failures are attached to the raised error.
+    """
+    validate_relative_path(filename, field="filename")
+    directory = _verify_output_dir(directory)
+    if os.name != "nt":
+        dir_fd = _posix_open_dir(directory)
+        tmp_name = ".%s.%s.tmp" % (filename, secrets.token_hex(8))
+        cleanup_error: OSError | None = None
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+            try:
+                _write_all(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.link(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except FileExistsError as exc:
+                raise PathSafetyError("target_exists", path=str(directory / filename), code=conflict_code) from exc
+            except OSError as exc:
+                raise PathSafetyError("publish_failed", path=f"{filename}:{exc}", code=conflict_code) from exc
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+                tmp_name = ""
+            except OSError as exc:
+                cleanup_error = exc
+                tmp_name = ""
+            try:
+                os.fsync(dir_fd)
+            except OSError as exc:
+                raise PathSafetyError("directory_fsync_failed", path=str(directory), code=conflict_code) from exc
+        except BaseException as exc:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError as cleanup_exc:
+                    cleanup_error = cleanup_exc
+            if cleanup_error is not None:
+                raise PathSafetyError(
+                    "publish_failed_with_cleanup_error",
+                    path=f"{directory / filename}:{cleanup_error}",
+                    code=conflict_code,
+                ) from exc
+            raise
+        finally:
+            os.close(dir_fd)
+        if cleanup_error is not None:
+            raise PathSafetyError(
+                "temp_cleanup_failed", path=f"{tmp_name or filename}:{cleanup_error}", code=conflict_code
+            )
+        return
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".%s." % filename, suffix=".tmp", dir=str(directory))
+    cleanup_error = None
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.rename(tmp_path, str(directory / filename))
+        except FileExistsError as exc:
+            raise PathSafetyError("target_exists", path=str(directory / filename), code=conflict_code) from exc
+        tmp_path = ""
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError as exc:
+                cleanup_error = exc
+    if cleanup_error is not None:
+        raise PathSafetyError("temp_cleanup_failed", path=str(directory / filename), code=conflict_code)

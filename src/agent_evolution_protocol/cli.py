@@ -2095,6 +2095,157 @@ def coord_review_state(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _utc_now_text() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _print_json_stable(value: object) -> None:
+    print(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2))
+
+
+def _cli_error(code: str, detail: str, exc: object | None = None) -> int:
+    row: dict[str, object] = {"ok": False, "code": code, "detail": detail}
+    if exc is not None and hasattr(exc, "as_dict"):
+        row.update({k: v for k, v in exc.as_dict().items() if k not in ("ok",)})
+    _print_json_stable(row)
+    return 2
+
+
+def coord_provider_health(args: argparse.Namespace) -> int:
+    from agent_evolution_protocol.coordination import provider_health as ph
+
+    action = getattr(args, "action", "")
+    now_utc = getattr(args, "now_utc", None) or _utc_now_text()
+    root = coord_root(args)
+    try:
+        if action == "init":
+            state = ph.init_state_file(
+                root, provider=args.provider, config_digest=args.config_digest,
+                now_utc=now_utc, degraded_failure_threshold=args.degraded_failure_threshold)
+            _print_json_stable({"ok": True, "schema": ph.SCHEMA, "state": state})
+            return 0
+        if action == "record":
+            event = {
+                "schema": ph.EVENT_SCHEMA,
+                "source": "host-observed",
+                "config_digest": args.config_digest,
+                "outcome": args.outcome,
+                "observed_at_utc": args.observed_at_utc,
+                "observation_seq": args.observation_seq,
+                "identity_verified": args.identity_verified,
+                "owner_id": args.owner_id,
+                "http_status": args.http_status,
+                "retry_after_seconds": args.retry_after_seconds,
+                "lease_id": args.lease_id,
+            }
+            state = ph.record_observation(
+                root, provider=args.provider, config_digest=args.config_digest,
+                event=event, expected_revision=args.expected_revision, now_utc=now_utc)
+            _print_json_stable({"ok": True, "schema": ph.SCHEMA, "state": state})
+            return 0
+        if action == "reset":
+            state = ph.reset_identity_lock(
+                root, provider=args.provider, config_digest=args.config_digest,
+                reason=args.reason, actor=args.actor, now_utc=now_utc,
+                expected_revision=args.expected_revision)
+            _print_json_stable({"ok": True, "schema": ph.SCHEMA, "state": state})
+            return 0
+        return _cli_error("AEP-H1-001", "invalid_action")
+    except ph.ProviderHealthError as exc:
+        return _cli_error(exc.code, exc.detail, exc)
+    except (OSError, ValueError) as exc:
+        return _cli_error("AEP-H1-001", "invalid_arguments", exc)
+
+
+def coord_provider_health_status(args: argparse.Namespace) -> int:
+    from agent_evolution_protocol.coordination import provider_health as ph
+
+    now_utc = getattr(args, "now_utc", None) or _utc_now_text()
+    try:
+        view = ph.status_view(
+            coord_root(args), provider=args.provider,
+            config_digest=args.config_digest, now_utc=now_utc)
+        _print_json_stable({"ok": True, "schema": ph.SCHEMA, "status": view})
+        return 0
+    except ph.ProviderHealthError as exc:
+        return _cli_error(exc.code, exc.detail, exc)
+    except (OSError, ValueError) as exc:
+        return _cli_error("AEP-H1-001", "invalid_arguments", exc)
+
+
+def coord_provider_select(args: argparse.Namespace) -> int:
+    from agent_evolution_protocol.coordination import model_admission, provider_failover, provider_health as ph
+
+    now_utc = getattr(args, "now_utc", None) or _utc_now_text()
+    try:
+        registry_path = model_admission.resolve_registry_path(getattr(args, "registry", None))
+        registry = model_admission.load_registry(registry_path)
+        root = coord_root(args)
+        health: dict[str, object] = {}
+        for entry in registry["entries"]:
+            config = {field: entry[field] for field in model_admission.CONFIG_FIELDS}
+            digest = model_admission.config_digest(model_admission.normalize_config(config))
+            try:
+                health[digest] = ph.load_state_file(root, provider=entry["provider"], config_digest=digest)
+            except ph.ProviderHealthError:
+                health[digest] = {"config_digest": digest, "invalid": True}
+        plan = provider_failover.select_provider(
+            registry, health, priority=list(args.priority or []), now_utc=now_utc)
+        _print_json_stable(plan)
+        return 0
+    except (provider_failover.ProviderFailoverError,) as exc:
+        return _cli_error(exc.code, exc.detail, exc)
+    except model_admission.AdmissionError as exc:
+        return _cli_error("AEP-H1-001", "invalid_registry", exc)
+    except (OSError, ValueError) as exc:
+        return _cli_error("AEP-H1-001", "invalid_arguments", exc)
+
+
+def coord_handoff_pack(args: argparse.Namespace) -> int:
+    from agent_evolution_protocol.coordination import session_handoff as sh
+
+    now_utc = getattr(args, "created_at_utc", None) or _utc_now_text()
+    repo_root = Path(getattr(args, "repo_root", None) or ".")
+    try:
+        pack = sh.build_handoff_pack(
+            repo_root, out_path=Path(args.out),
+            controlled_files=list(args.controlled_file or []),
+            anchor_pointer=args.anchor_pointer, review_state=args.review_state,
+            delta_summary_lines=list(args.delta_line or []),
+            delta_referenced_files=list(args.delta_reference or []),
+            target_role=args.target_role, now_utc=now_utc,
+            expected_commit=getattr(args, "commit", None))
+        _print_json_stable({"ok": True, "schema": sh.SCHEMA, "pack": pack})
+        return 0
+    except sh.HandoffError as exc:
+        return _cli_error(exc.code, exc.detail, exc)
+    except (OSError, ValueError) as exc:
+        return _cli_error("AEP-H2-001", "invalid_arguments", exc)
+
+
+def coord_handoff_verify(args: argparse.Namespace) -> int:
+    from agent_evolution_protocol.coordination import session_handoff as sh
+
+    repo_root = Path(getattr(args, "repo_root", None) or ".")
+    report = sh.verify_handoff_pack(repo_root, Path(args.pack))
+    _print_json_stable(report)
+    return 0 if report.get("ok") else 2
+
+
+def coord_handoff_render(args: argparse.Namespace) -> int:
+    from agent_evolution_protocol.coordination import session_handoff as sh
+
+    repo_root = Path(getattr(args, "repo_root", None) or ".")
+    result = sh.render_handoff_prompt(repo_root, Path(args.pack))
+    if result.get("ok"):
+        print(result["text"], end="")
+        return 0
+    _print_json_stable(result)
+    return 2
+
+
 def coord_volley_plan(args: argparse.Namespace) -> None:
     try:
         result = plan_volley(args.manifest_file, args.results_file,
@@ -6161,6 +6312,16 @@ def build_parser() -> argparse.ArgumentParser:
     admission = commands.add_parser("coord-model-admission", description="Validate an exact-tuple model admission registry or check one config tuple (fail-closed, offline)."); admission.add_argument("action", choices=("check", "validate")); admission.add_argument("--registry", help="registry JSON path (default: AEP_MODEL_ADMISSION_REGISTRY or repo config/model_admission.json)"); admission.add_argument("--config", help="config JSON file path or inline JSON object (for check)"); admission.set_defaults(func=coord_model_admission)
     anchor = commands.add_parser("coord-anchor-pack", description="Build and publish an immutable content-addressed Anchor Pack with lexical cross-lane scan (offline)."); anchor.add_argument("action", choices=("build",)); anchor.add_argument("--lane", required=True); anchor.add_argument("--task-id", required=True); anchor.add_argument("--revision", required=True); anchor.add_argument("--prev-verdict", required=True); anchor.add_argument("--prev-verdict-source-lane", required=True); anchor.add_argument("--delta", required=True); anchor.add_argument("--delta-source-lane", default="shared"); anchor.add_argument("--artifact", action="append", default=[]); anchor.add_argument("--forbidden-term", action="append", default=[]); anchor.add_argument("--max-bytes", type=int, default=12000); anchor.add_argument("--max-input-bytes", type=int, default=2 * 1024 * 1024); anchor.add_argument("--out-dir", required=True); anchor.add_argument("--name", default="anchor_pack"); anchor.add_argument("--generated-at"); anchor.set_defaults(func=coord_anchor_pack)
     review_state = commands.add_parser("coord-review-state", description="Deterministic chunked-review transport state machine with serialized CAS state file."); rs_sub = review_state.add_subparsers(dest="action", required=True); rs_init = rs_sub.add_parser("init"); rs_init.add_argument("--state", required=True); rs_init.add_argument("--tag-prefix", required=True); rs_init.add_argument("--package-sha256", required=True); rs_init.add_argument("--total-chunks", type=int, required=True); rs_sent = rs_sub.add_parser("sent"); rs_sent.add_argument("--state", required=True); rs_sent.add_argument("--index", type=int, required=True); rs_sent.add_argument("--chunk-sha256", required=True); rs_sent.add_argument("--expected-revision", type=int, required=True); rs_ack = rs_sub.add_parser("ack"); rs_ack.add_argument("--state", required=True); rs_ack.add_argument("--index", type=int, required=True); rs_ack.add_argument("--ack-text", required=True); rs_ack.add_argument("--expected-revision", type=int, required=True); rs_fin = rs_sub.add_parser("finalize"); rs_fin.add_argument("--state", required=True); rs_fin.add_argument("--verdict-file", required=True); rs_fin.add_argument("--required-marker", action="append", required=True); rs_fin.add_argument("--min-chars", type=int, default=800); rs_fin.add_argument("--expected-revision", type=int, required=True); review_state.set_defaults(func=coord_review_state)
+    provider_health_cmd = commands.add_parser("coord-provider-health", description="Mutate the deterministic provider health ledger: init, record a host-observed outcome, or reset an identity lock."); ph_sub = provider_health_cmd.add_subparsers(dest="action", required=True)
+    ph_init = ph_sub.add_parser("init"); ph_init.add_argument("--provider", required=True); ph_init.add_argument("--config-digest", required=True); ph_init.add_argument("--now-utc"); ph_init.add_argument("--degraded-failure-threshold", type=int, default=3)
+    ph_record = ph_sub.add_parser("record"); ph_record.add_argument("--provider", required=True); ph_record.add_argument("--config-digest", required=True); ph_record.add_argument("--outcome", choices=("success", "rate_limited", "quota_exhausted", "server_error", "timeout", "network_error", "identity_mismatch"), required=True); ph_record.add_argument("--http-status", type=int); ph_record.add_argument("--retry-after-seconds", type=int); ph_record.add_argument("--identity-verified", action=argparse.BooleanOptionalAction, default=None); ph_record.add_argument("--owner-id", required=True); ph_record.add_argument("--observation-seq", type=int, required=True); ph_record.add_argument("--observed-at-utc", required=True); ph_record.add_argument("--lease-id"); ph_record.add_argument("--expected-revision", type=int, required=True); ph_record.add_argument("--now-utc")
+    ph_reset = ph_sub.add_parser("reset"); ph_reset.add_argument("--provider", required=True); ph_reset.add_argument("--config-digest", required=True); ph_reset.add_argument("--reason", required=True); ph_reset.add_argument("--actor"); ph_reset.add_argument("--expected-revision", type=int, required=True); ph_reset.add_argument("--now-utc")
+    provider_health_cmd.set_defaults(func=coord_provider_health)
+    provider_health_status = commands.add_parser("coord-provider-health-status", description="Read-only provider health status showing persisted and derived states separately."); provider_health_status.add_argument("--provider", required=True); provider_health_status.add_argument("--config-digest", required=True); provider_health_status.add_argument("--now-utc"); provider_health_status.set_defaults(func=coord_provider_health_status)
+    provider_select = commands.add_parser("coord-provider-select", description="Read-only deterministic provider selection over the G1 admission registry and H1 health ledger."); provider_select.add_argument("--registry", help="registry JSON path (default: AEP_MODEL_ADMISSION_REGISTRY or repo config/model_admission.json)"); provider_select.add_argument("--priority", action="append", default=[], help="config_digest priority entry, repeatable (index 0 is primary)"); provider_select.add_argument("--now-utc"); provider_select.set_defaults(func=coord_provider_select)
+    handoff_pack = commands.add_parser("coord-handoff-pack", description="Build a no-clobber canonical cross-session handoff pack binding HEAD, controlled files, Anchor Pack and G3 state."); handoff_pack.add_argument("--out", required=True); handoff_pack.add_argument("--repo-root"); handoff_pack.add_argument("--controlled-file", action="append", default=[]); handoff_pack.add_argument("--anchor-pointer"); handoff_pack.add_argument("--review-state"); handoff_pack.add_argument("--delta-line", action="append", default=[]); handoff_pack.add_argument("--delta-reference", action="append", default=[]); handoff_pack.add_argument("--target-role"); handoff_pack.add_argument("--commit"); handoff_pack.add_argument("--created-at-utc"); handoff_pack.set_defaults(func=coord_handoff_pack)
+    handoff_verify = commands.add_parser("coord-handoff-verify", description="Read-only verification of a cross-session handoff pack against the current repository snapshot."); handoff_verify.add_argument("--pack", required=True); handoff_verify.add_argument("--repo-root"); handoff_verify.set_defaults(func=coord_handoff_verify)
+    handoff_render = commands.add_parser("coord-handoff-render", description="Read-only deterministic plain-text rendering of a verified cross-session handoff pack."); handoff_render.add_argument("--pack", required=True); handoff_render.add_argument("--repo-root"); handoff_render.set_defaults(func=coord_handoff_render)
     battle = commands.add_parser("coord-battle-order", description="Issue a battle order to agents or read the status of one battle order task."); battle.add_argument("--agent"); battle.add_argument("--text"); battle.add_argument("--to", nargs="*", default=[]); battle.add_argument("--deputy"); battle.add_argument("--evidence", nargs="*", default=[]); battle.add_argument("--reviewer"); battle.add_argument("--fix-author"); battle.add_argument("--status-task"); battle.set_defaults(func=coord_battle_order)
     chat_publish = commands.add_parser("coord-chat-publish"); chat_publish.add_argument("--source", required=True); chat_publish.add_argument("--role", choices=("user", "assistant"), required=True); chat_publish.add_argument("--room", default="workspace"); chat_publish.add_argument("--session-id"); chat_publish.add_argument("--workspace"); chat_body = chat_publish.add_mutually_exclusive_group(required=True); chat_body.add_argument("--text"); chat_body.add_argument("--text-file"); chat_publish.set_defaults(func=coord_chat_publish)
     chat_publish.add_argument("--workspace-id", help="bind the journal event to an AEP workspace")

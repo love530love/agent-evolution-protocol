@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.8.2 — Multi-Vendor Circuit Breaking & Cross-Session Handoff (R22)
+
+Additive, offline, stdlib-only governance primitives; no existing routing,
+admission, anchor-pack, review-transport or red-line behavior is modified and
+no automatic dispatch, retry, merge or release capability is added.
+
+- **Provider health ledger (`coordination/provider_health.py`, H1)**: schema
+  `aep-provider-health-v1` / `aep-provider-health-event-v1`. Persisted states
+  `HEALTHY`, `RATE_LIMITED`, `QUOTA_EXHAUSTED`, `DEGRADED`, `IDENTITY_LOCKED`;
+  derived read-only `HALF_OPEN` after cooldown. Host-observed structured events
+  only (no model self-reported quota), strict HTTP/outcome consistency, bounded
+  exponential cooldown, `timeout` recorded as `INDETERMINATE` with lifetime
+  `indeterminate_count`, explicit `reset_identity_lock`, per-tuple state file
+  with `expected_revision` CAS and bounded OS lock. A `HALF_OPEN` probe requires
+  an atomic per-tuple probe lease bound to `config_digest`; lease expiry never
+  counts as a provider failure. Threat model: `owner_id`/`lease_id` are logical
+  correlation identifiers, not cryptographic capabilities; OS file permissions
+  plus the per-state lock are the trust boundary.
+- **Deterministic failover selection (`coordination/provider_failover.py`, H3)**:
+  schema `aep-provider-failover-v1`. Read-only selection over the G1 admission
+  registry and H1 snapshots; only admitted, healthy/half-open configs with an
+  existing ledger record are eligible; ordering is `HEALTHY` before `HALF_OPEN`,
+  sticky primary within the same tier, then explicit priority index, then
+  `config_digest`; full per-candidate ineligible reasons and `AEP-H1-004` when
+  none is eligible. Never acquires a lease or executes a request.
+- **Cross-session handoff pack (`coordination/session_handoff.py`, H2)**: schema
+  `aep-session-handoff-v1`. Canonical JSON truth source binding exact `HEAD`,
+  repository root commit, clean worktree, controlled file SHA-256/bytes,
+  optional G2 Anchor Pack pointer digests, optional G3 review state and a
+  bounded structured delta; two-phase snapshot rejects observable concurrent
+  changes; no-clobber atomic publish (never overwrites an existing target);
+  `verify` is strictly read-only and returns structured per-error reports;
+  `render` is a deterministic plain-text projection produced only after verify
+  and never part of `handoff_sha256`.
+- **Shared path safety (`coordination/_safe_paths.py`)**: POSIX dir_fd/openat
+  traversal with `O_DIRECTORY|O_NOFOLLOW`; Windows symlink/reparse checks plus
+  `GetFinalPathNameByHandleW` final-path verification and `fstat`/`lstat`
+  identity comparison; unverifiable identity fails closed. Stable bounded reads
+  reject changes during read; atomic writes fsync files (and POSIX parent dirs).
+- **CLI**: new `coord-provider-health` (init/record/reset, mutating),
+  `coord-provider-health-status`, `coord-provider-select`,
+  `coord-handoff-pack` (mutating), `coord-handoff-verify`, `coord-handoff-render`
+  (the last four declared read-only). JSON output is canonical/sorted; errors
+  carry `ok/code/detail` with exit code 2.
+- **Error catalog**: `aep-error-catalog-v1` extended from 19 to 27 codes with
+  `AEP-H1-001..004` and `AEP-H2-001..004`.
+- **Schemas**: four new schema files under `schemas/`; the existing seven JSON
+  Schemas and `aep-handoff-packet-v1` are unchanged.
+
 ## 0.8.1 — Read-Only Diagnostics & Evidence Integrity (R21)
 
 Pure-stdlib, read-only additions only; zero production behavior changes and zero

@@ -52,6 +52,22 @@ _CATALOG_ROWS = (
      "Collect the missing evidence and rerun the exact commit gate; do not modify tests to pass.", "none"),
     ("AEP-DIAG-006", "DIAG", "FAIL", "Release preflight is blocked by red-line diff or baseline mismatch.",
      "Stay on the current commit and escalate to human authorization.", "none"),
+    ("AEP-H1-001", "H1", "FAIL", "Provider health ledger is corrupt or an observation/state violates strict validation.",
+     "Inspect the state/event fields and record a host-observed outcome; never trust model-reported quota.", "none"),
+    ("AEP-H1-002", "H1", "FAIL", "Provider health ledger revision CAS or probe-lease conflict.",
+     "Reload the state, verify revision and lease ownership, and retry only after the competing writer or lease expires.", "none"),
+    ("AEP-H1-003", "H1", "FAIL", "Provider identity is hard-locked after a runtime identity mismatch.",
+     "Stop routing to this config tuple, investigate identity drift, then perform an explicit host reset with reason and expected_revision.", "none"),
+    ("AEP-H1-004", "H1", "FAIL", "No eligible provider candidate after G1 admission and health filtering.",
+     "Inspect per-candidate ineligible reasons; initialize missing health records or wait for cooldown; never bypass G1 admission.", "none"),
+    ("AEP-H2-001", "H2", "FAIL", "Session handoff pack is corrupt, schema-invalid, or digest mismatch.",
+     "Regenerate the handoff pack from a clean exact commit; do not edit the canonical JSON body by hand.", "none"),
+    ("AEP-H2-002", "H2", "FAIL", "Repository HEAD/root commit drift or dirty worktree detected.",
+     "Return to the exact bound commit with a clean worktree before rebuilding or verifying.", "none"),
+    ("AEP-H2-003", "H2", "FAIL", "Controlled file is missing, resized, or SHA-256 mismatched.",
+     "Restore the exact controlled file content at the bound commit and rebuild the handoff pack.", "none"),
+    ("AEP-H2-004", "H2", "FAIL", "Path escape, absolute path, symlink, reparse point, or unverifiable file identity rejected.",
+     "Use relative paths inside the repository and replace symlinks/junctions with regular files.", "none"),
 )
 
 ERROR_CATALOG: dict[str, dict[str, str]] = {

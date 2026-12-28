@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-evolution-protocol.local/schemas/provider-failover-v1.schema.json",
+  "title": "AEP Provider Failover Plan v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "read_only", "evaluated_at_utc", "eligible", "selected",
+    "reason_code", "candidates"
+  ],
+  "properties": {
+    "schema": {"const": "aep-provider-failover-v1"},
+    "read_only": {"const": true},
+    "evaluated_at_utc": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "eligible": {"type": "boolean"},
+    "selected": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "config_digest", "admission_id", "provider", "model_id",
+        "request_config", "effective_state", "probe", "priority_index"
+      ],
+      "properties": {
+        "config_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "admission_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "provider": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+        "model_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "request_config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "provider", "model_id", "model_version", "quant", "enable_thinking",
+            "max_tokens", "temperature", "prompt_profile_sha256", "model_artifact_sha256"
+          ],
+          "properties": {
+            "provider": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+            "model_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "model_version": {"type": "string", "minLength": 1, "maxLength": 128},
+            "quant": {"type": "string", "minLength": 1, "maxLength": 32},
+            "enable_thinking": {"type": "boolean"},
+            "max_tokens": {"type": "integer", "minimum": 1, "maximum": 1000000},
+            "temperature": {"type": "number", "minimum": 0, "maximum": 2},
+            "prompt_profile_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "model_artifact_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          }
+        },
+        "effective_state": {"type": "string", "enum": ["HEALTHY", "HALF_OPEN"]},
+        "probe": {"type": "boolean"},
+        "priority_index": {"type": ["integer", "null"], "minimum": 0, "maximum": 255}
+      }
+    },
+    "reason_code": {"type": ["string", "null"], "enum": ["AEP-H1-004", null]},
+    "candidates": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "config_digest", "admission_id", "provider", "model_id",
+          "admission_status", "persisted_state", "effective_state",
+          "cooldown_until_utc", "cooldown_elapsed", "consecutive_failures",
+          "last_outcome_certainty", "probe_lease_active", "priority_index",
+          "eligible", "ineligible_reason"
+        ],
+        "properties": {
+          "config_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "admission_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
+          "provider": {
+            "type": ["string", "null"],
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "model_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
+          "admission_status": {
+            "type": ["string", "null"],
+            "enum": ["admitted", "revoked", "not_registered", null]
+          },
+          "persisted_state": {
+            "type": ["string", "null"],
+            "enum": [
+              "HEALTHY", "RATE_LIMITED", "QUOTA_EXHAUSTED", "DEGRADED",
+              "IDENTITY_LOCKED", null
+            ]
+          },
+          "effective_state": {
+            "type": ["string", "null"],
+            "enum": [
+              "HEALTHY", "HALF_OPEN", "RATE_LIMITED", "QUOTA_EXHAUSTED",
+              "DEGRADED", "IDENTITY_LOCKED", null
+            ]
+          },
+          "cooldown_until_utc": {
+            "type": ["string", "null"],
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          },
+          "cooldown_elapsed": {"type": ["boolean", "null"]},
+          "consecutive_failures": {
+            "type": ["integer", "null"], "minimum": 0, "maximum": 2147483647
+          },
+          "last_outcome_certainty": {
+            "type": ["string", "null"],
+            "enum": ["CERTAIN", "INDETERMINATE", null]
+          },
+          "probe_lease_active": {"type": ["boolean", "null"]},
+          "priority_index": {"type": ["integer", "null"], "minimum": 0, "maximum": 255},
+          "eligible": {"type": "boolean"},
+          "ineligible_reason": {
+            "type": ["string", "null"],
+            "enum": [
+              "not_admitted", "revoked", "health_record_missing",
+              "health_record_invalid", "identity_locked", "cooldown_active",
+              "degraded", "unknown_health_state", null
+            ]
+          }
+        }
+      }
+    }
+  }
+}
