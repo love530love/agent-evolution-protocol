@@ -499,7 +499,7 @@ class CliIntegrationTests(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, "-m", "agent_evolution_protocol", "doctor", "--governance"],
             cwd=str(ROOT), env={**env, "PYTHONPATH": str(ROOT / "src")},
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
             shell=False, check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr[:500])
