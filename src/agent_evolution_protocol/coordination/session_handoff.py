@@ -6,12 +6,14 @@ Anchor Pack pointer, an optional G3 review-transport state, and a bounded delta.
 The natural-language render is a read-only projection produced only after a
 successful verify and never participates in ``handoff_sha256``.
 
-Build uses a two-phase snapshot (git state + file identities + digests) and
-fails closed on any observable difference.  Double reading detects changes
-between the two passes but is not a general atomic multi-file snapshot; the
-boundary is documented in the module docstring and covered by tests.  Output is
-published with a no-clobber atomic link/rename so an existing valid artifact is
-never overwritten.
+Build uses a three-phase snapshot (git state + file identities + digests) and
+fails closed on any observable difference, including a change between the
+second pass and the pre-publish check.  Double/triple reading detects changes
+between passes but is not a general atomic multi-file snapshot; the exact
+boundary is: the pack describes one validated snapshot generation at the moment
+of the final pre-publish check, and a post-publish workspace change is detected
+by ``verify`` rather than prevented.  Output is published with a no-clobber
+atomic link/rename so an existing valid artifact is never overwritten.
 """
 from __future__ import annotations
 
@@ -43,6 +45,7 @@ MAX_DELTA_LINES = 200
 MAX_DELTA_LINE_CHARS = 500
 MAX_DELTA_TOTAL_CHARS = 20_000
 MAX_REFERENCED_FILES = 200
+MAX_REVIEW_CHUNKS = 10000
 
 _UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -393,7 +396,7 @@ def validate_handoff_pack(pack: Any) -> dict[str, Any]:
         _hex(review["state_sha256"], _HEX64_RE, field="state_sha256")
         if review["overall"] not in ("ACTIVE", "FINALIZED"):
             raise HandoffError("AEP-H2-001", "invalid_review_overall")
-        if not _is_int(review["chunks_total"]) or not (1 <= review["chunks_total"] <= 10000):
+        if not _is_int(review["chunks_total"]) or not (1 <= review["chunks_total"] <= MAX_REVIEW_CHUNKS):
             raise HandoffError("AEP-H2-001", "invalid_chunks_total")
         if not _is_int(review["chunks_acked"]) or not (0 <= review["chunks_acked"] <= review["chunks_total"]):
             raise HandoffError("AEP-H2-001", "invalid_chunks_acked")
@@ -415,8 +418,13 @@ def validate_handoff_pack(pack: Any) -> dict[str, Any]:
     _validate_delta(delta["summary_lines"], ref_paths, ordered)
     if ref_paths != sorted(ref_paths):
         raise HandoffError("AEP-H2-001", "referenced_files_not_sorted")
+    controlled_sha = {item["path"]: item["sha256"] for item in files}
     for item in delta["referenced_files"]:
         _hex(item["sha256"], _HEX64_RE, field="delta_referenced_sha256")
+        if item["sha256"] != controlled_sha.get(item["path"]):
+            raise HandoffError("AEP-H2-001", "delta_reference_mismatch",
+                               path=item["path"], expected=controlled_sha.get(item["path"]),
+                               observed=item["sha256"])
 
     body = {key: value for key, value in pack.items() if key != "handoff_sha256"}
     expected_digest = _sha256(_canonical(body).encode("utf-8"))
@@ -466,6 +474,10 @@ def build_handoff_pack(root: Path, *, out_path: Path, controlled_files: list[str
     after = _collect_snapshot(root, controlled, anchor_pointer, review_state)
     if before != after:
         code, detail, where = _snapshot_diff_code(before, after)
+        raise HandoffError(code, detail, path=where)
+    final = _collect_snapshot(root, controlled, anchor_pointer, review_state)
+    if after != final:
+        code, detail, where = _snapshot_diff_code(after, final)
         raise HandoffError(code, detail, path=where)
 
     files = [
@@ -536,10 +548,8 @@ def _load_pack(pack_path: Path) -> tuple[dict[str, Any], Path]:
     return validate_handoff_pack(data), parent
 
 
-def verify_handoff_pack(root: Path, pack_path: Path) -> dict[str, Any]:
-    """Read-only verification returning a structured report (never writes)."""
-    root = Path(root).resolve()
-    report: dict[str, Any] = {
+def _new_report() -> dict[str, Any]:
+    return {
         "ok": False,
         "schema": SCHEMA,
         "commit": None,
@@ -552,29 +562,32 @@ def verify_handoff_pack(root: Path, pack_path: Path) -> dict[str, Any]:
         },
     }
 
-    def fail(code: str, detail: str, *, path: str = "", expected: Any = None,
-             observed: Any = None) -> dict[str, Any]:
-        report["errors"].append({
-            "code": code, "detail": detail, "path": path,
-            "expected": expected, "observed": observed,
-        })
-        return report
 
-    try:
-        pack, _ = _load_pack(pack_path)
-    except HandoffError as exc:
-        return fail(exc.code, exc.detail, path=exc.path, expected=exc.expected, observed=exc.observed)
+def _fail(report: dict[str, Any], code: str, detail: str, *, path: str = "",
+          expected: Any = None, observed: Any = None) -> dict[str, Any]:
+    report["errors"].append({
+        "code": code, "detail": detail, "path": path,
+        "expected": expected, "observed": observed,
+    })
+    return report
+
+
+def _verify_loaded_pack(root: Path, pack: dict[str, Any]) -> dict[str, Any]:
+    """Verify an already-loaded pack against ``root`` (read-only, no writes)."""
+    report = _new_report()
     report["commit"] = pack["head_commit"]
     try:
         git_state = _git_state(root)
     except HandoffError as exc:
-        return fail(exc.code, exc.detail, observed=exc.observed)
+        return _fail(report, exc.code, exc.detail, observed=exc.observed)
     if git_state["head_commit"] != pack["head_commit"]:
-        return fail("AEP-H2-002", "head_commit_mismatch", path="HEAD",
-                    expected=pack["head_commit"], observed=git_state["head_commit"])
+        return _fail(report, "AEP-H2-002", "head_commit_mismatch", path="HEAD",
+                     expected=pack["head_commit"], observed=git_state["head_commit"])
     if git_state["repository_root_commit"] != pack["repository_root_commit"]:
-        return fail("AEP-H2-002", "repository_identity_mismatch", path="repository_root_commit",
-                    expected=pack["repository_root_commit"], observed=git_state["repository_root_commit"])
+        return _fail(report, "AEP-H2-002", "repository_identity_mismatch",
+                     path="repository_root_commit",
+                     expected=pack["repository_root_commit"],
+                     observed=git_state["repository_root_commit"])
 
     for item in pack["controlled_files"]:
         try:
@@ -585,57 +598,87 @@ def verify_handoff_pack(root: Path, pack_path: Path) -> dict[str, Any]:
                 "platform_unsupported", "identity_unverifiable", "final_path_mismatch",
                 "file_identity_mismatch",
             ) else "AEP-H2-003"
-            return fail(code, exc.detail, path=item["path"])
+            return _fail(report, code, exc.detail, path=item["path"])
         actual_sha = _sha256(data)
         if len(data) != item["bytes"]:
-            return fail("AEP-H2-003", "controlled_file_size_mismatch", path=item["path"],
-                        expected=item["bytes"], observed=len(data))
+            return _fail(report, "AEP-H2-003", "controlled_file_size_mismatch", path=item["path"],
+                         expected=item["bytes"], observed=len(data))
         if actual_sha != item["sha256"]:
-            return fail("AEP-H2-003", "controlled_file_sha_mismatch", path=item["path"],
-                        expected=item["sha256"], observed=actual_sha)
+            return _fail(report, "AEP-H2-003", "controlled_file_sha_mismatch", path=item["path"],
+                         expected=item["sha256"], observed=actual_sha)
         report["checked"]["controlled_files"] += 1
 
     if pack["anchor_pack"] is not None:
         try:
             anchor = _anchor_snapshot(root, pack["anchor_pack"]["pointer_path"])
         except HandoffError as exc:
-            return fail(exc.code, exc.detail, path=exc.path, expected=exc.expected, observed=exc.observed)
+            return _fail(report, exc.code, exc.detail, path=exc.path,
+                         expected=exc.expected, observed=exc.observed)
         if anchor["pack_sha256"] != pack["anchor_pack"]["pack_sha256"]:
-            return fail("AEP-H2-001", "anchor_pack_sha_mismatch", path=pack["anchor_pack"]["pointer_path"],
-                        expected=pack["anchor_pack"]["pack_sha256"], observed=anchor["pack_sha256"])
+            return _fail(report, "AEP-H2-001", "anchor_pack_sha_mismatch",
+                         path=pack["anchor_pack"]["pointer_path"],
+                         expected=pack["anchor_pack"]["pack_sha256"],
+                         observed=anchor["pack_sha256"])
         if anchor["manifest_sha256"] != pack["anchor_pack"]["manifest_sha256"]:
-            return fail("AEP-H2-001", "anchor_manifest_sha_mismatch",
-                        path=pack["anchor_pack"]["pointer_path"],
-                        expected=pack["anchor_pack"]["manifest_sha256"], observed=anchor["manifest_sha256"])
+            return _fail(report, "AEP-H2-001", "anchor_manifest_sha_mismatch",
+                         path=pack["anchor_pack"]["pointer_path"],
+                         expected=pack["anchor_pack"]["manifest_sha256"],
+                         observed=anchor["manifest_sha256"])
         report["checked"]["anchor_pack"] = True
 
     if pack["review_state"] is not None:
         try:
             review = _review_snapshot(root, pack["review_state"]["state_path"])
         except HandoffError as exc:
-            return fail(exc.code, exc.detail, path=exc.path, expected=exc.expected, observed=exc.observed)
+            return _fail(report, exc.code, exc.detail, path=exc.path,
+                         expected=exc.expected, observed=exc.observed)
         for field in ("state_sha256", "overall", "chunks_total", "chunks_acked", "verdict_sha256"):
             if review[field] != pack["review_state"][field]:
-                return fail("AEP-H2-001", "review_state_mismatch",
-                            path=pack["review_state"]["state_path"],
-                            expected=pack["review_state"][field], observed=review[field])
+                return _fail(report, "AEP-H2-001", "review_state_mismatch",
+                             path=pack["review_state"]["state_path"],
+                             expected=pack["review_state"][field], observed=review[field])
         report["checked"]["review_state"] = True
 
     by_path = {item["path"]: item["sha256"] for item in pack["controlled_files"]}
     for item in pack["delta"]["referenced_files"]:
         if by_path.get(item["path"]) != item["sha256"]:
-            return fail("AEP-H2-001", "delta_reference_mismatch", path=item["path"],
-                        expected=item["sha256"], observed=by_path.get(item["path"]))
+            return _fail(report, "AEP-H2-001", "delta_reference_mismatch", path=item["path"],
+                         expected=item["sha256"], observed=by_path.get(item["path"]))
     report["checked"]["delta"] = True
     if not git_state["worktree_clean"]:
-        return fail("AEP-H2-002", "worktree_dirty")
+        return _fail(report, "AEP-H2-002", "worktree_dirty")
     report["ok"] = True
     return report
 
 
+def verify_handoff_pack(root: Path, pack_path: Path) -> dict[str, Any]:
+    """Read-only verification returning a structured report (never writes)."""
+    root = Path(root).resolve()
+    try:
+        pack, _ = _load_pack(pack_path)
+    except HandoffError as exc:
+        report = _new_report()
+        return _fail(report, exc.code, exc.detail, path=exc.path,
+                     expected=exc.expected, observed=exc.observed)
+    return _verify_loaded_pack(root, pack)
+
+
 def render_handoff_prompt(root: Path, pack_path: Path) -> dict[str, Any]:
-    """Read-only deterministic plain-text rendering after successful verify."""
-    report = verify_handoff_pack(root, pack_path)
+    """Read-only deterministic plain-text rendering after successful verify.
+
+    The pack is loaded and verified once; rendering projects that exact loaded
+    object, so there is no second-read window between verify and render.
+    """
+    root = Path(root).resolve()
+    try:
+        pack, _ = _load_pack(Path(pack_path))
+    except HandoffError as exc:
+        report = _new_report()
+        _fail(report, exc.code, exc.detail, path=exc.path,
+              expected=exc.expected, observed=exc.observed)
+        return {"ok": False, "schema": SCHEMA, "errors": report["errors"],
+                "checked": report["checked"]}
+    report = _verify_loaded_pack(root, pack)
     if not report["ok"]:
         return {
             "ok": False,
@@ -643,7 +686,6 @@ def render_handoff_prompt(root: Path, pack_path: Path) -> dict[str, Any]:
             "errors": report["errors"],
             "checked": report["checked"],
         }
-    pack, _ = _load_pack(Path(pack_path))
     lines = [
         "AEP SESSION HANDOFF v1",
         f"commit: {pack['head_commit']}",

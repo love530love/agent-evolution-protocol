@@ -33,5 +33,57 @@
       "type": ["string", "null"],
       "pattern": "^[0-9a-f]{64}$"
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"outcome": {"const": "success"}}, "required": ["outcome"]},
+      "then": {
+        "properties": {
+          "http_status": {"type": "integer", "minimum": 200, "maximum": 299},
+          "identity_verified": {"const": true},
+          "retry_after_seconds": {"const": null}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"outcome": {"const": "rate_limited"}}, "required": ["outcome"]},
+      "then": {
+        "properties": {
+          "http_status": {"const": 429},
+          "identity_verified": {"const": true}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"outcome": {"const": "quota_exhausted"}}, "required": ["outcome"]},
+      "then": {
+        "properties": {
+          "http_status": {"enum": [402, 403]},
+          "identity_verified": {"const": true}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"outcome": {"const": "server_error"}}, "required": ["outcome"]},
+      "then": {
+        "properties": {
+          "http_status": {"type": "integer", "minimum": 500, "maximum": 599},
+          "identity_verified": {"const": true}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"outcome": {"enum": ["timeout", "network_error"]}}, "required": ["outcome"]},
+      "then": {"properties": {"identity_verified": {"const": true}}}
+    },
+    {
+      "if": {"properties": {"outcome": {"const": "identity_mismatch"}}, "required": ["outcome"]},
+      "then": {
+        "properties": {
+          "identity_verified": {"const": false},
+          "retry_after_seconds": {"const": null}
+        }
+      }
+    }
+  ]
 }

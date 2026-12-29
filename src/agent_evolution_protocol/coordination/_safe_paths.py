@@ -17,6 +17,11 @@ Security boundary (stated honestly):
   redirection and cooperative concurrent replacement; a same-privilege adversary
   racing the final path lookup is an explicit known limitation of a stdlib-only
   implementation and is not claimed to be eliminated.
+* Hard links are treated as regular files on both platforms: the opened handle
+  resolves inside the verified root and its identity must match ``lstat``.  A
+  same-privilege process able to create a hard link to an outside file is inside
+  the same trust boundary as a process able to edit the controlled file, so
+  link-count rejection is intentionally not part of this contract.
 """
 from __future__ import annotations
 
@@ -34,6 +39,11 @@ from typing import Any
 
 MAX_PATH_LENGTH = 512
 MAX_PATH_COMPONENTS = 64
+SAFE_LABEL_MAX_LENGTH = 64
+SAFE_LABEL_PATTERN = r"^[A-Za-z0-9._-]{1,64}$"
+RELATIVE_PATH_PATTERN = (
+    r"^(?!/)(?![A-Za-z]:)(?!.*\\)(?!.*//)(?!.*(?:^|/)\.\.?(?:/|$))(?!.*/$)[^\x00-\x1f\x7f]+$"
+)
 DEFAULT_LOCK_TIMEOUT = 2.0
 LOCK_POLL_SECONDS = 0.01
 MAX_LOCK_TIMEOUT = 60.0
@@ -71,8 +81,10 @@ def validate_relative_path(value: Any, *, field: str = "path") -> str:
     return value
 
 
-def validate_safe_label(value: Any, *, field: str = "label", max_length: int = 64) -> str:
-    if type(value) is not str or not re.fullmatch(r"[A-Za-z0-9._-]{1,%d}" % max_length, value):
+def validate_safe_label(value: Any, *, field: str = "label",
+                        max_length: int = SAFE_LABEL_MAX_LENGTH) -> str:
+    pattern = SAFE_LABEL_PATTERN if max_length == SAFE_LABEL_MAX_LENGTH else r"[A-Za-z0-9._-]{1,%d}" % max_length
+    if type(value) is not str or not re.fullmatch(pattern, value):
         raise PathSafetyError(f"invalid_{field}", path=str(value)[:80])
     return value
 
@@ -152,6 +164,8 @@ def _posix_open_dir(base: Path) -> int:
     try:
         return os.open(str(base), flags)
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PathSafetyError("symlink_or_reparse_rejected", path=str(base)) from exc
         raise PathSafetyError("directory_open_failed", path=f"{base}:{exc}") from exc
 
 

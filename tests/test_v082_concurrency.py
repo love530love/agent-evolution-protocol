@@ -1,0 +1,639 @@
+"""v0.8.2 concurrency, fault-injection and cross-platform path evidence.
+
+Covers the evidence gaps raised by independent review:
+* H1 probe-lease fencing across real OS processes (acquisition race, expired
+  takeover, stale holder fencing, config change, crash-then-takeover, bypass).
+* H2 snapshot injection at every observable boundary and output atomicity.
+* Windows junction/symlink/8.3/hardlink/final-path-API behaviour.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from agent_evolution_protocol.coordination import (
+    _safe_paths,
+    model_admission,
+    provider_failover,
+    provider_health as ph,
+    review_transport,
+    session_handoff as sh,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+NOW = "2026-12-29T00:00:00Z"
+
+_H1_RUNNER = r"""
+import json, os, sys
+from pathlib import Path
+from agent_evolution_protocol.coordination import provider_health as ph
+mode, root_s, provider, digest, payload_s = sys.argv[1:6]
+root = Path(root_s)
+payload = json.loads(payload_s)
+try:
+    if mode == "acquire":
+        st = ph.acquire_probe_lease(
+            root, provider=provider, config_digest=digest,
+            owner_id=payload["owner_id"], now_utc=payload["now_utc"],
+            expected_revision=payload["expected_revision"],
+            ttl_seconds=payload.get("ttl", 30))
+        print(json.dumps({"ok": True, "state": st}, sort_keys=True))
+    elif mode == "acquire_crash":
+        ph.acquire_probe_lease(
+            root, provider=provider, config_digest=digest,
+            owner_id=payload["owner_id"], now_utc=payload["now_utc"],
+            expected_revision=payload["expected_revision"],
+            ttl_seconds=payload.get("ttl", 30))
+        os._exit(0)
+    elif mode == "record":
+        st = ph.record_observation(
+            root, provider=provider, config_digest=digest,
+            event=payload["event"], expected_revision=payload["expected_revision"],
+            now_utc=payload["now_utc"])
+        print(json.dumps({"ok": True, "state": st}, sort_keys=True))
+    else:
+        raise SystemExit("unknown mode")
+except ph.ProviderHealthError as exc:
+    print(json.dumps({"ok": False, "code": exc.code, "detail": exc.detail}, sort_keys=True))
+    sys.exit(3)
+"""
+
+
+def _event(digest: str, *, outcome: str = "success", seq: int = 0, at: str = NOW,
+           http_status: int | None = 200, identity_verified: bool = True,
+           owner_id: str = "worker-1", retry_after: int | None = None,
+           lease_id: str | None = None) -> dict:
+    return {
+        "schema": ph.EVENT_SCHEMA,
+        "source": "host-observed",
+        "config_digest": digest,
+        "outcome": outcome,
+        "observed_at_utc": at,
+        "observation_seq": seq,
+        "identity_verified": identity_verified,
+        "owner_id": owner_id,
+        "http_status": http_status,
+        "retry_after_seconds": retry_after,
+        "lease_id": lease_id,
+    }
+
+
+def _h1_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONPATH"] = str(ROOT / "src")
+    return env
+
+
+def _h1_args(mode: str, root: Path, digest: str, payload: dict) -> list[str]:
+    return [sys.executable, "-c", _H1_RUNNER, mode, str(root), "lmstudio", digest,
+            json.dumps(payload, sort_keys=True)]
+
+
+def _h1_run(mode: str, root: Path, digest: str, payload: dict) -> tuple[int, dict]:
+    proc = subprocess.run(
+        _h1_args(mode, root, digest, payload), cwd=str(ROOT), env=_h1_env(),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=120, shell=False, check=False,
+    )
+    out = proc.stdout.strip()
+    data = json.loads(out.splitlines()[-1]) if out else {}
+    return proc.returncode, data
+
+
+def _h1_popen(mode: str, root: Path, digest: str, payload: dict) -> subprocess.Popen:
+    return subprocess.Popen(
+        _h1_args(mode, root, digest, payload), cwd=str(ROOT), env=_h1_env(),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        encoding="utf-8", errors="replace", shell=False,
+    )
+
+
+def _finish(proc: subprocess.Popen) -> tuple[int, dict]:
+    out, _ = proc.communicate(timeout=120)
+    data = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
+    return proc.returncode, data
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=20, shell=False, check=False,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"git {args} failed: {proc.stderr}")
+    return proc.stdout.strip()
+
+
+def _tree_digest(root: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    if not root.exists():
+        return result
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and ".git" not in path.parts:
+            result[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return result
+
+
+class ProviderHealthMultiprocessTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.digest = "1" * 64
+        ph.init_state_file(self.root, provider="lmstudio", config_digest=self.digest, now_utc=NOW)
+
+    def _half_open(self, *, retry_after: int = 0) -> dict:
+        return ph.record_observation(
+            self.root, provider="lmstudio", config_digest=self.digest,
+            event=_event(self.digest, outcome="rate_limited", seq=0, http_status=429,
+                         retry_after=retry_after),
+            expected_revision=0, now_utc=NOW)
+
+    def _state(self) -> dict:
+        return ph.load_state_file(self.root, provider="lmstudio", config_digest=self.digest)
+
+    def test_multiprocess_simultaneous_acquire_exactly_one_success(self):
+        st = self._half_open()
+        self.assertEqual(st["revision"], 1)
+        payloads = [
+            {"owner_id": "w1", "now_utc": NOW, "expected_revision": 1, "ttl": 30},
+            {"owner_id": "w2", "now_utc": NOW, "expected_revision": 1, "ttl": 30},
+        ]
+        procs = [_h1_popen("acquire", self.root, self.digest, p) for p in payloads]
+        results = [_finish(p) for p in procs]
+        successes = [data for rc, data in results if rc == 0 and data.get("ok")]
+        failures = [data for rc, data in results if rc != 0]
+        self.assertEqual(len(successes), 1, results)
+        self.assertEqual(len(failures), 1, results)
+        self.assertEqual(failures[0]["code"], "AEP-H1-002")
+        self.assertIn(failures[0]["detail"], ("revision_conflict", "probe_lease_busy"))
+        final = self._state()
+        self.assertEqual(final["revision"], 2)
+        self.assertEqual(final["probe_lease"]["owner_id"],
+                         successes[0]["state"]["probe_lease"]["owner_id"])
+        self.assertEqual(final["consecutive_failures"], 1)
+
+    def test_multiprocess_expired_takeover_fences_old_holder(self):
+        self._half_open()
+        lease1 = ph.acquire_probe_lease(
+            self.root, provider="lmstudio", config_digest=self.digest, owner_id="w1",
+            now_utc=NOW, expected_revision=1, ttl_seconds=10)
+        self.assertEqual(lease1["revision"], 2)
+        lease2 = ph.acquire_probe_lease(
+            self.root, provider="lmstudio", config_digest=self.digest, owner_id="w2",
+            now_utc="2026-12-29T00:00:20Z", expected_revision=2, ttl_seconds=10)
+        self.assertEqual(lease2["revision"], 3)
+        self.assertEqual(lease2["probe_lease"]["owner_id"], "w2")
+        self.assertEqual(lease2["consecutive_failures"], 1)  # expiry never counts as failure
+        stale_event = _event(
+            self.digest, seq=1, at="2026-12-29T00:00:20Z", owner_id="w1",
+            lease_id=lease1["probe_lease"]["lease_id"])
+        before = self._state()
+        # Stale revision -> CAS conflict; current revision -> lease mismatch.
+        rc1, data1 = _h1_run("record", self.root, self.digest, {
+            "event": stale_event, "expected_revision": 2, "now_utc": "2026-12-29T00:00:20Z"})
+        self.assertNotEqual(rc1, 0)
+        self.assertEqual(data1["detail"], "revision_conflict")
+        rc2, data2 = _h1_run("record", self.root, self.digest, {
+            "event": stale_event, "expected_revision": 3, "now_utc": "2026-12-29T00:00:20Z"})
+        self.assertNotEqual(rc2, 0)
+        self.assertEqual(data2["detail"], "probe_lease_mismatch")
+        self.assertEqual(before, self._state())
+        fresh_event = _event(
+            self.digest, seq=1, at="2026-12-29T00:00:20Z", owner_id="w2",
+            lease_id=lease2["probe_lease"]["lease_id"])
+        rc3, data3 = _h1_run("record", self.root, self.digest, {
+            "event": fresh_event, "expected_revision": 3, "now_utc": "2026-12-29T00:00:20Z"})
+        self.assertEqual(rc3, 0, data3)
+        self.assertEqual(data3["state"]["state"], "HEALTHY")
+        self.assertEqual(data3["state"]["revision"], 4)
+
+    def test_multiprocess_old_and_new_holder_submit_race(self):
+        self._half_open()
+        lease1 = ph.acquire_probe_lease(
+            self.root, provider="lmstudio", config_digest=self.digest, owner_id="w1",
+            now_utc=NOW, expected_revision=1, ttl_seconds=10)
+        lease2 = ph.acquire_probe_lease(
+            self.root, provider="lmstudio", config_digest=self.digest, owner_id="w2",
+            now_utc="2026-12-29T00:00:20Z", expected_revision=2, ttl_seconds=10)
+        old_event = _event(self.digest, seq=1, at="2026-12-29T00:00:20Z", owner_id="w1",
+                           lease_id=lease1["probe_lease"]["lease_id"])
+        new_event = _event(self.digest, seq=1, at="2026-12-29T00:00:20Z", owner_id="w2",
+                           lease_id=lease2["probe_lease"]["lease_id"])
+        procs = [
+            _h1_popen("record", self.root, self.digest, {
+                "event": old_event, "expected_revision": 3, "now_utc": "2026-12-29T00:00:20Z"}),
+            _h1_popen("record", self.root, self.digest, {
+                "event": new_event, "expected_revision": 3, "now_utc": "2026-12-29T00:00:20Z"}),
+        ]
+        results = [_finish(p) for p in procs]
+        winners = [data for rc, data in results if rc == 0 and data.get("ok")]
+        losers = [data for rc, data in results if rc != 0]
+        self.assertEqual(len(winners), 1, results)
+        self.assertEqual(len(losers), 1, results)
+        self.assertEqual(winners[0]["state"]["state"], "HEALTHY")
+        self.assertEqual(winners[0]["state"]["last_observation_seq"], 1)
+        self.assertEqual(self._state()["revision"], 4)
+
+    def test_multiprocess_config_change_rejects_old_lease(self):
+        self._half_open()
+        lease = ph.acquire_probe_lease(
+            self.root, provider="lmstudio", config_digest=self.digest, owner_id="w1",
+            now_utc=NOW, expected_revision=1, ttl_seconds=30)
+        other_digest = "2" * 64
+        before = self._state()
+        rc, data = _h1_run("record", self.root, self.digest, {
+            "event": _event(other_digest, seq=1, owner_id="w1",
+                            lease_id=lease["probe_lease"]["lease_id"]),
+            "expected_revision": 2, "now_utc": NOW})
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(data["detail"], "event_config_digest_mismatch")
+        self.assertEqual(before, self._state())
+        # A different config tuple has no state file; the old lease cannot create one.
+        rc2, data2 = _h1_run("record", self.root, other_digest, {
+            "event": _event(other_digest, seq=1, owner_id="w1",
+                            lease_id=lease["probe_lease"]["lease_id"]),
+            "expected_revision": 2, "now_utc": NOW})
+        self.assertNotEqual(rc2, 0)
+        self.assertEqual(data2["code"], "AEP-H1-001")
+        self.assertFalse((self.root / "provider_health" / f"lmstudio__{other_digest}.json").exists())
+
+    def test_multiprocess_crash_after_acquire_then_new_process_takeover(self):
+        self._half_open()
+        rc, data = _h1_run("acquire_crash", self.root, self.digest, {
+            "owner_id": "crashed", "now_utc": NOW, "expected_revision": 1, "ttl": 5})
+        self.assertEqual(rc, 0, data)
+        crashed = self._state()
+        self.assertEqual(crashed["probe_lease"]["owner_id"], "crashed")
+        self.assertEqual(crashed["revision"], 2)
+        view = ph.status_view(self.root, provider="lmstudio", config_digest=self.digest,
+                              now_utc="2026-12-29T00:00:03Z")
+        self.assertTrue(view["probe_lease_active"])
+        view_late = ph.status_view(self.root, provider="lmstudio", config_digest=self.digest,
+                                   now_utc="2026-12-29T00:00:10Z")
+        self.assertFalse(view_late["probe_lease_active"])
+        rc2, data2 = _h1_run("acquire", self.root, self.digest, {
+            "owner_id": "successor", "now_utc": "2026-12-29T00:00:10Z",
+            "expected_revision": 2, "ttl": 10})
+        self.assertEqual(rc2, 0, data2)
+        self.assertEqual(data2["state"]["probe_lease"]["owner_id"], "successor")
+        self.assertEqual(data2["state"]["revision"], 3)
+        self.assertEqual(data2["state"]["consecutive_failures"], 1)
+        rc3, data3 = _h1_run("record", self.root, self.digest, {
+            "event": _event(self.digest, seq=1, at="2026-12-29T00:00:10Z", owner_id="successor",
+                            lease_id=data2["state"]["probe_lease"]["lease_id"]),
+            "expected_revision": 3, "now_utc": "2026-12-29T00:00:10Z"})
+        self.assertEqual(rc3, 0, data3)
+        self.assertEqual(data3["state"]["state"], "HEALTHY")
+
+    def test_no_state_mutation_bypasses_half_open_lease(self):
+        self._half_open()
+        lease = ph.acquire_probe_lease(
+            self.root, provider="lmstudio", config_digest=self.digest, owner_id="w1",
+            now_utc=NOW, expected_revision=1, ttl_seconds=30)
+        before = self._state()
+        with self.assertRaises(ph.ProviderHealthError) as ctx:
+            ph.init_state_file(self.root, provider="lmstudio", config_digest=self.digest, now_utc=NOW)
+        self.assertEqual(ctx.exception.detail, "state_exists")
+        with self.assertRaises(ph.ProviderHealthError) as ctx:
+            ph.reset_identity_lock(
+                self.root, provider="lmstudio", config_digest=self.digest,
+                reason="no lock", now_utc=NOW, expected_revision=lease["revision"])
+        self.assertEqual(ctx.exception.detail, "reset_not_allowed")
+        with self.assertRaises(ph.ProviderHealthError) as ctx:
+            ph.transition_health_state(
+                before, _event(self.digest, seq=1), now_utc=NOW)
+        self.assertEqual(ctx.exception.detail, "probe_lease_required")
+        with self.assertRaises(ph.ProviderHealthError) as ctx:
+            ph.record_observation(
+                self.root, provider="lmstudio", config_digest=self.digest,
+                event=_event(self.digest, seq=1), expected_revision=lease["revision"], now_utc=NOW)
+        self.assertEqual(ctx.exception.detail, "probe_lease_required")
+        self.assertEqual(before, self._state())
+
+
+class SessionHandoffInjectionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.repo = self.base / "repo"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-q")
+        _git(self.repo, "config", "user.email", "test@example.invalid")
+        _git(self.repo, "config", "user.name", "test")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "a.txt").write_text("alpha\n", encoding="utf-8")
+        (self.repo / "b.txt").write_text("beta\n", encoding="utf-8")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-q", "-m", "base")
+        self.out = self.base / "out"
+        self.out.mkdir()
+        self.pack_path = self.out / "handoff.json"
+
+    def _build(self, **kwargs):
+        return sh.build_handoff_pack(
+            self.repo, out_path=self.pack_path,
+            controlled_files=["docs/a.txt", "b.txt"], now_utc=NOW, **kwargs)
+
+    def _assert_failed_clean(self, exc: Exception):
+        self.assertFalse(self.pack_path.exists())
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertTrue(isinstance(exc, sh.HandoffError))
+
+    def test_change_after_first_snapshot_detected(self):
+        original = sh._collect_snapshot
+        calls = {"n": 0}
+
+        def wrapper(*args, **kwargs):
+            snap = original(*args, **kwargs)
+            calls["n"] += 1
+            if calls["n"] == 1:
+                (self.repo / "docs" / "a.txt").write_text("alpha changed\n", encoding="utf-8")
+            return snap
+
+        with mock.patch.object(sh, "_collect_snapshot", side_effect=wrapper):
+            with self.assertRaises(sh.HandoffError) as ctx:
+                self._build()
+        self.assertIn(ctx.exception.code, ("AEP-H2-002", "AEP-H2-003"))
+        self._assert_failed_clean(ctx.exception)
+
+    def test_change_during_second_stage_read_detected(self):
+        original = sh.safe_read_bytes
+        calls = {"n": 0}
+
+        def wrapper(base, relative, **kwargs):
+            data = original(base, relative, **kwargs)
+            calls["n"] += 1
+            if calls["n"] == 3:  # stage 2 first controlled file read just completed
+                (self.repo / "docs" / "a.txt").write_text("alpha during stage2\n", encoding="utf-8")
+            return data
+
+        with mock.patch.object(sh, "safe_read_bytes", side_effect=wrapper):
+            with self.assertRaises(sh.HandoffError) as ctx:
+                self._build()
+        self.assertIn(ctx.exception.code, ("AEP-H2-002", "AEP-H2-003"))
+        self._assert_failed_clean(ctx.exception)
+
+    def test_change_after_second_snapshot_before_publish_detected(self):
+        original = sh._collect_snapshot
+        calls = {"n": 0}
+
+        def wrapper(*args, **kwargs):
+            snap = original(*args, **kwargs)
+            calls["n"] += 1
+            if calls["n"] == 2:
+                (self.repo / "b.txt").write_text("beta after stage2\n", encoding="utf-8")
+            return snap
+
+        with mock.patch.object(sh, "_collect_snapshot", side_effect=wrapper):
+            with self.assertRaises(sh.HandoffError) as ctx:
+                self._build()
+        self.assertIn(ctx.exception.code, ("AEP-H2-002", "AEP-H2-003"))
+        self._assert_failed_clean(ctx.exception)
+
+    def test_change_after_final_check_is_caught_by_verify(self):
+        original_publish = sh.atomic_publish_no_clobber
+
+        def publish_wrapper(directory, filename, data, **kwargs):
+            (self.repo / "b.txt").write_text("beta after final check\n", encoding="utf-8")
+            return original_publish(directory, filename, data, **kwargs)
+
+        with mock.patch.object(sh, "atomic_publish_no_clobber", side_effect=publish_wrapper):
+            pack = self._build()
+        self.assertEqual(pack["controlled_files"][0]["path"], "b.txt")
+        report = sh.verify_handoff_pack(self.repo, self.pack_path)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["errors"][0]["code"], "AEP-H2-003")
+
+    def test_existing_target_never_overwritten(self):
+        self.pack_path.write_text("keep me\n", encoding="utf-8")
+        with self.assertRaises(sh.HandoffError) as ctx:
+            self._build()
+        self.assertEqual(ctx.exception.detail, "target_exists")
+        self.assertEqual(self.pack_path.read_text(encoding="utf-8"), "keep me\n")
+        self.assertEqual(list(self.out.iterdir()), [self.pack_path])
+
+    def test_anchor_pointer_and_pack_read_mix_detected(self):
+        pack_sha = hashlib.sha256(b"pack body\n").hexdigest()
+        manifest = b'{"schema":"aep-anchor-pack-manifest-v1"}\n'
+        manifest_sha = hashlib.sha256(manifest).hexdigest()
+        anchor_dir = self.repo / "anchor"
+        anchor_dir.mkdir()
+        pack_rel = f"anchor/sample.{pack_sha}.txt"
+        manifest_rel = f"anchor/sample.{pack_sha}.manifest.json"
+        pointer_rel = "anchor/sample.latest.json"
+        (self.repo / pack_rel).write_bytes(b"pack body\n")
+        (self.repo / manifest_rel).write_bytes(manifest)
+        pointer = {
+            "schema": "aep-anchor-pack-pointer-v1",
+            "pack_file": f"sample.{pack_sha}.txt",
+            "manifest_file": f"sample.{pack_sha}.manifest.json",
+            "pack_sha256": pack_sha,
+            "manifest_sha256": manifest_sha,
+            "revision": "1",
+        }
+        (self.repo / pointer_rel).write_text(json.dumps(pointer, sort_keys=True), encoding="utf-8")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-q", "-m", "anchor")
+        original = sh.safe_read_bytes
+        state = {"mutated": False}
+
+        def wrapper(base, relative, **kwargs):
+            data = original(base, relative, **kwargs)
+            if relative == pointer_rel and not state["mutated"]:
+                state["mutated"] = True
+                (self.repo / pack_rel).write_bytes(b"pack body changed\n")
+            return data
+
+        with mock.patch.object(sh, "safe_read_bytes", side_effect=wrapper):
+            with self.assertRaises(sh.HandoffError) as ctx:
+                self._build(anchor_pointer=pointer_rel)
+        self.assertEqual(ctx.exception.code, "AEP-H2-001")
+        self.assertEqual(ctx.exception.detail, "anchor_pack_sha_mismatch")
+        self._assert_failed_clean(ctx.exception)
+
+    def test_review_state_change_between_read_and_validate_detected(self):
+        state = review_transport.init_state("AEP", "c" * 64, 2)
+        review_rel = "review_state.json"
+        review_path = self.repo / review_rel
+        review_path.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-q", "-m", "review")
+        original = sh.review_transport.validate_state
+
+        def wrapper(obj):
+            validated = original(obj)
+            review_path.write_text(json.dumps(validated, sort_keys=True, indent=2), encoding="utf-8")
+            return validated
+
+        with mock.patch.object(sh.review_transport, "validate_state", side_effect=wrapper):
+            with self.assertRaises(sh.HandoffError) as ctx:
+                self._build(review_state=review_rel)
+        self.assertIn(ctx.exception.code, ("AEP-H2-001", "AEP-H2-002"))
+        self._assert_failed_clean(ctx.exception)
+
+    def test_verify_render_zero_side_effects_and_repeatable(self):
+        self._build(delta_summary_lines=["next"], delta_referenced_files=["b.txt"])
+        repo_before = _tree_digest(self.repo)
+        out_before = _tree_digest(self.out)
+        report = sh.verify_handoff_pack(self.repo, self.pack_path)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(repo_before, _tree_digest(self.repo))
+        self.assertEqual(out_before, _tree_digest(self.out))
+        first = sh.render_handoff_prompt(self.repo, self.pack_path)
+        second = sh.render_handoff_prompt(self.repo, self.pack_path)
+        self.assertTrue(first["ok"])
+        self.assertEqual(first["text"], second["text"])
+        self.assertEqual(repo_before, _tree_digest(self.repo))
+        self.assertEqual(out_before, _tree_digest(self.out))
+
+    def test_json_key_order_does_not_change_digest_or_render(self):
+        pack = self._build()
+        first = sh.render_handoff_prompt(self.repo, self.pack_path)
+        self.assertTrue(first["ok"])
+        reordered = dict(reversed(list(pack.items())))
+        self.pack_path.write_text(
+            json.dumps(reordered, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        report = sh.verify_handoff_pack(self.repo, self.pack_path)
+        self.assertTrue(report["ok"], report)
+        second = sh.render_handoff_prompt(self.repo, self.pack_path)
+        self.assertTrue(second["ok"])
+        self.assertEqual(first["text"], second["text"])
+
+    def test_missing_malformed_oversize_pack_errors_are_structured(self):
+        cases = {
+            "missing.json": (None, "AEP-H2-001"),
+            "invalid_utf8.json": (b"\xff\xfe\x00", "AEP-H2-001"),
+            "malformed.json": (b"{not json", "AEP-H2-001"),
+            "duplicate.json": (b'{"a":1,"a":2}', "AEP-H2-001"),
+            "oversize.json": (b"x" * (sh.MAX_PACK_BYTES + 1), "AEP-H2-001"),
+        }
+        for name, (content, expected_code) in cases.items():
+            path = self.out / name
+            if content is not None:
+                path.write_bytes(content)
+            with self.subTest(name=name):
+                report = sh.verify_handoff_pack(self.repo, path)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["errors"][0]["code"], expected_code)
+                rendered = sh.render_handoff_prompt(self.repo, path)
+                self.assertFalse(rendered["ok"])
+                self.assertEqual(rendered["errors"][0]["code"], expected_code)
+
+
+class WindowsPathSafetyTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows-only path safety evidence")
+    def test_windows_normalization_variants(self):
+        self.assertEqual(
+            _safe_paths._normalize_windows_path(r"\\?\C:\Temp\Mixed\Path"),
+            os.path.normcase(os.path.abspath(r"C:\Temp\Mixed\Path")))
+        self.assertEqual(
+            _safe_paths._normalize_windows_path(r"\\?\UNC\server\share\dir"),
+            os.path.normcase(os.path.abspath(r"\\server\share\dir")))
+        self.assertEqual(
+            _safe_paths._normalize_windows_path(r"C:\Temp\A\..\B"),
+            _safe_paths._normalize_windows_path(r"C:\Temp\B"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only path safety evidence")
+    def test_windows_junction_and_symlink_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "root"
+            outside = Path(tmp) / "outside"
+            base.mkdir()
+            outside.mkdir()
+            (outside / "secret.txt").write_text("secret\n", encoding="utf-8")
+            junction = base / "junction"
+            proc = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+                capture_output=True, text=True, timeout=30, shell=False, check=False)
+            if proc.returncode != 0:
+                self.skipTest(f"junction creation unavailable: {proc.stderr.strip()}")
+            with self.assertRaises(_safe_paths.PathSafetyError) as ctx:
+                _safe_paths.safe_read_bytes(base, "junction/secret.txt", max_bytes=1024)
+            self.assertEqual(ctx.exception.detail, "symlink_or_reparse_rejected")
+            link = base / "link.txt"
+            try:
+                link.symlink_to(outside / "secret.txt")
+            except OSError:
+                pass
+            else:
+                with self.assertRaises(_safe_paths.PathSafetyError) as ctx2:
+                    _safe_paths.safe_read_bytes(base, "link.txt", max_bytes=1024)
+                self.assertEqual(ctx2.exception.detail, "symlink_or_reparse_rejected")
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only path safety evidence")
+    def test_windows_short_path_and_case_insensitive_read(self):
+        import ctypes
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "long_directory_name_for_8_3_check_123456"
+            base.mkdir()
+            target = base / "LongFileName.txt"
+            target.write_bytes(b"short path\n")
+            buffer = ctypes.create_unicode_buffer(1024)
+            size = ctypes.windll.kernel32.GetShortPathNameW(str(base), buffer, len(buffer))
+            self.assertGreater(size, 0)
+            short_base = Path(buffer.value)
+            if short_base.name != base.name:
+                self.assertEqual(
+                    _safe_paths._normalize_windows_path(os.path.realpath(str(base))),
+                    _safe_paths._normalize_windows_path(os.path.realpath(str(short_base))))
+                data, _ = _safe_paths.safe_read_bytes(short_base, "LongFileName.txt", max_bytes=1024)
+                self.assertEqual(data, b"short path\n")
+            data2, _ = _safe_paths.safe_read_bytes(base, "longfilename.txt", max_bytes=1024)
+            self.assertEqual(data2, b"short path\n")
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only path safety evidence")
+    def test_windows_hardlink_allowed_and_identity_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            original = base / "original.txt"
+            original.write_bytes(b"hard link\n")
+            link = base / "alias.txt"
+            os.link(original, link)
+            data, st = _safe_paths.safe_read_bytes(base, "alias.txt", max_bytes=1024)
+            self.assertEqual(data, b"hard link\n")
+            self.assertGreater(st.st_nlink, 1)
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only path safety evidence")
+    def test_windows_final_path_api_failure_and_mismatch_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "f.txt").write_text("data\n", encoding="utf-8")
+            other = _safe_paths._normalize_windows_path(str(base / "other.txt"))
+            with mock.patch.object(_safe_paths, "_windows_final_path", return_value=other):
+                with self.assertRaises(_safe_paths.PathSafetyError) as ctx:
+                    _safe_paths.safe_read_bytes(base, "f.txt", max_bytes=1024)
+            self.assertEqual(ctx.exception.detail, "final_path_mismatch")
+            with mock.patch.object(
+                _safe_paths, "_windows_final_path",
+                side_effect=_safe_paths.PathSafetyError("identity_unverifiable", path="api"),
+            ):
+                with self.assertRaises(_safe_paths.PathSafetyError) as ctx2:
+                    _safe_paths.safe_read_bytes(base, "f.txt", max_bytes=1024)
+            self.assertEqual(ctx2.exception.detail, "identity_unverifiable")
+
+    @unittest.skipUnless(os.name != "nt", "POSIX-only base symlink evidence")
+    def test_posix_symlink_base_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir()
+            (real / "f.txt").write_text("data\n", encoding="utf-8")
+            link = Path(tmp) / "link"
+            link.symlink_to(real, target_is_directory=True)
+            with self.assertRaises(_safe_paths.PathSafetyError) as ctx:
+                _safe_paths.safe_read_bytes(link, "f.txt", max_bytes=1024)
+            self.assertEqual(ctx.exception.detail, "symlink_or_reparse_rejected")
+
+
+if __name__ == "__main__":
+    unittest.main()

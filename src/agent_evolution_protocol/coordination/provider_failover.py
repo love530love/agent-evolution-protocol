@@ -5,10 +5,18 @@ probe lease, never calls a model and never reads the system clock.  Selection
 consumes the G1 admission registry plus H1 health snapshots and produces a
 deterministic plan whose ``request_config`` must still be passed through the
 existing G1 admission/runtime-bracketing entry points by the host.
+
+Execution boundary (explicit, also carried in the output): a selection plan is
+never an execution authorization.  ``execution_authorized`` and
+``probe_lease_acquired`` are always ``false``.  ``selected.probe == true`` only
+means the selected candidate is HALF_OPEN and requires recovery probing; the
+host must re-read the current health revision, re-confirm the config identity,
+call ``provider_health.acquire_probe_lease`` and only then execute the probe.
 """
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from . import model_admission, provider_health
@@ -17,8 +25,24 @@ from .provider_health import ProviderHealthError
 SCHEMA = "aep-provider-failover-v1"
 NO_ELIGIBLE_CODE = "AEP-H1-004"
 _HEX64 = provider_health._HEX64_RE
+MAX_CANDIDATES = 256
+CLEAN_TEXT_PATTERN = r"^[^\s\x00-\x1f\x7f](?:[^\x00-\x1f\x7f]*[^\s\x00-\x1f\x7f])?$"
+_CLEAN_TEXT_RE = re.compile(CLEAN_TEXT_PATTERN)
+_PLAN_FIELDS = frozenset({
+    "schema", "read_only", "evaluated_at_utc", "eligible", "selected",
+    "reason_code", "candidates", "execution_authorized", "probe_lease_acquired",
+})
+_SELECTED_FIELDS = frozenset({
+    "config_digest", "admission_id", "provider", "model_id", "request_config",
+    "effective_state", "probe", "priority_index",
+})
+_CANDIDATE_FIELDS = frozenset({
+    "config_digest", "admission_id", "provider", "model_id", "admission_status",
+    "persisted_state", "effective_state", "cooldown_until_utc", "cooldown_elapsed",
+    "consecutive_failures", "last_outcome_certainty", "probe_lease_active",
+    "priority_index", "eligible", "ineligible_reason",
+})
 _INELIGIBLE_REASONS = (
-    "not_admitted",
     "revoked",
     "health_record_missing",
     "health_record_invalid",
@@ -160,6 +184,10 @@ def select_provider(registry: Any, health_states: Any, *, priority: Any, now_utc
 
     entries: list[tuple[dict[str, Any], str]] = []
     seen_digests: set[str] = set()
+    if len(ordered_priority) > MAX_CANDIDATES:
+        raise ProviderFailoverError("AEP-H1-001", "invalid_priority", observed="too_many")
+    if len(normalized_registry["entries"]) > MAX_CANDIDATES:
+        raise ProviderFailoverError("AEP-H1-001", "invalid_registry", observed="too_many_entries")
     for entry in normalized_registry["entries"]:
         request_config = {field: entry[field] for field in model_admission.CONFIG_FIELDS}
         digest = model_admission.config_digest(model_admission.normalize_config(request_config))
@@ -215,12 +243,119 @@ def select_provider(registry: Any, health_states: Any, *, priority: Any, now_utc
         }
     for row in rows:
         row.pop("_request_config", None)
-    return {
+    plan = {
         "schema": SCHEMA,
         "read_only": True,
+        "execution_authorized": False,
+        "probe_lease_acquired": False,
         "evaluated_at_utc": now_utc,
         "eligible": selected is not None,
         "selected": selected,
         "reason_code": None if selected is not None else NO_ELIGIBLE_CODE,
         "candidates": rows,
     }
+    validate_plan(plan)
+    return plan
+
+
+def validate_plan(plan: Any) -> dict[str, Any]:
+    """Strict validator for the ``aep-provider-failover-v1`` output contract."""
+    if not isinstance(plan, dict) or set(plan) != _PLAN_FIELDS:
+        raise ProviderFailoverError("AEP-H1-001", "invalid_plan_fields")
+    if plan["schema"] != SCHEMA:
+        raise ProviderFailoverError("AEP-H1-001", "invalid_plan_schema")
+    if plan["read_only"] is not True:
+        raise ProviderFailoverError("AEP-H1-001", "plan_read_only_must_be_true")
+    if plan["execution_authorized"] is not False or plan["probe_lease_acquired"] is not False:
+        raise ProviderFailoverError("AEP-H1-001", "plan_must_not_authorize_execution")
+    provider_health.parse_utc(plan["evaluated_at_utc"], field="evaluated_at_utc")
+    if type(plan["eligible"]) is not bool:
+        raise ProviderFailoverError("AEP-H1-001", "invalid_plan_eligible")
+    candidates = plan["candidates"]
+    if type(candidates) is not list or len(candidates) > MAX_CANDIDATES:
+        raise ProviderFailoverError("AEP-H1-001", "invalid_plan_candidates")
+    by_digest: dict[str, dict[str, Any]] = {}
+    for row in candidates:
+        if not isinstance(row, dict) or set(row) != _CANDIDATE_FIELDS:
+            raise ProviderFailoverError("AEP-H1-001", "invalid_plan_candidate_fields")
+        digest = row["config_digest"]
+        if type(digest) is not str or not _HEX64.fullmatch(digest) or digest in by_digest:
+            raise ProviderFailoverError("AEP-H1-001", "invalid_plan_candidate_digest")
+        if type(row["eligible"]) is not bool:
+            raise ProviderFailoverError("AEP-H1-001", "invalid_plan_candidate_eligible")
+        for field in ("admission_id", "provider", "model_id"):
+            if type(row[field]) is not str or not _CLEAN_TEXT_RE.fullmatch(row[field]):
+                raise ProviderFailoverError("AEP-H1-001", "invalid_plan_candidate_text")
+        if row["admission_status"] not in ("admitted", "revoked"):
+            raise ProviderFailoverError("AEP-H1-001", "invalid_plan_candidate_status")
+        if row["cooldown_until_utc"] is not None:
+            provider_health.parse_utc(row["cooldown_until_utc"], field="cooldown_until_utc")
+        if row["cooldown_elapsed"] is not None and type(row["cooldown_elapsed"]) is not bool:
+            raise ProviderFailoverError("AEP-H1-001", "invalid_plan_candidate_cooldown_elapsed")
+        if row["probe_lease_active"] is not None and type(row["probe_lease_active"]) is not bool:
+            raise ProviderFailoverError("AEP-H1-001", "invalid_plan_candidate_lease_active")
+        if row["consecutive_failures"] is not None:
+            if type(row["consecutive_failures"]) is not int or not (
+                0 <= row["consecutive_failures"] <= provider_health.MAX_FAILURES
+            ):
+                raise ProviderFailoverError("AEP-H1-001", "invalid_plan_candidate_failures")
+        if row["last_outcome_certainty"] is not None and row["last_outcome_certainty"] not in (
+            provider_health.CERTAINTIES
+        ):
+            raise ProviderFailoverError("AEP-H1-001", "invalid_plan_candidate_certainty")
+        if row["priority_index"] is not None:
+            if type(row["priority_index"]) is not int or not (
+                0 <= row["priority_index"] < MAX_CANDIDATES
+            ):
+                raise ProviderFailoverError("AEP-H1-001", "invalid_plan_candidate_priority")
+        if row["persisted_state"] is not None and row["persisted_state"] not in provider_health.STATES:
+            raise ProviderFailoverError("AEP-H1-001", "invalid_plan_candidate_state")
+        if row["effective_state"] is not None and row["effective_state"] not in (
+            *provider_health.STATES, "HALF_OPEN"
+        ):
+            raise ProviderFailoverError("AEP-H1-001", "invalid_plan_candidate_effective_state")
+        if row["ineligible_reason"] is not None and row["ineligible_reason"] not in _INELIGIBLE_REASONS:
+            raise ProviderFailoverError("AEP-H1-001", "invalid_plan_candidate_reason")
+        if row["eligible"] and row["ineligible_reason"] is not None:
+            raise ProviderFailoverError("AEP-H1-001", "eligible_candidate_has_reason")
+        if not row["eligible"] and row["ineligible_reason"] is None:
+            raise ProviderFailoverError("AEP-H1-001", "ineligible_candidate_missing_reason")
+        by_digest[digest] = row
+    selected = plan["selected"]
+    if selected is None:
+        if plan["eligible"] is not False or plan["reason_code"] != NO_ELIGIBLE_CODE:
+            raise ProviderFailoverError("AEP-H1-001", "ineligible_plan_inconsistent")
+        if any(row["eligible"] for row in candidates):
+            raise ProviderFailoverError("AEP-H1-001", "ineligible_plan_has_eligible_candidate")
+        return plan
+    if plan["eligible"] is not True or plan["reason_code"] is not None:
+        raise ProviderFailoverError("AEP-H1-001", "eligible_plan_inconsistent")
+    if not isinstance(selected, dict) or set(selected) != _SELECTED_FIELDS:
+        raise ProviderFailoverError("AEP-H1-001", "invalid_plan_selected_fields")
+    for field in ("admission_id", "provider", "model_id"):
+        if type(selected[field]) is not str or not _CLEAN_TEXT_RE.fullmatch(selected[field]):
+            raise ProviderFailoverError("AEP-H1-001", "invalid_plan_selected_text")
+    if selected["priority_index"] is not None:
+        if type(selected["priority_index"]) is not int or not (
+            0 <= selected["priority_index"] < MAX_CANDIDATES
+        ):
+            raise ProviderFailoverError("AEP-H1-001", "invalid_plan_selected_priority")
+    row = by_digest.get(selected["config_digest"])
+    if row is None or not row["eligible"] or row["effective_state"] != selected["effective_state"]:
+        raise ProviderFailoverError("AEP-H1-001", "selected_not_eligible_candidate")
+    for field in ("admission_id", "provider", "model_id", "priority_index"):
+        if selected[field] != row[field]:
+            raise ProviderFailoverError("AEP-H1-001", "selected_row_mismatch")
+    if selected["effective_state"] not in ("HEALTHY", "HALF_OPEN"):
+        raise ProviderFailoverError("AEP-H1-001", "invalid_plan_selected_state")
+    if type(selected["probe"]) is not bool or selected["probe"] != (
+        selected["effective_state"] == "HALF_OPEN"
+    ):
+        raise ProviderFailoverError("AEP-H1-001", "invalid_plan_probe_flag")
+    try:
+        normalized = model_admission.normalize_config(selected["request_config"])
+    except model_admission.AdmissionError as exc:
+        raise ProviderFailoverError("AEP-H1-001", "invalid_plan_request_config") from exc
+    if model_admission.config_digest(normalized) != selected["config_digest"]:
+        raise ProviderFailoverError("AEP-H1-001", "request_config_digest_mismatch")
+    return plan

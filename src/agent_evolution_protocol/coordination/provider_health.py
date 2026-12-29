@@ -47,6 +47,8 @@ OUTCOMES = (
 CERTAINTIES = ("CERTAIN", "INDETERMINATE")
 
 DEGRADED_FAILURE_THRESHOLD = 3
+MIN_DEGRADED_FAILURE_THRESHOLD = 1
+MAX_DEGRADED_FAILURE_THRESHOLD = 100
 BASE_COOLDOWN_SECONDS = 30
 DEGRADED_COOLDOWN_SECONDS = 60
 QUOTA_COOLDOWN_SECONDS = 300
@@ -62,9 +64,10 @@ MAX_RETRY_AFTER = 86400
 MAX_REASON_CHARS = 500
 MAX_BACKOFF_EXPONENT = 20
 
+PROVIDER_PATTERN = r"^[a-z0-9][a-z0-9._-]{0,63}$"
 _UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_PROVIDER_RE = re.compile(PROVIDER_PATTERN)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _STATE_FIELDS = frozenset({
@@ -172,7 +175,9 @@ def _validate_policy(policy: Any) -> dict[str, Any]:
         raise ProviderHealthError("AEP-H1-001", "invalid_policy_version",
                                   observed=str(policy["policy_version"])[:80])
     threshold = policy["degraded_failure_threshold"]
-    if not _is_int(threshold) or not (1 <= threshold <= 100):
+    if not _is_int(threshold) or not (
+        MIN_DEGRADED_FAILURE_THRESHOLD <= threshold <= MAX_DEGRADED_FAILURE_THRESHOLD
+    ):
         raise ProviderHealthError("AEP-H1-001", "invalid_degraded_failure_threshold",
                                   observed=str(threshold)[:80])
     return {"policy_version": POLICY_VERSION, "degraded_failure_threshold": threshold}
@@ -184,7 +189,9 @@ def initial_state(provider: str, config_digest: str, *, now_utc: str,
     _check_provider(provider)
     _hex64(config_digest, field="config_digest")
     parse_utc(now_utc, field="now_utc")
-    if not _is_int(degraded_failure_threshold) or not (1 <= degraded_failure_threshold <= 100):
+    if not _is_int(degraded_failure_threshold) or not (
+        MIN_DEGRADED_FAILURE_THRESHOLD <= degraded_failure_threshold <= MAX_DEGRADED_FAILURE_THRESHOLD
+    ):
         raise ProviderHealthError("AEP-H1-001", "invalid_degraded_failure_threshold",
                                   observed=str(degraded_failure_threshold)[:80])
     return {

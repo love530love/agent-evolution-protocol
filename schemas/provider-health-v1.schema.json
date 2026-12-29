@@ -55,7 +55,12 @@
       "type": "string",
       "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
     },
-    "reset_reason": {"type": ["string", "null"], "minLength": 1, "maxLength": 500},
+    "reset_reason": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "maxLength": 500,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+    },
     "reset_at_utc": {
       "type": ["string", "null"],
       "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
@@ -84,5 +89,93 @@
         }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"state": {"const": "HEALTHY"}}, "required": ["state"]},
+      "then": {
+        "properties": {
+          "cooldown_until_utc": {"const": null},
+          "probe_lease": {"const": null}
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {"state": {"enum": ["RATE_LIMITED", "QUOTA_EXHAUSTED", "DEGRADED"]}},
+        "required": ["state"]
+      },
+      "then": {
+        "properties": {
+          "cooldown_until_utc": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          },
+          "consecutive_failures": {"type": "integer", "minimum": 1}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"state": {"const": "IDENTITY_LOCKED"}}, "required": ["state"]},
+      "then": {
+        "properties": {
+          "cooldown_until_utc": {"const": null},
+          "probe_lease": {"const": null},
+          "last_outcome": {"const": "identity_mismatch"},
+          "consecutive_failures": {"type": "integer", "minimum": 1}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"last_outcome": {"const": null}}, "required": ["last_outcome"]},
+      "then": {"properties": {"last_outcome_certainty": {"const": null}}}
+    },
+    {
+      "if": {"properties": {"last_outcome": {"const": "timeout"}}, "required": ["last_outcome"]},
+      "then": {"properties": {"last_outcome_certainty": {"const": "INDETERMINATE"}}}
+    },
+    {
+      "if": {
+        "properties": {
+          "last_outcome": {
+            "enum": [
+              "success", "rate_limited", "quota_exhausted", "server_error",
+              "network_error", "identity_mismatch"
+            ]
+          }
+        },
+        "required": ["last_outcome"]
+      },
+      "then": {"properties": {"last_outcome_certainty": {"const": "CERTAIN"}}}
+    },
+    {
+      "if": {"properties": {"last_observation_seq": {"const": -1}}, "required": ["last_observation_seq"]},
+      "then": {
+        "properties": {
+          "last_observed_at_utc": {"const": null},
+          "last_outcome": {"const": null}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"last_observation_seq": {"minimum": 0}}, "required": ["last_observation_seq"]},
+      "then": {
+        "properties": {
+          "last_observed_at_utc": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          },
+          "last_outcome": {"type": "string"}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"reset_reason": {"const": null}}, "required": ["reset_reason"]},
+      "then": {"properties": {"reset_at_utc": {"const": null}}}
+    },
+    {
+      "if": {"properties": {"reset_at_utc": {"const": null}}, "required": ["reset_at_utc"]},
+      "then": {"properties": {"reset_reason": {"const": null}}}
+    }
+  ]
 }

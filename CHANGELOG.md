@@ -48,6 +48,15 @@ no automatic dispatch, retry, merge or release capability is added.
   `AEP-H1-001..004` and `AEP-H2-001..004`.
 - **Schemas**: four new schema files under `schemas/`; the existing seven JSON
   Schemas and `aep-handoff-packet-v1` are unchanged.
+- **Review hardening (R24)**: failover output now carries explicit
+  `execution_authorized: false` and `probe_lease_acquired: false` plus a strict
+  `validate_plan`; schemas gained cross-field `allOf` constraints and are
+  checked against deterministic generators built from Python constants;
+  handoff build performs a third pre-publish snapshot and `render` verifies and
+  renders a single loaded pack (no second-read window); POSIX base symlinks map
+  to `symlink_or_reparse_rejected`; Windows hard-link policy is documented and
+  tested; new multiprocess lease-fencing, snapshot-injection and schema
+  bidirectional contract tests cover the independent-review evidence gaps.
 
 ## 0.8.1 — Read-Only Diagnostics & Evidence Integrity (R21)
 

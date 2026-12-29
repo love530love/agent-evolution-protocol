@@ -5,12 +5,14 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "schema", "read_only", "evaluated_at_utc", "eligible", "selected",
-    "reason_code", "candidates"
+    "schema", "read_only", "execution_authorized", "probe_lease_acquired",
+    "evaluated_at_utc", "eligible", "selected", "reason_code", "candidates"
   ],
   "properties": {
     "schema": {"const": "aep-provider-failover-v1"},
     "read_only": {"const": true},
+    "execution_authorized": {"const": false},
+    "probe_lease_acquired": {"const": false},
     "evaluated_at_utc": {
       "type": "string",
       "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
@@ -25,9 +27,18 @@
       ],
       "properties": {
         "config_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-        "admission_id": {"type": "string", "minLength": 1, "maxLength": 128},
-        "provider": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
-        "model_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "admission_id": {
+          "type": "string",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+        },
+        "provider": {
+          "type": "string",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+        },
+        "model_id": {
+          "type": "string",
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+        },
         "request_config": {
           "type": "object",
           "additionalProperties": false,
@@ -36,15 +47,30 @@
             "max_tokens", "temperature", "prompt_profile_sha256", "model_artifact_sha256"
           ],
           "properties": {
-            "provider": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
-            "model_id": {"type": "string", "minLength": 1, "maxLength": 128},
-            "model_version": {"type": "string", "minLength": 1, "maxLength": 128},
-            "quant": {"type": "string", "minLength": 1, "maxLength": 32},
+            "provider": {
+              "type": "string",
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "model_id": {
+              "type": "string",
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "model_version": {
+              "type": "string",
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
+            "quant": {
+              "type": "string",
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+            },
             "enable_thinking": {"type": "boolean"},
-            "max_tokens": {"type": "integer", "minimum": 1, "maximum": 1000000},
+            "max_tokens": {"type": "integer", "minimum": 1},
             "temperature": {"type": "number", "minimum": 0, "maximum": 2},
             "prompt_profile_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-            "model_artifact_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+            "model_artifact_sha256": {
+              "type": ["string", "null"],
+              "pattern": "^[0-9a-f]{64}$"
+            }
           }
         },
         "effective_state": {"type": "string", "enum": ["HEALTHY", "HALF_OPEN"]},
@@ -68,15 +94,21 @@
         ],
         "properties": {
           "config_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-          "admission_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
-          "provider": {
-            "type": ["string", "null"],
-            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          "admission_id": {
+            "type": "string",
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
           },
-          "model_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
+          "provider": {
+            "type": "string",
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+          },
+          "model_id": {
+            "type": "string",
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$"
+          },
           "admission_status": {
-            "type": ["string", "null"],
-            "enum": ["admitted", "revoked", "not_registered", null]
+            "type": "string",
+            "enum": ["admitted", "revoked"]
           },
           "persisted_state": {
             "type": ["string", "null"],
@@ -110,13 +142,69 @@
           "ineligible_reason": {
             "type": ["string", "null"],
             "enum": [
-              "not_admitted", "revoked", "health_record_missing",
-              "health_record_invalid", "identity_locked", "cooldown_active",
-              "degraded", "unknown_health_state", null
+              "revoked", "health_record_missing", "health_record_invalid",
+              "identity_locked", "cooldown_active", "degraded",
+              "unknown_health_state", null
             ]
           }
-        }
+        },
+        "allOf": [
+          {
+            "if": {"properties": {"eligible": {"const": true}}, "required": ["eligible"]},
+            "then": {"properties": {"ineligible_reason": {"const": null}}}
+          },
+          {
+            "if": {"properties": {"eligible": {"const": false}}, "required": ["eligible"]},
+            "then": {"properties": {"ineligible_reason": {"type": "string"}}}
+          }
+        ]
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"eligible": {"const": false}}, "required": ["eligible"]},
+      "then": {
+        "properties": {
+          "selected": {"const": null},
+          "reason_code": {"const": "AEP-H1-004"}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"eligible": {"const": true}}, "required": ["eligible"]},
+      "then": {
+        "properties": {
+          "selected": {"type": "object"},
+          "reason_code": {"const": null}
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "selected": {
+            "type": "object",
+            "properties": {"effective_state": {"const": "HEALTHY"}},
+            "required": ["effective_state"]
+          }
+        },
+        "required": ["selected"]
+      },
+      "then": {"properties": {"selected": {"properties": {"probe": {"const": false}}}}}
+    },
+    {
+      "if": {
+        "properties": {
+          "selected": {
+            "type": "object",
+            "properties": {"effective_state": {"const": "HALF_OPEN"}},
+            "required": ["effective_state"]
+          }
+        },
+        "required": ["selected"]
+      },
+      "then": {"properties": {"selected": {"properties": {"probe": {"const": true}}}}}
+    }
+  ]
 }
