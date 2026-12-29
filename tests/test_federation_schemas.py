@@ -19,6 +19,10 @@ def test_federation_schema_assets_are_valid_json_and_have_ids():
         "execution-provider-catalog-v1.schema.json",
         "task-envelope-v2.schema.json",
         "workspace-snapshot-v1.schema.json",
+        "provider-health-v1.schema.json",
+        "provider-health-event-v1.schema.json",
+        "provider-failover-v1.schema.json",
+        "session-handoff-v1.schema.json",
     }
     ids = []
     for path in paths:

@@ -96,6 +96,14 @@ def _lstat_checked(path: Path, *, code: str = "AEP-H2-004") -> os.stat_result:
     return st
 
 
+def _normalize_windows_path(value: str) -> str:
+    if value.startswith("\\\\?\\UNC\\"):
+        value = "\\\\" + value[8:]
+    elif value.startswith("\\\\?\\"):
+        value = value[4:]
+    return os.path.normcase(os.path.abspath(value))
+
+
 def _windows_final_path(fd: int) -> str:
     import ctypes
     from ctypes import wintypes
@@ -112,11 +120,7 @@ def _windows_final_path(fd: int) -> str:
         raw = buffer.value
     except (OSError, ValueError, AttributeError) as exc:
         raise PathSafetyError("identity_unverifiable", path=f"final_path:{exc}") from exc
-    if raw.startswith("\\\\?\\UNC\\"):
-        raw = "\\\\" + raw[8:]
-    elif raw.startswith("\\\\?\\"):
-        raw = raw[4:]
-    return os.path.normcase(os.path.abspath(raw))
+    return _normalize_windows_path(raw)
 
 
 def _verify_fd_identity(fd: int, path: Path) -> os.stat_result:
@@ -128,7 +132,7 @@ def _verify_fd_identity(fd: int, path: Path) -> os.stat_result:
     if _is_reparse_or_symlink(listed):
         raise PathSafetyError("symlink_or_reparse_rejected", path=str(path))
     if os.name == "nt":
-        expected = os.path.normcase(os.path.abspath(str(path)))
+        expected = _normalize_windows_path(os.path.realpath(str(path)))
         actual = _windows_final_path(fd)
         if actual != expected:
             raise PathSafetyError("final_path_mismatch", path=str(path))
