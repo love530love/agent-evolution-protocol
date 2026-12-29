@@ -162,8 +162,19 @@ def _posix_open_dir(base: Path) -> int:
     if not (getattr(os, "O_DIRECTORY", 0) and getattr(os, "O_NOFOLLOW", 0)):
         raise PathSafetyError("platform_unsupported", path=str(base))
     try:
+        listed = os.lstat(base)
+    except OSError as exc:
+        raise PathSafetyError("directory_open_failed", path=f"{base}:{exc}") from exc
+    if stat_module.S_ISLNK(listed.st_mode):
+        raise PathSafetyError("symlink_or_reparse_rejected", path=str(base))
+    if not stat_module.S_ISDIR(listed.st_mode):
+        raise PathSafetyError("directory_open_failed", path=f"{base}:not_a_directory")
+    try:
         return os.open(str(base), flags)
     except OSError as exc:
+        # Linux may report ENOTDIR (not ELOOP) for a symlinked base under
+        # O_DIRECTORY|O_NOFOLLOW; the lstat check above already classified it,
+        # and ELOOP is still mapped for platforms that report it here.
         if exc.errno == errno.ELOOP:
             raise PathSafetyError("symlink_or_reparse_rejected", path=str(base)) from exc
         raise PathSafetyError("directory_open_failed", path=f"{base}:{exc}") from exc
