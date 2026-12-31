@@ -278,11 +278,18 @@ def verify_directory(base: Path, *, code: str = "AEP-H2-004") -> Path:
     return Path(base)
 
 
-def _posix_open_parent(base: Path, parts: list[str]) -> tuple[int, int]:
-    """Return (parent_fd, final_fd) for the final component, all dir_fd based."""
+def _posix_open_parent(base: Path, parts: list[str]) -> tuple[int, int, tuple[int, int]]:
+    """Return (parent_fd, final_fd, base_identity), all dir_fd based.
+
+    ``base_identity`` is the ``(st_dev, st_ino)`` of the actually opened base
+    directory fd, captured before the intermediate-component walk closes it, so
+    callers can anchor the read to a previously verified root identity.
+    """
     flags_dir = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     parent_fd = _posix_open_dir(base)
     try:
+        base_st = os.fstat(parent_fd)
+        base_identity = (base_st.st_dev, base_st.st_ino)
         for component in parts[:-1]:
             try:
                 listed = os.stat(component, dir_fd=parent_fd, follow_symlinks=False)
@@ -312,7 +319,7 @@ def _posix_open_parent(base: Path, parts: list[str]) -> tuple[int, int]:
             os.close(parent_fd)
             parent_fd = nxt
         file_fd = os.open(parts[-1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
-        return parent_fd, file_fd
+        return parent_fd, file_fd, base_identity
     except OSError as exc:
         os.close(parent_fd)
         if exc.errno == errno.ELOOP:
@@ -353,14 +360,12 @@ def safe_read_bytes(base: Path, relative: str, *, max_bytes: int, code: str = "A
     parts = rel.split("/")
     base = Path(base)
     if os.name != "nt":
-        parent_fd, file_fd = _posix_open_parent(base, parts)
+        parent_fd, file_fd, base_identity = _posix_open_parent(base, parts)
         try:
-            if expected_root_identity is not None:
-                base_st = os.fstat(parent_fd)
-                if (base_st.st_dev, base_st.st_ino) != tuple(expected_root_identity):
-                    raise PathSafetyError(
-                        "verified_root_identity_mismatch", path=str(base), code=code
-                    )
+            if expected_root_identity is not None and base_identity != tuple(expected_root_identity):
+                raise PathSafetyError(
+                    "verified_root_identity_mismatch", path=str(base), code=code
+                )
             opened = os.fstat(file_fd)
             if opened.st_size > max_bytes:
                 raise PathSafetyError("file_too_large", path=rel, code=code)

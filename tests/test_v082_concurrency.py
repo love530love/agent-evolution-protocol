@@ -751,6 +751,8 @@ class VerifiedRootIdentityContinuityTests(unittest.TestCase):
             dir_a = base / "a"
             dir_a.mkdir()
             (dir_a / "f.txt").write_bytes(b"alpha\n")
+            (dir_a / "sub").mkdir()
+            (dir_a / "sub" / "nested.txt").write_bytes(b"nested\n")
             dir_b = base / "b"
             dir_b.mkdir()
             identity_a = _safe_paths.directory_identity(dir_a)
@@ -758,10 +760,19 @@ class VerifiedRootIdentityContinuityTests(unittest.TestCase):
             data, _st = _safe_paths.safe_read_bytes(
                 dir_a, "f.txt", max_bytes=1024, expected_root_identity=identity_a)
             self.assertEqual(data, b"alpha\n")
+            # Nested path: the intermediate walk must not confuse the root
+            # anchor with the intermediate directory identity (R28 regression).
+            data, _st = _safe_paths.safe_read_bytes(
+                dir_a, "sub/nested.txt", max_bytes=1024, expected_root_identity=identity_a)
+            self.assertEqual(data, b"nested\n")
             with self.assertRaises(_safe_paths.PathSafetyError) as ctx:
                 _safe_paths.safe_read_bytes(
                     dir_a, "f.txt", max_bytes=1024, expected_root_identity=identity_b)
             self.assertEqual(ctx.exception.detail, "verified_root_identity_mismatch")
+            with self.assertRaises(_safe_paths.PathSafetyError) as ctx2:
+                _safe_paths.safe_read_bytes(
+                    dir_a, "sub/nested.txt", max_bytes=1024, expected_root_identity=identity_b)
+            self.assertEqual(ctx2.exception.detail, "verified_root_identity_mismatch")
 
     def test_git_state_identity_checks_bound_around_subprocess(self):
         git_called = {"n": 0}
