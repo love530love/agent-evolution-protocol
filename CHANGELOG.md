@@ -109,6 +109,19 @@ no automatic dispatch, retry, merge or release capability is added.
   guards the guarantee-tier wording, and a Windows deterministic injection
   test proves a mid-read root replacement is rejected by the post-read
   re-check (with a normal-path control).
+- **Review hardening (R30/R31)**: the handoff module docstring now states the
+  per-platform read semantics from the first sentence (POSIX reads compare the
+  actually opened base fd identity = continuous handle anchoring; Windows
+  reads use pre-open/post-read path identity checks = verification-time
+  anchoring only, not equivalent to POSIX), removing the unconditional
+  fd-binding wording; a docstring contract test asserts the per-platform
+  qualification and the absence of the old unconditional claim.  A Windows
+  end-to-end test performs a REAL A->B directory replacement at the file-open
+  injection point (real rename, real os.open/os.lstat preserved): the read
+  then opens B's file (all file-level checks pass because the path now IS B)
+  and only the post-read root identity re-check rejects the result, proving
+  replaced-directory content never reaches the caller; the lstat-simulation
+  test is kept as a unit-level reject-branch test.
 
 ## 0.8.1 — Read-Only Diagnostics & Evidence Integrity (R21)
 

@@ -910,11 +910,55 @@ class VerifiedRootIdentityContinuityTests(unittest.TestCase):
             self.assertNotEqual(identity[1], 0)
 
     @unittest.skipUnless(os.name == "nt", "Windows pre/post read identity evidence")
+    def test_windows_read_rejects_real_root_replacement_during_open(self):
+        # R30 P1-2: a REAL A->B directory replacement executed at the file-open
+        # injection point.  The read then actually opens B's file (file-level
+        # identity checks all pass, because the path now IS B), and only the
+        # post-read root identity re-check catches it -- no replaced-directory
+        # content reaches the caller.  Real os.open/os.lstat are preserved.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dir_a = base / "a"
+            dir_a.mkdir()
+            (dir_a / "f.txt").write_bytes(b"content-from-a\n")
+            dir_b = base / "b"
+            dir_b.mkdir()
+            (dir_b / "f.txt").write_bytes(b"content-from-b\n")
+            identity_a = _safe_paths.directory_identity(dir_a)
+            real_open = os.open
+            state = {"swapped": False}
+
+            def swapping_open(path, *args, **kwargs):
+                # Inject the real replacement exactly at the file-open moment,
+                # before the kernel resolves the path.
+                if not state["swapped"] and os.path.normcase(os.path.abspath(str(path))) == \
+                        os.path.normcase(os.path.abspath(str(dir_a / "f.txt"))):
+                    os.rename(dir_a, base / "a_old")
+                    os.rename(dir_b, dir_a)
+                    state["swapped"] = True
+                return real_open(path, *args, **kwargs)
+
+            with mock.patch.object(os, "open", swapping_open):
+                with self.assertRaises(_safe_paths.PathSafetyError) as ctx:
+                    _safe_paths.safe_read_bytes(
+                        dir_a, "f.txt", max_bytes=1024, expected_root_identity=identity_a)
+            self.assertEqual(ctx.exception.detail, "verified_root_identity_mismatch")
+            self.assertTrue(state["swapped"])
+            # Restore the original layout so TemporaryDirectory can clean up.
+            if state["swapped"]:
+                os.rename(dir_a, dir_b)
+                os.rename(base / "a_old", dir_a)
+            # Control: after restore, the verified root reads its own content.
+            data, _st = _safe_paths.safe_read_bytes(
+                dir_a, "f.txt", max_bytes=1024, expected_root_identity=identity_a)
+            self.assertEqual(data, b"content-from-a\n")
+
+    @unittest.skipUnless(os.name == "nt", "Windows pre/post read identity evidence")
     def test_windows_read_rejects_midread_root_replacement(self):
-        # R29 P1: a replacement between the pre-open identity check and the
-        # actual open cannot be closed by path-level checks; the post-read
-        # identity re-check must nevertheless reject the read result, so no
-        # replaced-directory content ever reaches the caller.
+        # Unit-level evidence for the post-read reject branch: the read result
+        # is discarded when the post-read identity check observes divergence
+        # (simulated via intercepted lstat; see the real-replacement test above
+        # for the end-to-end evidence).
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             dir_a = base / "a"
@@ -962,9 +1006,15 @@ class VerifiedRootIdentityContinuityTests(unittest.TestCase):
                       sp_doc)
         self.assertIn("not claimed to be eliminated", sp_doc)
         self.assertIn("verification-time identity anchoring only", sp_doc)
-        self.assertIn("POSIX file reads are fully anchored", sh_doc)
+        # The first platform statement must be qualified per-platform: no
+        # unconditional fd-anchoring claim may survive in the handoff docstring
+        # (R30 P1-1).
+        self.assertIn("POSIX reads compare the identity of the actually opened base fd",
+                      sh_doc)
+        self.assertIn("verification-time anchoring only", sh_doc)
+        self.assertIn("not equivalent to POSIX", sh_doc)
         self.assertIn("not claimed to be eliminated", sh_doc)
-        self.assertIn("are not claimed to be equivalent", sh_doc)
+        self.assertNotIn("Every subsequent file read is anchored to that identity", sh_doc)
 
 
 class WindowsPathSafetyTests(unittest.TestCase):

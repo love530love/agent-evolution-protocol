@@ -18,18 +18,18 @@ atomic link/rename so an existing valid artifact is never overwritten.
 Root identity continuity: ``_verified_root`` verifies the caller root (every
 ancestor, POSIX via per-component ``dir_fd`` + ``O_NOFOLLOW`` + fstat identity
 binding), re-verifies after ``Path.resolve()``, and returns the verified
-``(st_dev, st_ino)`` identity.  Every subsequent file read is anchored to that
-identity (``safe_read_bytes(..., expected_root_identity=...)`` compares the
-actually opened base fd's identity), and each git-state collection re-checks
-    the identity immediately before and after the subprocess, rejecting
-    ``verified_root_identity_mismatch`` when the root was replaced.  POSIX file
-    reads are fully anchored to the opened base fd identity; Windows reads
-    provide verification-time anchoring only (pre/post identity checks, see the
-    shared path-safety module docstring) and are not claimed to be equivalent.
-    A same-privilege ``A->B->A`` oscillation completed entirely inside one git
-    invocation window (or, on Windows, inside a single read) is an explicitly
-    documented residual limitation and is not claimed to be eliminated; a
-    single replacement (``A->B``) is always detected.
+``(st_dev, st_ino)`` identity.  Every subsequent file read receives that
+identity via ``safe_read_bytes(..., expected_root_identity=...)``: POSIX reads
+compare the identity of the actually opened base fd (continuous handle-level
+anchoring), while Windows reads use pre-open/post-read path identity checks and
+provide verification-time anchoring only -- not equivalent to POSIX (see the
+shared path-safety module docstring for the residual same-privilege windows).
+Each git-state collection re-checks the identity immediately before and after
+the subprocess, rejecting ``verified_root_identity_mismatch`` when the root
+was replaced.  A same-privilege ``A->B->A`` oscillation completed entirely
+inside one git invocation window (or, on Windows, inside a single read) is an
+explicitly documented residual limitation and is not claimed to be eliminated;
+a single replacement (``A->B``) is always detected.
 """
 from __future__ import annotations
 
