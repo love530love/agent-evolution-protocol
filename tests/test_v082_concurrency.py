@@ -32,12 +32,21 @@ ROOT = Path(__file__).resolve().parents[1]
 NOW = "2026-12-29T00:00:00Z"
 
 _H1_RUNNER = r"""
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 from agent_evolution_protocol.coordination import provider_health as ph
 mode, root_s, provider, digest, payload_s = sys.argv[1:6]
 root = Path(root_s)
 payload = json.loads(payload_s)
+barrier = payload.get("barrier_dir")
+if barrier:
+    bdir = Path(barrier)
+    (bdir / ("ready_" + payload["owner_id"])).write_text(str(os.getpid()), encoding="utf-8")
+    deadline = time.time() + 30
+    while not (bdir / "go").exists():
+        if time.time() > deadline:
+            raise SystemExit("barrier timeout")
+        time.sleep(0.002)
 try:
     if mode == "acquire":
         st = ph.acquire_probe_lease(
@@ -59,6 +68,13 @@ try:
             event=payload["event"], expected_revision=payload["expected_revision"],
             now_utc=payload["now_utc"])
         print(json.dumps({"ok": True, "state": st}, sort_keys=True))
+    elif mode == "hold_lock":
+        from agent_evolution_protocol.coordination import _safe_paths
+        state_dir = root / "provider_health"
+        with _safe_paths.file_lock(state_dir, f"{provider}__{digest}.json.lock"):
+            Path(payload["marker"]).write_text("locked", encoding="utf-8")
+            time.sleep(payload.get("hold_seconds", 0.8))
+        print(json.dumps({"ok": True}, sort_keys=True))
     else:
         raise SystemExit("unknown mode")
 except ph.ProviderHealthError as exc:
@@ -164,11 +180,22 @@ class ProviderHealthMultiprocessTests(unittest.TestCase):
     def test_multiprocess_simultaneous_acquire_exactly_one_success(self):
         st = self._half_open()
         self.assertEqual(st["revision"], 1)
+        barrier = self.root / "barrier"
+        barrier.mkdir()
         payloads = [
-            {"owner_id": "w1", "now_utc": NOW, "expected_revision": 1, "ttl": 30},
-            {"owner_id": "w2", "now_utc": NOW, "expected_revision": 1, "ttl": 30},
+            {"owner_id": "w1", "now_utc": NOW, "expected_revision": 1, "ttl": 30,
+             "barrier_dir": str(barrier)},
+            {"owner_id": "w2", "now_utc": NOW, "expected_revision": 1, "ttl": 30,
+             "barrier_dir": str(barrier)},
         ]
         procs = [_h1_popen("acquire", self.root, self.digest, p) for p in payloads]
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if (barrier / "ready_w1").exists() and (barrier / "ready_w2").exists():
+                break
+            time.sleep(0.005)
+        self.assertTrue((barrier / "ready_w1").exists() and (barrier / "ready_w2").exists())
+        (barrier / "go").write_text("go", encoding="utf-8")
         results = [_finish(p) for p in procs]
         successes = [data for rc, data in results if rc == 0 and data.get("ok")]
         failures = [data for rc, data in results if rc != 0]
@@ -181,6 +208,25 @@ class ProviderHealthMultiprocessTests(unittest.TestCase):
         self.assertEqual(final["probe_lease"]["owner_id"],
                          successes[0]["state"]["probe_lease"]["owner_id"])
         self.assertEqual(final["consecutive_failures"], 1)
+
+    def test_multiprocess_lock_contention_serializes(self):
+        self._half_open()
+        marker = self.root / "lock_held.marker"
+        holder = _h1_popen("hold_lock", self.root, self.digest, {
+            "marker": str(marker), "hold_seconds": 0.5, "owner_id": "holder"})
+        deadline = time.time() + 30
+        while not marker.exists() and time.time() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(marker.exists(), "holder did not acquire the lock in time")
+        started = time.monotonic()
+        leased = ph.acquire_probe_lease(
+            self.root, provider="lmstudio", config_digest=self.digest, owner_id="waiter",
+            now_utc=NOW, expected_revision=1, ttl_seconds=30)
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 0.25)
+        self.assertEqual(leased["probe_lease"]["owner_id"], "waiter")
+        rc, data = _finish(holder)
+        self.assertEqual(rc, 0, data)
 
     def test_multiprocess_expired_takeover_fences_old_holder(self):
         self._half_open()
@@ -531,6 +577,79 @@ class SessionHandoffInjectionTests(unittest.TestCase):
                 self.assertEqual(rendered["errors"][0]["code"], expected_code)
 
 
+class PosixAncestorSymlinkTests(unittest.TestCase):
+    @unittest.skipUnless(os.name != "nt", "POSIX-only ancestor symlink evidence")
+    def test_posix_ancestor_symlink_rejected_across_h1_h2_and_locks(self):
+        digest = "1" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / "outside"
+            outside.mkdir()
+            (outside / "sub").mkdir()
+            (outside / "sub" / "secret.txt").write_bytes(b"secret\n")
+            link = base / "rootlink"
+            link.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(_safe_paths.PathSafetyError) as ctx:
+                _safe_paths.safe_read_bytes(link / "sub", "secret.txt", max_bytes=1024)
+            self.assertEqual(ctx.exception.detail, "symlink_or_reparse_rejected")
+            with self.assertRaises(_safe_paths.PathSafetyError) as ctx2:
+                with _safe_paths.file_lock(link / "sub", "x.lock"):
+                    pass
+            self.assertEqual(ctx2.exception.detail, "symlink_or_reparse_rejected")
+
+            coord_real = outside / "coord"
+            coord_real.mkdir()
+            coord_link = link / "coord"
+            with self.assertRaises(ph.ProviderHealthError) as ctx3:
+                ph.init_state_file(coord_link, provider="lmstudio", config_digest=digest, now_utc=NOW)
+            self.assertEqual(ctx3.exception.detail, "symlink_or_reparse_rejected")
+            self.assertFalse((coord_real / "provider_health").exists())
+            ph.init_state_file(coord_real, provider="lmstudio", config_digest=digest, now_utc=NOW)
+            with self.assertRaises(ph.ProviderHealthError) as ctx4:
+                ph.load_state_file(coord_link, provider="lmstudio", config_digest=digest)
+            self.assertEqual(ctx4.exception.detail, "symlink_or_reparse_rejected")
+            with self.assertRaises(ph.ProviderHealthError) as ctx5:
+                ph.record_observation(
+                    coord_link, provider="lmstudio", config_digest=digest,
+                    event=_event(digest, outcome="rate_limited", seq=0, http_status=429,
+                                 retry_after=0),
+                    expected_revision=0, now_utc=NOW)
+            self.assertEqual(ctx5.exception.detail, "symlink_or_reparse_rejected")
+
+            repo_real = outside / "repo"
+            repo_real.mkdir()
+            _git(repo_real, "init", "-q")
+            _git(repo_real, "config", "user.email", "test@example.invalid")
+            _git(repo_real, "config", "user.name", "test")
+            (repo_real / "b.txt").write_bytes(b"beta\n")
+            _git(repo_real, "add", ".")
+            _git(repo_real, "commit", "-q", "-m", "base")
+            out_real = outside / "out"
+            out_real.mkdir()
+            repo_link = link / "repo"
+            with self.assertRaises(sh.HandoffError) as ctx6:
+                sh.build_handoff_pack(
+                    repo_link, out_path=out_real / "p.json", controlled_files=["b.txt"],
+                    now_utc=NOW)
+            self.assertEqual(ctx6.exception.code, "AEP-H2-004")
+            self.assertEqual(ctx6.exception.detail, "symlink_or_reparse_rejected")
+            self.assertFalse((out_real / "p.json").exists())
+            out_link = link / "out"
+            with self.assertRaises(sh.HandoffError) as ctx7:
+                sh.build_handoff_pack(
+                    repo_real, out_path=out_link / "p.json", controlled_files=["b.txt"],
+                    now_utc=NOW)
+            self.assertEqual(ctx7.exception.code, "AEP-H2-004")
+            self.assertIn(ctx7.exception.detail, ("output_directory_unsafe", "symlink_or_reparse_rejected"))
+            self.assertFalse((out_real / "p.json").exists())
+            sh.build_handoff_pack(
+                repo_real, out_path=out_real / "ok.json", controlled_files=["b.txt"],
+                now_utc=NOW)
+            report = sh.verify_handoff_pack(repo_link, out_real / "ok.json")
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["errors"][0]["code"], "AEP-H2-004")
+
+
 class WindowsPathSafetyTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows-only path safety evidence")
     def test_windows_normalization_variants(self):
@@ -545,7 +664,7 @@ class WindowsPathSafetyTests(unittest.TestCase):
             _safe_paths._normalize_windows_path(r"C:\Temp\B"))
 
     @unittest.skipUnless(os.name == "nt", "Windows-only path safety evidence")
-    def test_windows_junction_and_symlink_rejected(self):
+    def test_windows_junction_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "root"
             outside = Path(tmp) / "outside"
@@ -561,18 +680,27 @@ class WindowsPathSafetyTests(unittest.TestCase):
             with self.assertRaises(_safe_paths.PathSafetyError) as ctx:
                 _safe_paths.safe_read_bytes(base, "junction/secret.txt", max_bytes=1024)
             self.assertEqual(ctx.exception.detail, "symlink_or_reparse_rejected")
-            link = base / "link.txt"
-            try:
-                link.symlink_to(outside / "secret.txt")
-            except OSError:
-                pass
-            else:
-                with self.assertRaises(_safe_paths.PathSafetyError) as ctx2:
-                    _safe_paths.safe_read_bytes(base, "link.txt", max_bytes=1024)
-                self.assertEqual(ctx2.exception.detail, "symlink_or_reparse_rejected")
+            with self.assertRaises(_safe_paths.PathSafetyError) as ctx2:
+                _safe_paths.safe_read_bytes(junction, "secret.txt", max_bytes=1024)
+            self.assertEqual(ctx2.exception.detail, "symlink_or_reparse_rejected")
 
     @unittest.skipUnless(os.name == "nt", "Windows-only path safety evidence")
-    def test_windows_short_path_and_case_insensitive_read(self):
+    def test_windows_file_symlink_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            target = base / "target.txt"
+            target.write_text("secret\n", encoding="utf-8")
+            link = base / "link.txt"
+            try:
+                link.symlink_to(target)
+            except OSError as exc:
+                self.skipTest(f"file symlink creation unavailable: {exc}")
+            with self.assertRaises(_safe_paths.PathSafetyError) as ctx:
+                _safe_paths.safe_read_bytes(base, "link.txt", max_bytes=1024)
+            self.assertEqual(ctx.exception.detail, "symlink_or_reparse_rejected")
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only path safety evidence")
+    def test_windows_short_path_read(self):
         import ctypes
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "long_directory_name_for_8_3_check_123456"
@@ -583,14 +711,22 @@ class WindowsPathSafetyTests(unittest.TestCase):
             size = ctypes.windll.kernel32.GetShortPathNameW(str(base), buffer, len(buffer))
             self.assertGreater(size, 0)
             short_base = Path(buffer.value)
-            if short_base.name != base.name:
-                self.assertEqual(
-                    _safe_paths._normalize_windows_path(os.path.realpath(str(base))),
-                    _safe_paths._normalize_windows_path(os.path.realpath(str(short_base))))
-                data, _ = _safe_paths.safe_read_bytes(short_base, "LongFileName.txt", max_bytes=1024)
-                self.assertEqual(data, b"short path\n")
-            data2, _ = _safe_paths.safe_read_bytes(base, "longfilename.txt", max_bytes=1024)
-            self.assertEqual(data2, b"short path\n")
+            if short_base.name == base.name:
+                self.skipTest("8.3 short names unavailable on this volume")
+            self.assertNotEqual(short_base.name, base.name)
+            self.assertEqual(
+                _safe_paths._normalize_windows_path(os.path.realpath(str(base))),
+                _safe_paths._normalize_windows_path(os.path.realpath(str(short_base))))
+            data, _ = _safe_paths.safe_read_bytes(short_base, "LongFileName.txt", max_bytes=1024)
+            self.assertEqual(data, b"short path\n")
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only path safety evidence")
+    def test_windows_case_insensitive_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "LongFileName.txt").write_bytes(b"case insensitive\n")
+            data, _ = _safe_paths.safe_read_bytes(base, "longfilename.txt", max_bytes=1024)
+            self.assertEqual(data, b"case insensitive\n")
 
     @unittest.skipUnless(os.name == "nt", "Windows-only path safety evidence")
     def test_windows_hardlink_allowed_and_identity_checked(self):

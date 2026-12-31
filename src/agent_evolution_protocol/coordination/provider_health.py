@@ -27,6 +27,7 @@ from ._safe_paths import (
     file_lock,
     safe_read_bytes,
     validate_safe_label,
+    verify_directory,
 )
 
 SCHEMA = "aep-provider-health-v1"
@@ -525,6 +526,10 @@ def _state_dir(coord_root: Path) -> Path:
     root = Path(coord_root)
     if not root.exists() or not root.is_dir():
         raise ProviderHealthError("AEP-H1-001", "coord_root_missing", path=str(root))
+    try:
+        verify_directory(root)
+    except PathSafetyError as exc:
+        raise ProviderHealthError("AEP-H1-001", exc.detail, path=exc.path) from exc
     state_dir = root / "provider_health"
     if state_dir.exists() or state_dir.is_symlink():
         if state_dir.is_symlink() or not state_dir.is_dir():

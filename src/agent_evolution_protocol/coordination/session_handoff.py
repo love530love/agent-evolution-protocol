@@ -33,6 +33,7 @@ from ._safe_paths import (
     safe_read_bytes,
     validate_relative_path,
     validate_safe_label,
+    verify_directory,
 )
 
 SCHEMA = "aep-session-handoff-v1"
@@ -435,6 +436,15 @@ def validate_handoff_pack(pack: Any) -> dict[str, Any]:
     return pack
 
 
+def _verified_root(root: Path) -> Path:
+    raw = Path(root)
+    try:
+        verify_directory(raw)
+    except PathSafetyError as exc:
+        raise HandoffError("AEP-H2-004", exc.detail, path=exc.path) from exc
+    return raw.resolve()
+
+
 def build_handoff_pack(root: Path, *, out_path: Path, controlled_files: list[str],
                        now_utc: str, anchor_pointer: str | None = None,
                        review_state: str | None = None,
@@ -442,7 +452,7 @@ def build_handoff_pack(root: Path, *, out_path: Path, controlled_files: list[str
                        delta_referenced_files: list[str] | None = None,
                        target_role: str | None = None,
                        expected_commit: str | None = None) -> dict[str, Any]:
-    root = Path(root).resolve()
+    root = _verified_root(root)
     if not root.is_dir():
         raise HandoffError("AEP-H2-002", "repository_root_missing", path=str(root))
     _parse_utc(now_utc, field="now_utc")
@@ -653,8 +663,8 @@ def _verify_loaded_pack(root: Path, pack: dict[str, Any]) -> dict[str, Any]:
 
 def verify_handoff_pack(root: Path, pack_path: Path) -> dict[str, Any]:
     """Read-only verification returning a structured report (never writes)."""
-    root = Path(root).resolve()
     try:
+        root = _verified_root(root)
         pack, _ = _load_pack(pack_path)
     except HandoffError as exc:
         report = _new_report()
@@ -669,8 +679,8 @@ def render_handoff_prompt(root: Path, pack_path: Path) -> dict[str, Any]:
     The pack is loaded and verified once; rendering projects that exact loaded
     object, so there is no second-read window between verify and render.
     """
-    root = Path(root).resolve()
     try:
+        root = _verified_root(root)
         pack, _ = _load_pack(Path(pack_path))
     except HandoffError as exc:
         report = _new_report()

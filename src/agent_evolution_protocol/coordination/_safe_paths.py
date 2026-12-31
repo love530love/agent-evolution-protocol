@@ -158,26 +158,83 @@ def _verify_fd_identity(fd: int, path: Path) -> os.stat_result:
 
 
 def _posix_open_dir(base: Path) -> int:
+    """Open ``base`` by walking every component from ``/`` with dir_fd.
+
+    ``O_NOFOLLOW`` only constrains the final path component, so opening an
+    absolute path in one call would follow symlinked ancestors.  Walking from
+    the filesystem root with ``O_DIRECTORY | O_NOFOLLOW`` and a verified
+    ``stat`` per component rejects symlinked ancestors (and ``.``/``..``)
+    without relying on ``Path.resolve()``, which would follow the link.
+    """
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     if not (getattr(os, "O_DIRECTORY", 0) and getattr(os, "O_NOFOLLOW", 0)):
         raise PathSafetyError("platform_unsupported", path=str(base))
+    raw = str(base)
+    raw_parts = [part for part in raw.split(os.sep) if part]
+    if any(part in (".", "..") for part in raw_parts):
+        raise PathSafetyError("path_traversal_rejected", path=raw)
+    absolute = os.path.abspath(raw)
+    components = [part for part in absolute.split(os.sep) if part]
     try:
-        listed = os.lstat(base)
+        fd = os.open(os.sep, flags)
     except OSError as exc:
         raise PathSafetyError("directory_open_failed", path=f"{base}:{exc}") from exc
-    if stat_module.S_ISLNK(listed.st_mode):
-        raise PathSafetyError("symlink_or_reparse_rejected", path=str(base))
-    if not stat_module.S_ISDIR(listed.st_mode):
-        raise PathSafetyError("directory_open_failed", path=f"{base}:not_a_directory")
     try:
-        return os.open(str(base), flags)
-    except OSError as exc:
-        # Linux may report ENOTDIR (not ELOOP) for a symlinked base under
-        # O_DIRECTORY|O_NOFOLLOW; the lstat check above already classified it,
-        # and ELOOP is still mapped for platforms that report it here.
-        if exc.errno == errno.ELOOP:
-            raise PathSafetyError("symlink_or_reparse_rejected", path=str(base)) from exc
-        raise PathSafetyError("directory_open_failed", path=f"{base}:{exc}") from exc
+        for component in components:
+            try:
+                listed = os.stat(component, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError as exc:
+                raise PathSafetyError("directory_open_failed", path=f"{base}:missing") from exc
+            except OSError as exc:
+                raise PathSafetyError("directory_open_failed", path=f"{base}:{exc}") from exc
+            if stat_module.S_ISLNK(listed.st_mode):
+                raise PathSafetyError("symlink_or_reparse_rejected", path=str(base))
+            if not stat_module.S_ISDIR(listed.st_mode):
+                raise PathSafetyError("directory_open_failed", path=f"{base}:not_a_directory")
+            try:
+                nxt = os.open(component, flags, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise PathSafetyError("symlink_or_reparse_rejected", path=str(base)) from exc
+                raise PathSafetyError("directory_open_failed", path=f"{base}:{exc}") from exc
+            os.close(fd)
+            fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _windows_verify_base(base: Path) -> None:
+    """Verify every component of an absolute Windows base path."""
+    absolute = Path(os.path.abspath(str(base)))
+    anchor = Path(absolute.anchor)
+    current = anchor
+    for component in absolute.parts[1:]:
+        current = current / component
+        st = _lstat_checked(current)
+        if not stat_module.S_ISDIR(st.st_mode):
+            raise PathSafetyError("not_a_directory", path=str(current))
+
+
+def verify_directory(base: Path, *, code: str = "AEP-H2-004") -> Path:
+    """Fail-closed check of a base directory and all of its ancestors."""
+    base = Path(base)
+    if os.name == "nt":
+        try:
+            _windows_verify_base(base)
+            st = _lstat_checked(base, code=code)
+        except PathSafetyError as exc:
+            raise PathSafetyError(exc.detail, path=exc.path, code=code) from exc
+        if not stat_module.S_ISDIR(st.st_mode):
+            raise PathSafetyError("not_a_directory", path=str(base), code=code)
+        return base
+    try:
+        fd = _posix_open_dir(base)
+    except PathSafetyError as exc:
+        raise PathSafetyError(exc.detail, path=exc.path, code=code) from exc
+    os.close(fd)
+    return base
 
 
 def _posix_open_parent(base: Path, parts: list[str]) -> tuple[int, int]:
@@ -201,6 +258,7 @@ def _posix_open_parent(base: Path, parts: list[str]) -> tuple[int, int]:
 
 
 def _windows_verify_components(base: Path, parts: list[str]) -> Path:
+    _windows_verify_base(base)
     current = base
     for component in parts:
         current = current / component
@@ -386,6 +444,7 @@ def _verify_output_dir(directory: Path) -> Path:
         raise PathSafetyError("output_directory_unreadable", path=f"{directory}:{exc}") from exc
     if _is_reparse_or_symlink(st) or not stat_module.S_ISDIR(st.st_mode):
         raise PathSafetyError("output_directory_unsafe", path=str(directory))
+    verify_directory(directory)
     return directory
 
 

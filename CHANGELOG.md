@@ -57,6 +57,15 @@ no automatic dispatch, retry, merge or release capability is added.
   to `symlink_or_reparse_rejected`; Windows hard-link policy is documented and
   tested; new multiprocess lease-fencing, snapshot-injection and schema
   bidirectional contract tests cover the independent-review evidence gaps.
+- **Review hardening (R25)**: POSIX base directories are now opened by walking
+  every component from `/` with `dir_fd` + `O_DIRECTORY|O_NOFOLLOW` (rejecting
+  symlinked ancestors, not just the final component; `Path.resolve()` is never
+  used to claim ancestor safety); Windows base ancestors are verified component
+  by component; `verify_directory` is applied to H1 state roots, H2 repo roots
+  and output directories. Multiprocess lease-race tests use a cross-process
+  ready/go barrier and add a real OS-lock contention test; Windows 8.3/symlink
+  tests now report SKIPPED with a reason instead of silently passing when a
+  capability is unavailable.
 
 ## 0.8.1 — Read-Only Diagnostics & Evidence Integrity (R21)
 
