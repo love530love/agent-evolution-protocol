@@ -483,10 +483,24 @@ def validate_handoff_pack(pack: Any) -> dict[str, Any]:
 def _verified_root(root: Path) -> tuple[Path, tuple[int, int]]:
     """Verify ``root`` and return ``(resolved_path, verified_identity)``.
 
-    The returned identity is the ``(st_dev, st_ino)`` of the directory that was
-    actually verified; every subsequent git/file operation on the root receives
-    it and must observe the same identity (or reject), so verification stays
-    bound to the directory actually used.
+    The returned identity is the ``(st_dev, st_ino)`` of the directory that
+    was actually verified.  Downstream consumers must observe that identity
+    (or reject); the guarantee is graded per platform and no cross-platform
+    continuous identity binding is claimed:
+
+    - POSIX reads are anchored to the identity of the actually opened base
+      fd (continuous handle-level anchoring).
+    - Windows reads receive the pre-verified identity and perform
+      pre-open/post-read path identity checks only (verification-time
+      anchoring); replacements not observable at check time (e.g. an
+      ``A->B->A`` oscillation completed inside a single read) are an
+      explicitly documented residual limitation.
+    - git-state collection re-checks the identity immediately before and
+      after the subprocess; an ``A->B->A`` oscillation completed entirely
+      inside one invocation window is likewise not claimed to be eliminated.
+
+    See the shared path-safety module docstring and the module docstring
+    ("Root identity continuity") for the full residual-window contract.
     """
     raw = Path(root)
     try:

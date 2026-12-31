@@ -1015,6 +1015,14 @@ class VerifiedRootIdentityContinuityTests(unittest.TestCase):
         self.assertIn("not equivalent to POSIX", sh_doc)
         self.assertIn("not claimed to be eliminated", sh_doc)
         self.assertNotIn("Every subsequent file read is anchored to that identity", sh_doc)
+        # R31 P1: the same per-platform grading must hold in _verified_root's
+        # own docstring -- no unconditional cross-platform binding claim.
+        vr_doc = " ".join((sh._verified_root.__doc__ or "").split())
+        self.assertIn("no cross-platform continuous identity binding is claimed", vr_doc)
+        self.assertIn("POSIX reads are anchored to the identity of the actually opened base fd", vr_doc)
+        self.assertIn("pre-open/post-read path identity checks only", vr_doc)
+        self.assertIn("not claimed to be eliminated", vr_doc)
+        self.assertNotIn("every subsequent git/file operation on the root receives it", vr_doc)
 
 
 class WindowsPathSafetyTests(unittest.TestCase):

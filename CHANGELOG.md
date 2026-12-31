@@ -122,6 +122,14 @@ no automatic dispatch, retry, merge or release capability is added.
   and only the post-read root identity re-check rejects the result, proving
   replaced-directory content never reaches the caller; the lstat-simulation
   test is kept as a unit-level reject-branch test.
+- **Review hardening (R31/R32)**: the ``_verified_root()`` function docstring
+  is also graded per platform (the last remaining unconditional
+  "every subsequent git/file operation ... must observe the same identity"
+  wording is removed): POSIX reads anchored to the actually opened base fd,
+  Windows reads verification-time pre-open/post-read path identity checks
+  only, git pre/post re-checks, and an explicit no-cross-platform-continuous-
+  binding disclaimer; the docstring contract test now also guards
+  ``_verified_root.__doc__`` against regression.
 
 ## 0.8.1 — Read-Only Diagnostics & Evidence Integrity (R21)
 
