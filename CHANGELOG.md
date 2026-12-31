@@ -66,6 +66,18 @@ no automatic dispatch, retry, merge or release capability is added.
   ready/go barrier and add a real OS-lock contention test; Windows 8.3/symlink
   tests now report SKIPPED with a reason instead of silently passing when a
   capability is unavailable.
+- **Review hardening (R26)**: POSIX directory verification now binds opened
+  handles to listed identities — every component opened during the dir_fd walk
+  is `fstat`-ed and its `(st_dev, st_ino)` must match the previously listed
+  component stat (including intermediate components of `_posix_open_parent`),
+  so a stat/open replacement race fails closed with
+  `directory_identity_mismatch` instead of silently following a swapped
+  directory; `_verified_root` re-verifies the resolved path and compares the
+  directory identity of the resolved path against the originally verified
+  identity (`verified_root_identity_mismatch`), so `Path.resolve()` can no
+  longer silently escape the verified root between verification and use;
+  deterministic TOCTOU tests simulate both divergences across
+  `verify_directory`/`file_lock`/`safe_read_bytes`/`build_handoff_pack`.
 
 ## 0.8.1 — Read-Only Diagnostics & Evidence Integrity (R21)
 

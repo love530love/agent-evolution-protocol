@@ -30,10 +30,10 @@ from . import review_transport
 from ._safe_paths import (
     PathSafetyError,
     atomic_publish_no_clobber,
+    directory_identity,
     safe_read_bytes,
     validate_relative_path,
     validate_safe_label,
-    verify_directory,
 )
 
 SCHEMA = "aep-session-handoff-v1"
@@ -439,10 +439,19 @@ def validate_handoff_pack(pack: Any) -> dict[str, Any]:
 def _verified_root(root: Path) -> Path:
     raw = Path(root)
     try:
-        verify_directory(raw)
+        identity_before = directory_identity(raw)
+        resolved = raw.resolve()
+        # Re-verify the resolved path (rejects any symlink swapped in before
+        # resolve()) and bind its directory identity to the originally verified
+        # one, so verification is anchored to the directory actually used.
+        identity_after = directory_identity(resolved)
     except PathSafetyError as exc:
         raise HandoffError("AEP-H2-004", exc.detail, path=exc.path) from exc
-    return raw.resolve()
+    if identity_before != identity_after:
+        raise HandoffError(
+            "AEP-H2-004", "verified_root_identity_mismatch", path=str(resolved)
+        )
+    return resolved
 
 
 def build_handoff_pack(root: Path, *, out_path: Path, controlled_files: list[str],

@@ -650,6 +650,86 @@ class PosixAncestorSymlinkTests(unittest.TestCase):
             self.assertEqual(report["errors"][0]["code"], "AEP-H2-004")
 
 
+class DirectoryIdentityBindingTests(unittest.TestCase):
+    """Deterministic stat/open TOCTOU evidence (R26 P1).
+
+    A real race cannot be scheduled deterministically, so these tests simulate
+    the two observable divergences an attacker's replacement creates:
+
+    * the component ``stat`` seen by the verifier belongs to a different inode
+      than the directory that ``open`` actually returns (simulated by
+      intercepting ``os.stat`` for one component name), and
+    * ``Path.resolve()`` returns a different directory than the one whose
+      identity was verified (simulated by intercepting ``Path.resolve``).
+
+    Both must fail closed with an identity error, on every H1/H2 entry point.
+    """
+
+    @unittest.skipUnless(os.name != "nt", "POSIX-only dir_fd identity evidence")
+    def test_posix_component_stat_open_identity_mismatch_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            victim = base / "victim"
+            victim.mkdir()
+            (victim / "f.txt").write_bytes(b"data\n")
+            decoy = base / "decoy"
+            decoy.mkdir()
+            decoy_stat = os.stat(decoy)
+
+            real_stat = os.stat
+
+            def swapped_stat(path, *args, **kwargs):
+                if kwargs.get("dir_fd") is not None and path == "victim":
+                    return decoy_stat
+                return real_stat(path, *args, **kwargs)
+
+            # 1. verify_directory: the walk must reject the divergence.
+            with mock.patch.object(os, "stat", swapped_stat):
+                with self.assertRaises(_safe_paths.PathSafetyError) as ctx:
+                    _safe_paths.verify_directory(victim)
+                self.assertEqual(ctx.exception.detail, "directory_identity_mismatch")
+
+                # 2. file_lock (H1): base walk hits the same divergence.
+                with self.assertRaises(_safe_paths.PathSafetyError) as ctx2:
+                    with _safe_paths.file_lock(victim, "x.lock"):
+                        pass
+                self.assertEqual(ctx2.exception.detail, "directory_identity_mismatch")
+
+                # 3. safe_read_bytes with an intermediate component (H1/H2 read path).
+                with self.assertRaises(_safe_paths.PathSafetyError) as ctx3:
+                    _safe_paths.safe_read_bytes(base, "victim/f.txt", max_bytes=1024)
+                self.assertEqual(ctx3.exception.detail, "directory_identity_mismatch")
+
+            # Without the simulated divergence the same entries must succeed,
+            # proving the rejection came from the identity check itself.
+            _safe_paths.verify_directory(victim)
+            with _safe_paths.file_lock(victim, "y.lock"):
+                pass
+            data, _st = _safe_paths.safe_read_bytes(base, "victim/f.txt", max_bytes=1024)
+            self.assertEqual(data, b"data\n")
+
+    def test_verified_root_identity_binding_rejected(self):
+        # Path.resolve() returning a different directory than the verified
+        # identity must fail closed (simulated resolve-side swap).
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            (repo / "a.txt").write_bytes(b"alpha\n")
+            decoy = base / "decoy"
+            decoy.mkdir()
+            out = base / "out"
+            out.mkdir()
+            with mock.patch.object(Path, "resolve", lambda self, **kwargs: decoy):
+                with self.assertRaises(sh.HandoffError) as ctx:
+                    sh.build_handoff_pack(
+                        repo, out_path=out / "p.json", controlled_files=["a.txt"],
+                        now_utc=NOW)
+            self.assertEqual(ctx.exception.code, "AEP-H2-004")
+            self.assertEqual(ctx.exception.detail, "verified_root_identity_mismatch")
+            self.assertFalse((out / "p.json").exists())
+
+
 class WindowsPathSafetyTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows-only path safety evidence")
     def test_windows_normalization_variants(self):

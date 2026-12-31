@@ -8,7 +8,12 @@ Security boundary (stated honestly):
 * POSIX: directory file descriptors are opened component by component with
   ``O_DIRECTORY | O_NOFOLLOW`` and every subsequent open/replace uses ``dir_fd``,
   so the kernel resolves the operation relative to the already verified
-  directory handle.  Platforms lacking those primitives fail closed.
+  directory handle.  Every opened component handle is additionally ``fstat``-ed
+  and its ``(st_dev, st_ino)`` must match the previously listed component stat,
+  so a stat/open replacement race fails closed.  Callers that must re-derive a
+  path string after verification (``Path.resolve()``) re-verify the resolved
+  path and compare directory identity with the originally verified one.
+  Platforms lacking those primitives fail closed.
 * Windows: the standard library has no ``openat`` equivalent.  Every component
   is checked with ``lstat`` for symlinks and reparse points, the opened handle's
   final path is verified through ``GetFinalPathNameByHandleW``, and ``fstat``
@@ -197,6 +202,16 @@ def _posix_open_dir(base: Path) -> int:
                 if exc.errno == errno.ELOOP:
                     raise PathSafetyError("symlink_or_reparse_rejected", path=str(base)) from exc
                 raise PathSafetyError("directory_open_failed", path=f"{base}:{exc}") from exc
+            # O_NOFOLLOW only blocks the final component symlink; stat and open
+            # may still race.  Bind the opened handle to the listed identity.
+            try:
+                opened = os.fstat(nxt)
+            except OSError as exc:
+                os.close(nxt)
+                raise PathSafetyError("directory_open_failed", path=f"{base}:{exc}") from exc
+            if (opened.st_dev, opened.st_ino) != (listed.st_dev, listed.st_ino):
+                os.close(nxt)
+                raise PathSafetyError("directory_identity_mismatch", path=str(base))
             os.close(fd)
             fd = nxt
         return fd
@@ -217,8 +232,16 @@ def _windows_verify_base(base: Path) -> None:
             raise PathSafetyError("not_a_directory", path=str(current))
 
 
-def verify_directory(base: Path, *, code: str = "AEP-H2-004") -> Path:
-    """Fail-closed check of a base directory and all of its ancestors."""
+def directory_identity(base: Path, *, code: str = "AEP-H2-004") -> tuple[int, int]:
+    """Verify ``base`` and every ancestor; return its ``(st_dev, st_ino)`` identity.
+
+    POSIX: the identity comes from ``fstat`` of the fd obtained by the
+    component-by-component ``O_NOFOLLOW`` walk, so the returned tuple always
+    describes a directory handle that was actually opened inside the verified
+    ancestors -- not a re-resolved path string.  Windows: identity comes from
+    ``lstat`` after the per-component reparse-point walk (the final-path check
+    for opened handles is done by ``_verify_fd_identity`` at read time).
+    """
     base = Path(base)
     if os.name == "nt":
         try:
@@ -228,13 +251,24 @@ def verify_directory(base: Path, *, code: str = "AEP-H2-004") -> Path:
             raise PathSafetyError(exc.detail, path=exc.path, code=code) from exc
         if not stat_module.S_ISDIR(st.st_mode):
             raise PathSafetyError("not_a_directory", path=str(base), code=code)
-        return base
+        return (st.st_dev, st.st_ino)
     try:
         fd = _posix_open_dir(base)
     except PathSafetyError as exc:
         raise PathSafetyError(exc.detail, path=exc.path, code=code) from exc
-    os.close(fd)
-    return base
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        raise PathSafetyError("identity_unverifiable", path=str(base), code=code) from exc
+    finally:
+        os.close(fd)
+    return (st.st_dev, st.st_ino)
+
+
+def verify_directory(base: Path, *, code: str = "AEP-H2-004") -> Path:
+    """Fail-closed check of a base directory and all of its ancestors."""
+    directory_identity(base, code=code)
+    return Path(base)
 
 
 def _posix_open_parent(base: Path, parts: list[str]) -> tuple[int, int]:
@@ -243,7 +277,31 @@ def _posix_open_parent(base: Path, parts: list[str]) -> tuple[int, int]:
     parent_fd = _posix_open_dir(base)
     try:
         for component in parts[:-1]:
+            try:
+                listed = os.stat(component, dir_fd=parent_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise PathSafetyError(
+                    "open_failed", path=f"{base}/{'/'.join(parts)}:{exc}"
+                ) from exc
+            if stat_module.S_ISLNK(listed.st_mode):
+                raise PathSafetyError(
+                    "symlink_or_reparse_rejected", path=f"{base}/{'/'.join(parts)}"
+                )
+            if not stat_module.S_ISDIR(listed.st_mode):
+                raise PathSafetyError("not_a_directory", path=f"{base}/{'/'.join(parts)}")
             nxt = os.open(component, flags_dir, dir_fd=parent_fd)
+            try:
+                opened = os.fstat(nxt)
+            except OSError as exc:
+                os.close(nxt)
+                raise PathSafetyError(
+                    "open_failed", path=f"{base}/{'/'.join(parts)}:{exc}"
+                ) from exc
+            if (opened.st_dev, opened.st_ino) != (listed.st_dev, listed.st_ino):
+                os.close(nxt)
+                raise PathSafetyError(
+                    "directory_identity_mismatch", path=f"{base}/{'/'.join(parts)}"
+                )
             os.close(parent_fd)
             parent_fd = nxt
         file_fd = os.open(parts[-1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
@@ -255,6 +313,10 @@ def _posix_open_parent(base: Path, parts: list[str]) -> tuple[int, int]:
                 "symlink_or_reparse_rejected", path=f"{base}/{'/'.join(parts)}"
             ) from exc
         raise PathSafetyError("open_failed", path=f"{base}/{'/'.join(parts)}:{exc}") from exc
+    except BaseException:
+        # PathSafetyError raised inside the walk must not leak parent_fd.
+        os.close(parent_fd)
+        raise
 
 
 def _windows_verify_components(base: Path, parts: list[str]) -> Path:
