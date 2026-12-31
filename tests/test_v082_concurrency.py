@@ -909,6 +909,63 @@ class VerifiedRootIdentityContinuityTests(unittest.TestCase):
             identity = _safe_paths.directory_identity(base / "d")
             self.assertNotEqual(identity[1], 0)
 
+    @unittest.skipUnless(os.name == "nt", "Windows pre/post read identity evidence")
+    def test_windows_read_rejects_midread_root_replacement(self):
+        # R29 P1: a replacement between the pre-open identity check and the
+        # actual open cannot be closed by path-level checks; the post-read
+        # identity re-check must nevertheless reject the read result, so no
+        # replaced-directory content ever reaches the caller.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dir_a = base / "a"
+            dir_a.mkdir()
+            (dir_a / "f.txt").write_bytes(b"secret-from-a\n")
+            dir_b = base / "b"
+            dir_b.mkdir()
+            (dir_b / "f.txt").write_bytes(b"secret-from-b\n")
+            identity_a = _safe_paths.directory_identity(dir_a)
+            identity_b = _safe_paths.directory_identity(dir_b)
+            real_open = os.open
+            real_lstat = os.lstat
+            state = {"opened": False}
+
+            def tracking_open(path, *args, **kwargs):
+                result = real_open(path, *args, **kwargs)
+                if str(path).replace("/", "\\").lower().endswith("\\a\\f.txt"):
+                    state["opened"] = True
+                return result
+
+            def swapped_lstat(path, *args, **kwargs):
+                if state["opened"] and os.path.abspath(str(path)) == os.path.abspath(str(dir_a)):
+                    return real_lstat(dir_b)
+                return real_lstat(path, *args, **kwargs)
+
+            with mock.patch.object(os, "open", tracking_open), \
+                 mock.patch.object(os, "lstat", swapped_lstat):
+                with self.assertRaises(_safe_paths.PathSafetyError) as ctx:
+                    _safe_paths.safe_read_bytes(
+                        dir_a, "f.txt", max_bytes=1024, expected_root_identity=identity_a)
+            self.assertEqual(ctx.exception.detail, "verified_root_identity_mismatch")
+            # Control without the injected post-read divergence: the read
+            # succeeds and returns the verified root's content.
+            data, _st = _safe_paths.safe_read_bytes(
+                dir_a, "f.txt", max_bytes=1024, expected_root_identity=identity_a)
+            self.assertEqual(data, b"secret-from-a\n")
+
+    def test_platform_guarantee_contract_is_documented(self):
+        # VETO guard: the Windows path-level checks must never be described as
+        # equivalent to POSIX fd identity anchoring, and the residual windows
+        # must stay explicitly documented in both module docstrings.
+        sp_doc = " ".join((_safe_paths.__doc__ or "").split())
+        sh_doc = " ".join((sh.__doc__ or "").split())
+        self.assertIn("does NOT provide the same continuous handle-level identity binding",
+                      sp_doc)
+        self.assertIn("not claimed to be eliminated", sp_doc)
+        self.assertIn("verification-time identity anchoring only", sp_doc)
+        self.assertIn("POSIX file reads are fully anchored", sh_doc)
+        self.assertIn("not claimed to be eliminated", sh_doc)
+        self.assertIn("are not claimed to be equivalent", sh_doc)
+
 
 class WindowsPathSafetyTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows-only path safety evidence")

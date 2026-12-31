@@ -17,14 +17,20 @@ Security boundary (stated honestly):
   ``expected_root_identity`` (compared against the ``fstat`` of the actually
   opened base fd), which closes the verification-to-use window for file reads.
   Platforms lacking those primitives fail closed.
-* Windows: the standard library has no ``openat`` equivalent.  Every component
-  is checked with ``lstat`` for symlinks and reparse points, the opened handle's
-  final path is verified through ``GetFinalPathNameByHandleW``, and ``fstat``
-  identity is compared with ``lstat``.  Any mismatch or unverifiable identity
-  (for example ``st_ino == 0``) fails closed.  This prevents symlink/junction
-  redirection and cooperative concurrent replacement; a same-privilege adversary
-  racing the final path lookup is an explicit known limitation of a stdlib-only
-  implementation and is not claimed to be eliminated.
+* Windows: the standard library has no ``openat`` equivalent, so Windows does
+  NOT provide the same continuous handle-level identity binding as POSIX and
+  no such equivalence is claimed.  Windows offers verification-time identity
+  anchoring only: every component is checked with ``lstat`` for symlinks and
+  reparse points, the opened handle's final path is verified through
+  ``GetFinalPathNameByHandleW``, ``fstat`` identity is compared with ``lstat``
+  (zero ``st_ino`` fails closed), and reads with ``expected_root_identity``
+  check the root identity before and re-check it after the read -- a root
+  replacement observable at either check rejects the result.  Residual
+  same-privilege windows that a stdlib-only implementation cannot close on
+  Windows (between the final identity check and the actual open/read, and a
+  fully-intra-read ``A->B->A`` oscillation) are explicit known limitations
+  and are not claimed to be eliminated.  POSIX reads, by contrast, are fully
+  anchored to the opened base fd identity.
 * Hard links are treated as regular files on both platforms: the opened handle
   resolves inside the verified root and its identity must match ``lstat``.  A
   same-privilege process able to create a hard link to an outside file is inside
@@ -350,11 +356,13 @@ def safe_read_bytes(base: Path, relative: str, *, max_bytes: int, code: str = "A
 
     When ``expected_root_identity`` is given (as a ``(st_dev, st_ino)`` tuple
     previously returned by :func:`directory_identity`), the read is anchored to
-    that verified identity: POSIX compares the ``fstat`` of the actually opened
-    base directory fd, Windows compares ``lstat`` of the base before opening.
-    A root replacement between verification and use therefore fails closed with
-    ``verified_root_identity_mismatch`` instead of silently reading the new
-    directory.
+    that verified identity.  POSIX compares the ``fstat`` of the actually opened
+    base directory fd, fully binding the read to the verified root.  Windows
+    provides verification-time anchoring only (pre-open and post-read identity
+    checks; a root replacement observable at either check fails closed with
+    ``verified_root_identity_mismatch``), and the residual same-privilege window
+    between the final check and the actual open is documented in the module
+    docstring -- no POSIX equivalence is claimed.
     """
     rel = validate_relative_path(relative)
     parts = rel.split("/")
@@ -426,6 +434,19 @@ def safe_read_bytes(base: Path, relative: str, *, max_bytes: int, code: str = "A
         opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns, opened.st_ino
     ) or len(data) != opened.st_size:
         raise PathSafetyError("file_changed_during_read", path=rel, code=code)
+    if expected_root_identity is not None:
+        # Post-read identity re-check (Windows): mirrors the _git_state
+        # pre/post pattern -- a root replacement during the read rejects the
+        # read result, shrinking the residual same-privilege window to a
+        # single open+read sequence (see the module docstring guarantee tiers).
+        try:
+            listed_after = os.lstat(base)
+        except OSError as exc:
+            raise PathSafetyError("identity_unverifiable", path=str(base), code=code) from exc
+        if (listed_after.st_dev, listed_after.st_ino) != tuple(expected_root_identity):
+            raise PathSafetyError(
+                "verified_root_identity_mismatch", path=str(base), code=code
+            )
     return data, after
 
 

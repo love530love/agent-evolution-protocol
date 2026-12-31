@@ -91,9 +91,24 @@ no automatic dispatch, retry, merge or release capability is added.
   explicitly documented as a residual limitation and is not claimed to be
   eliminated); `directory_identity` on Windows now rejects `st_ino == 0` with
   `identity_unverifiable`, matching `_verify_fd_identity` policy.  New
-  injection tests cover replacement after verification across build/verify/
+  injection tests cover   replacement after verification across build/verify/
   render, git pre/post identity bounding (git not invoked on mismatch), and
   read anchoring on both platforms.
+- **Review hardening (R29/R30)**: Windows read identity semantics are
+  explicitly contracted in two tiers — POSIX reads are fully anchored to the
+  opened base fd identity, while Windows (no stdlib ``openat`` equivalent)
+  provides verification-time identity anchoring only: pre-open identity
+  check, final-path/file-identity verification, and a new post-read identity
+  re-check mirroring the ``_git_state`` pre/post pattern, so a root
+  replacement observable at either check rejects the read result and
+  replaced-directory content never reaches the caller; the residual
+  same-privilege windows that a stdlib-only implementation cannot close on
+  Windows (between the final check and the actual open, and a fully
+  intra-read ``A->B->A`` oscillation) are explicitly documented as known
+  limitations and no POSIX equivalence is claimed.  A docstring contract test
+  guards the guarantee-tier wording, and a Windows deterministic injection
+  test proves a mid-read root replacement is rejected by the post-read
+  re-check (with a normal-path control).
 
 ## 0.8.1 — Read-Only Diagnostics & Evidence Integrity (R21)
 
