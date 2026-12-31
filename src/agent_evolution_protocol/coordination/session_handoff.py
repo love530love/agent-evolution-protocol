@@ -14,6 +14,18 @@ boundary is: the pack describes one validated snapshot generation at the moment
 of the final pre-publish check, and a post-publish workspace change is detected
 by ``verify`` rather than prevented.  Output is published with a no-clobber
 atomic link/rename so an existing valid artifact is never overwritten.
+
+Root identity continuity: ``_verified_root`` verifies the caller root (every
+ancestor, POSIX via per-component ``dir_fd`` + ``O_NOFOLLOW`` + fstat identity
+binding), re-verifies after ``Path.resolve()``, and returns the verified
+``(st_dev, st_ino)`` identity.  Every subsequent file read is anchored to that
+identity (``safe_read_bytes(..., expected_root_identity=...)`` compares the
+actually opened base fd's identity), and each git-state collection re-checks
+the identity immediately before and after the subprocess, rejecting
+``verified_root_identity_mismatch`` when the root was replaced.  A same-
+privilege ``A->B->A`` oscillation completed entirely inside one git invocation
+window is an explicitly documented residual limitation and is not claimed to
+be eliminated; a single replacement (``A->B``) is always detected.
 """
 from __future__ import annotations
 
@@ -146,7 +158,17 @@ def _git(root: Path, *args: str) -> tuple[int, str]:
     return proc.returncode, proc.stdout.strip()
 
 
-def _git_state(root: Path) -> dict[str, Any]:
+def _git_state(root: Path, expected_identity: tuple[int, int] | None = None) -> dict[str, Any]:
+    """Collect git state, bounded by root-identity checks around the subprocess.
+
+    The identity is re-checked immediately before and after the git invocation:
+    a root replacement between verification and use (or during git) is detected
+    and the git results are rejected.  A same-privilege ``A->B->A`` oscillation
+    completed entirely inside one invocation window is an explicitly documented
+    residual limitation, consistent with the shared path-safety threat model.
+    """
+    if expected_identity is not None:
+        _check_root_identity(root, expected_identity)
     rc, head = _git(root, "rev-parse", "HEAD")
     if rc != 0 or not _HEX40_RE.fullmatch(head):
         raise HandoffError("AEP-H2-002", "git_head_unavailable", observed=head[:80])
@@ -157,6 +179,8 @@ def _git_state(root: Path) -> dict[str, Any]:
     rc, status = _git(root, "status", "--porcelain")
     if rc != 0:
         raise HandoffError("AEP-H2-002", "git_status_failed", observed=status[:120])
+    if expected_identity is not None:
+        _check_root_identity(root, expected_identity)
     return {
         "head_commit": head,
         "repository_root_commit": root_lines[0],
@@ -168,15 +192,18 @@ def _stat_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _read_controlled(root: Path, relative: str, total_bytes: int) -> tuple[dict[str, Any], int]:
+def _read_controlled(root: Path, relative: str, total_bytes: int,
+                     expected_identity: tuple[int, int] | None = None) -> tuple[dict[str, Any], int]:
     try:
-        data, st = safe_read_bytes(root, relative, max_bytes=MAX_FILE_BYTES, code="AEP-H2-003")
+        data, st = safe_read_bytes(root, relative, max_bytes=MAX_FILE_BYTES, code="AEP-H2-003",
+                                   expected_root_identity=expected_identity)
     except PathSafetyError as exc:
         code = "AEP-H2-004" if exc.detail in (
             "symlink_or_reparse_rejected", "path_traversal_rejected", "path_absolute_rejected",
             "path_invalid_chars", "path_too_long", "path_too_many_components",
             "platform_unsupported", "identity_unverifiable", "final_path_mismatch",
-            "file_identity_mismatch",
+            "file_identity_mismatch", "directory_identity_mismatch",
+            "verified_root_identity_mismatch",
         ) else "AEP-H2-003"
         raise HandoffError(code, exc.detail, path=relative) from exc
     total_bytes += len(data)
@@ -185,15 +212,18 @@ def _read_controlled(root: Path, relative: str, total_bytes: int) -> tuple[dict[
     return {"sha256": _sha256(data), "bytes": len(data), "identity": _stat_identity(st)}, total_bytes
 
 
-def _read_json_file(root: Path, relative: str, *, max_bytes: int, code: str) -> tuple[Any, str, tuple[int, int, int, int, int]]:
+def _read_json_file(root: Path, relative: str, *, max_bytes: int, code: str,
+                    expected_identity: tuple[int, int] | None = None) -> tuple[Any, str, tuple[int, int, int, int, int]]:
     try:
-        data, st = safe_read_bytes(root, relative, max_bytes=max_bytes, code=code)
+        data, st = safe_read_bytes(root, relative, max_bytes=max_bytes, code=code,
+                                   expected_root_identity=expected_identity)
     except PathSafetyError as exc:
         mapped = "AEP-H2-004" if exc.detail in (
             "symlink_or_reparse_rejected", "path_traversal_rejected", "path_absolute_rejected",
             "path_invalid_chars", "path_too_long", "path_too_many_components",
             "platform_unsupported", "identity_unverifiable", "final_path_mismatch",
-            "file_identity_mismatch",
+            "file_identity_mismatch", "directory_identity_mismatch",
+            "verified_root_identity_mismatch",
         ) else code
         raise HandoffError(mapped, exc.detail, path=relative) from exc
     try:
@@ -206,10 +236,12 @@ def _read_json_file(root: Path, relative: str, *, max_bytes: int, code: str) -> 
     return parsed, _sha256(data), _stat_identity(st)
 
 
-def _anchor_snapshot(root: Path, pointer_path: str) -> dict[str, Any]:
+def _anchor_snapshot(root: Path, pointer_path: str,
+                     expected_identity: tuple[int, int] | None = None) -> dict[str, Any]:
     pointer_rel = _rel(pointer_path, field="anchor_pointer_path")
     pointer, pointer_sha, pointer_identity = _read_json_file(
-        root, pointer_rel, max_bytes=MAX_PACK_BYTES, code="AEP-H2-001"
+        root, pointer_rel, max_bytes=MAX_PACK_BYTES, code="AEP-H2-001",
+        expected_identity=expected_identity
     )
     if not isinstance(pointer, dict):
         raise HandoffError("AEP-H2-001", "anchor_pointer_not_object", path=pointer_rel)
@@ -228,14 +260,17 @@ def _anchor_snapshot(root: Path, pointer_path: str) -> dict[str, Any]:
     _rel(pack_rel, field="anchor_pack_file")
     _rel(manifest_rel, field="anchor_manifest_file")
     try:
-        pack_data, pack_st = safe_read_bytes(root, pack_rel, max_bytes=MAX_FILE_BYTES, code="AEP-H2-001")
-        manifest_data, manifest_st = safe_read_bytes(root, manifest_rel, max_bytes=MAX_PACK_BYTES, code="AEP-H2-001")
+        pack_data, pack_st = safe_read_bytes(root, pack_rel, max_bytes=MAX_FILE_BYTES, code="AEP-H2-001",
+                                             expected_root_identity=expected_identity)
+        manifest_data, manifest_st = safe_read_bytes(root, manifest_rel, max_bytes=MAX_PACK_BYTES, code="AEP-H2-001",
+                                                     expected_root_identity=expected_identity)
     except PathSafetyError as exc:
         mapped = "AEP-H2-004" if exc.detail in (
             "symlink_or_reparse_rejected", "path_traversal_rejected", "path_absolute_rejected",
             "path_invalid_chars", "path_too_long", "path_too_many_components",
             "platform_unsupported", "identity_unverifiable", "final_path_mismatch",
-            "file_identity_mismatch",
+            "file_identity_mismatch", "directory_identity_mismatch",
+            "verified_root_identity_mismatch",
         ) else "AEP-H2-001"
         raise HandoffError(mapped, exc.detail, path=exc.path) from exc
     if _sha256(pack_data) != pack_sha:
@@ -259,10 +294,12 @@ def _anchor_snapshot(root: Path, pointer_path: str) -> dict[str, Any]:
     }
 
 
-def _review_snapshot(root: Path, state_path: str) -> dict[str, Any]:
+def _review_snapshot(root: Path, state_path: str,
+                     expected_identity: tuple[int, int] | None = None) -> dict[str, Any]:
     state_rel = _rel(state_path, field="review_state_path")
     state, state_sha, identity = _read_json_file(
-        root, state_rel, max_bytes=MAX_PACK_BYTES, code="AEP-H2-001"
+        root, state_rel, max_bytes=MAX_PACK_BYTES, code="AEP-H2-001",
+        expected_identity=expected_identity
     )
     try:
         validated = review_transport.validate_state(state)
@@ -282,15 +319,18 @@ def _review_snapshot(root: Path, state_path: str) -> dict[str, Any]:
 
 
 def _collect_snapshot(root: Path, controlled: list[str], anchor_pointer: str | None,
-                      review_state: str | None) -> dict[str, Any]:
-    git_state = _git_state(root)
+                      review_state: str | None,
+                      expected_identity: tuple[int, int] | None = None) -> dict[str, Any]:
+    git_state = _git_state(root, expected_identity)
     files: dict[str, dict[str, Any]] = {}
     total = 0
     for relative in controlled:
-        entry, total = _read_controlled(root, relative, total)
+        entry, total = _read_controlled(root, relative, total, expected_identity)
         files[relative] = entry
-    anchor = _anchor_snapshot(root, anchor_pointer) if anchor_pointer else None
-    review = _review_snapshot(root, review_state) if review_state else None
+    anchor = (_anchor_snapshot(root, anchor_pointer, expected_identity)
+              if anchor_pointer else None)
+    review = (_review_snapshot(root, review_state, expected_identity)
+              if review_state else None)
     return {"git": git_state, "files": files, "anchor": anchor, "review": review}
 
 
@@ -436,7 +476,14 @@ def validate_handoff_pack(pack: Any) -> dict[str, Any]:
     return pack
 
 
-def _verified_root(root: Path) -> Path:
+def _verified_root(root: Path) -> tuple[Path, tuple[int, int]]:
+    """Verify ``root`` and return ``(resolved_path, verified_identity)``.
+
+    The returned identity is the ``(st_dev, st_ino)`` of the directory that was
+    actually verified; every subsequent git/file operation on the root receives
+    it and must observe the same identity (or reject), so verification stays
+    bound to the directory actually used.
+    """
     raw = Path(root)
     try:
         identity_before = directory_identity(raw)
@@ -451,7 +498,19 @@ def _verified_root(root: Path) -> Path:
         raise HandoffError(
             "AEP-H2-004", "verified_root_identity_mismatch", path=str(resolved)
         )
-    return resolved
+    return resolved, identity_after
+
+
+def _check_root_identity(root: Path, expected: tuple[int, int]) -> None:
+    """Reject when the root directory no longer matches its verified identity."""
+    try:
+        current = directory_identity(root)
+    except PathSafetyError as exc:
+        raise HandoffError("AEP-H2-004", exc.detail, path=exc.path) from exc
+    if current != expected:
+        raise HandoffError(
+            "AEP-H2-004", "verified_root_identity_mismatch", path=str(root)
+        )
 
 
 def build_handoff_pack(root: Path, *, out_path: Path, controlled_files: list[str],
@@ -461,9 +520,10 @@ def build_handoff_pack(root: Path, *, out_path: Path, controlled_files: list[str
                        delta_referenced_files: list[str] | None = None,
                        target_role: str | None = None,
                        expected_commit: str | None = None) -> dict[str, Any]:
-    root = _verified_root(root)
+    root, root_identity = _verified_root(root)
     if not root.is_dir():
         raise HandoffError("AEP-H2-002", "repository_root_missing", path=str(root))
+    _check_root_identity(root, root_identity)
     _parse_utc(now_utc, field="now_utc")
     if target_role is not None:
         validate_safe_label(target_role, field="target_role")
@@ -484,17 +544,17 @@ def build_handoff_pack(root: Path, *, out_path: Path, controlled_files: list[str
     if (out_path.exists() or out_path.is_symlink()):
         raise HandoffError("AEP-H2-001", "target_exists", path=str(out_path))
 
-    before = _collect_snapshot(root, controlled, anchor_pointer, review_state)
+    before = _collect_snapshot(root, controlled, anchor_pointer, review_state, root_identity)
     if expected_commit is not None and before["git"]["head_commit"] != expected_commit:
         raise HandoffError("AEP-H2-002", "head_commit_mismatch",
                            expected=expected_commit, observed=before["git"]["head_commit"])
     if not before["git"]["worktree_clean"]:
         raise HandoffError("AEP-H2-002", "worktree_dirty")
-    after = _collect_snapshot(root, controlled, anchor_pointer, review_state)
+    after = _collect_snapshot(root, controlled, anchor_pointer, review_state, root_identity)
     if before != after:
         code, detail, where = _snapshot_diff_code(before, after)
         raise HandoffError(code, detail, path=where)
-    final = _collect_snapshot(root, controlled, anchor_pointer, review_state)
+    final = _collect_snapshot(root, controlled, anchor_pointer, review_state, root_identity)
     if after != final:
         code, detail, where = _snapshot_diff_code(after, final)
         raise HandoffError(code, detail, path=where)
@@ -591,14 +651,15 @@ def _fail(report: dict[str, Any], code: str, detail: str, *, path: str = "",
     return report
 
 
-def _verify_loaded_pack(root: Path, pack: dict[str, Any]) -> dict[str, Any]:
+def _verify_loaded_pack(root: Path, pack: dict[str, Any],
+                        expected_identity: tuple[int, int] | None = None) -> dict[str, Any]:
     """Verify an already-loaded pack against ``root`` (read-only, no writes)."""
     report = _new_report()
     report["commit"] = pack["head_commit"]
     try:
-        git_state = _git_state(root)
+        git_state = _git_state(root, expected_identity)
     except HandoffError as exc:
-        return _fail(report, exc.code, exc.detail, observed=exc.observed)
+        return _fail(report, exc.code, exc.detail, observed=exc.observed, path=exc.path)
     if git_state["head_commit"] != pack["head_commit"]:
         return _fail(report, "AEP-H2-002", "head_commit_mismatch", path="HEAD",
                      expected=pack["head_commit"], observed=git_state["head_commit"])
@@ -610,12 +671,15 @@ def _verify_loaded_pack(root: Path, pack: dict[str, Any]) -> dict[str, Any]:
 
     for item in pack["controlled_files"]:
         try:
-            data, st = safe_read_bytes(root, item["path"], max_bytes=MAX_FILE_BYTES, code="AEP-H2-003")
+            data, st = safe_read_bytes(root, item["path"], max_bytes=MAX_FILE_BYTES,
+                                       code="AEP-H2-003",
+                                       expected_root_identity=expected_identity)
         except PathSafetyError as exc:
             code = "AEP-H2-004" if exc.detail in (
                 "symlink_or_reparse_rejected", "path_traversal_rejected", "path_absolute_rejected",
                 "platform_unsupported", "identity_unverifiable", "final_path_mismatch",
-                "file_identity_mismatch",
+                "file_identity_mismatch", "directory_identity_mismatch",
+                "verified_root_identity_mismatch",
             ) else "AEP-H2-003"
             return _fail(report, code, exc.detail, path=item["path"])
         actual_sha = _sha256(data)
@@ -629,7 +693,7 @@ def _verify_loaded_pack(root: Path, pack: dict[str, Any]) -> dict[str, Any]:
 
     if pack["anchor_pack"] is not None:
         try:
-            anchor = _anchor_snapshot(root, pack["anchor_pack"]["pointer_path"])
+            anchor = _anchor_snapshot(root, pack["anchor_pack"]["pointer_path"], expected_identity)
         except HandoffError as exc:
             return _fail(report, exc.code, exc.detail, path=exc.path,
                          expected=exc.expected, observed=exc.observed)
@@ -647,7 +711,7 @@ def _verify_loaded_pack(root: Path, pack: dict[str, Any]) -> dict[str, Any]:
 
     if pack["review_state"] is not None:
         try:
-            review = _review_snapshot(root, pack["review_state"]["state_path"])
+            review = _review_snapshot(root, pack["review_state"]["state_path"], expected_identity)
         except HandoffError as exc:
             return _fail(report, exc.code, exc.detail, path=exc.path,
                          expected=exc.expected, observed=exc.observed)
@@ -673,13 +737,13 @@ def _verify_loaded_pack(root: Path, pack: dict[str, Any]) -> dict[str, Any]:
 def verify_handoff_pack(root: Path, pack_path: Path) -> dict[str, Any]:
     """Read-only verification returning a structured report (never writes)."""
     try:
-        root = _verified_root(root)
+        root, root_identity = _verified_root(root)
         pack, _ = _load_pack(pack_path)
     except HandoffError as exc:
         report = _new_report()
         return _fail(report, exc.code, exc.detail, path=exc.path,
                      expected=exc.expected, observed=exc.observed)
-    return _verify_loaded_pack(root, pack)
+    return _verify_loaded_pack(root, pack, root_identity)
 
 
 def render_handoff_prompt(root: Path, pack_path: Path) -> dict[str, Any]:
@@ -689,7 +753,7 @@ def render_handoff_prompt(root: Path, pack_path: Path) -> dict[str, Any]:
     object, so there is no second-read window between verify and render.
     """
     try:
-        root = _verified_root(root)
+        root, root_identity = _verified_root(root)
         pack, _ = _load_pack(Path(pack_path))
     except HandoffError as exc:
         report = _new_report()
@@ -697,7 +761,7 @@ def render_handoff_prompt(root: Path, pack_path: Path) -> dict[str, Any]:
               expected=exc.expected, observed=exc.observed)
         return {"ok": False, "schema": SCHEMA, "errors": report["errors"],
                 "checked": report["checked"]}
-    report = _verify_loaded_pack(root, pack)
+    report = _verify_loaded_pack(root, pack, root_identity)
     if not report["ok"]:
         return {
             "ok": False,

@@ -78,6 +78,22 @@ no automatic dispatch, retry, merge or release capability is added.
   longer silently escape the verified root between verification and use;
   deterministic TOCTOU tests simulate both divergences across
   `verify_directory`/`file_lock`/`safe_read_bytes`/`build_handoff_pack`.
+- **Review hardening (R27/R28)**: verified root identity now stays bound to
+  actual use — `_verified_root` returns the verified `(st_dev, st_ino)`
+  identity and every downstream consumer receives it: `safe_read_bytes` gained
+  `expected_root_identity` (POSIX compares the `fstat` of the actually opened
+  base directory fd; Windows compares `lstat` of the base before opening), so
+  a root replacement between verification and use fails closed with
+  `verified_root_identity_mismatch` instead of silently reading the new
+  directory; `_git_state` re-checks the identity immediately before and after
+  the git subprocess and rejects replaced roots (a same-privilege `A->B->A`
+  oscillation completed entirely inside one git invocation window is
+  explicitly documented as a residual limitation and is not claimed to be
+  eliminated); `directory_identity` on Windows now rejects `st_ino == 0` with
+  `identity_unverifiable`, matching `_verify_fd_identity` policy.  New
+  injection tests cover replacement after verification across build/verify/
+  render, git pre/post identity bounding (git not invoked on mismatch), and
+  read anchoring on both platforms.
 
 ## 0.8.1 — Read-Only Diagnostics & Evidence Integrity (R21)
 

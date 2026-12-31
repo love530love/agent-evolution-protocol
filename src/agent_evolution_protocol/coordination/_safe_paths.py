@@ -12,7 +12,10 @@ Security boundary (stated honestly):
   and its ``(st_dev, st_ino)`` must match the previously listed component stat,
   so a stat/open replacement race fails closed.  Callers that must re-derive a
   path string after verification (``Path.resolve()``) re-verify the resolved
-  path and compare directory identity with the originally verified one.
+  path and compare directory identity with the originally verified one.  Reads
+  can additionally be anchored to that verified root identity via
+  ``expected_root_identity`` (compared against the ``fstat`` of the actually
+  opened base fd), which closes the verification-to-use window for file reads.
   Platforms lacking those primitives fail closed.
 * Windows: the standard library has no ``openat`` equivalent.  Every component
   is checked with ``lstat`` for symlinks and reparse points, the opened handle's
@@ -251,6 +254,10 @@ def directory_identity(base: Path, *, code: str = "AEP-H2-004") -> tuple[int, in
             raise PathSafetyError(exc.detail, path=exc.path, code=code) from exc
         if not stat_module.S_ISDIR(st.st_mode):
             raise PathSafetyError("not_a_directory", path=str(base), code=code)
+        if st.st_ino == 0:
+            # Same policy as _verify_fd_identity: an identity that cannot
+            # distinguish two directories must not be used for binding.
+            raise PathSafetyError("identity_unverifiable", path=str(base), code=code)
         return (st.st_dev, st.st_ino)
     try:
         fd = _posix_open_dir(base)
@@ -330,14 +337,30 @@ def _windows_verify_components(base: Path, parts: list[str]) -> Path:
     return current
 
 
-def safe_read_bytes(base: Path, relative: str, *, max_bytes: int, code: str = "AEP-H2-004") -> tuple[bytes, os.stat_result]:
-    """Read a bounded file below ``base`` with stable-read and identity checks."""
+def safe_read_bytes(base: Path, relative: str, *, max_bytes: int, code: str = "AEP-H2-004",
+                    expected_root_identity: tuple[int, int] | None = None) -> tuple[bytes, os.stat_result]:
+    """Read a bounded file below ``base`` with stable-read and identity checks.
+
+    When ``expected_root_identity`` is given (as a ``(st_dev, st_ino)`` tuple
+    previously returned by :func:`directory_identity`), the read is anchored to
+    that verified identity: POSIX compares the ``fstat`` of the actually opened
+    base directory fd, Windows compares ``lstat`` of the base before opening.
+    A root replacement between verification and use therefore fails closed with
+    ``verified_root_identity_mismatch`` instead of silently reading the new
+    directory.
+    """
     rel = validate_relative_path(relative)
     parts = rel.split("/")
     base = Path(base)
     if os.name != "nt":
         parent_fd, file_fd = _posix_open_parent(base, parts)
         try:
+            if expected_root_identity is not None:
+                base_st = os.fstat(parent_fd)
+                if (base_st.st_dev, base_st.st_ino) != tuple(expected_root_identity):
+                    raise PathSafetyError(
+                        "verified_root_identity_mismatch", path=str(base), code=code
+                    )
             opened = os.fstat(file_fd)
             if opened.st_size > max_bytes:
                 raise PathSafetyError("file_too_large", path=rel, code=code)
@@ -363,6 +386,15 @@ def safe_read_bytes(base: Path, relative: str, *, max_bytes: int, code: str = "A
         return data, after
 
     full = _windows_verify_components(base, parts)
+    if expected_root_identity is not None:
+        try:
+            listed_root = os.lstat(base)
+        except OSError as exc:
+            raise PathSafetyError("identity_unverifiable", path=str(base), code=code) from exc
+        if (listed_root.st_dev, listed_root.st_ino) != tuple(expected_root_identity):
+            raise PathSafetyError(
+                "verified_root_identity_mismatch", path=str(base), code=code
+            )
     try:
         fd = os.open(str(full), os.O_RDONLY | getattr(os, "O_BINARY", 0))
     except OSError as exc:

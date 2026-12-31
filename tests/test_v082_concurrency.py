@@ -730,6 +730,175 @@ class DirectoryIdentityBindingTests(unittest.TestCase):
             self.assertFalse((out / "p.json").exists())
 
 
+class VerifiedRootIdentityContinuityTests(unittest.TestCase):
+    """R27 P1/P2 evidence: the verified root identity stays bound to actual use.
+
+    A real same-privilege replacement cannot be scheduled deterministically, so
+    these tests inject the two observable divergences:
+
+    * a root whose current identity differs from the verified identity must be
+      rejected by ``safe_read_bytes`` and by ``_git_state`` (real checks, both
+      platforms), and
+    * a replacement that happens after ``_verified_root`` returns but before
+      the first use is simulated by intercepting ``directory_identity`` so it
+      reports the decoy identity from the third call onward -- every entry
+      point (build, verify, render) must fail closed.
+    """
+
+    def test_safe_read_bytes_expected_root_identity_anchored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dir_a = base / "a"
+            dir_a.mkdir()
+            (dir_a / "f.txt").write_bytes(b"alpha\n")
+            dir_b = base / "b"
+            dir_b.mkdir()
+            identity_a = _safe_paths.directory_identity(dir_a)
+            identity_b = _safe_paths.directory_identity(dir_b)
+            data, _st = _safe_paths.safe_read_bytes(
+                dir_a, "f.txt", max_bytes=1024, expected_root_identity=identity_a)
+            self.assertEqual(data, b"alpha\n")
+            with self.assertRaises(_safe_paths.PathSafetyError) as ctx:
+                _safe_paths.safe_read_bytes(
+                    dir_a, "f.txt", max_bytes=1024, expected_root_identity=identity_b)
+            self.assertEqual(ctx.exception.detail, "verified_root_identity_mismatch")
+
+    def test_git_state_identity_checks_bound_around_subprocess(self):
+        git_called = {"n": 0}
+        real_git = sh._git
+
+        def counting_git(root, *args):
+            git_called["n"] += 1
+            return real_git(root, *args)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q")
+            _git(repo, "config", "user.email", "test@example.invalid")
+            _git(repo, "config", "user.name", "test")
+            (repo / "a.txt").write_bytes(b"alpha\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "base")
+            decoy = Path(tmp) / "decoy"
+            decoy.mkdir()
+            real_identity = sh.directory_identity(repo)
+            decoy_identity = sh.directory_identity(decoy)
+
+            # Wrong expected identity: pre-check must reject before git runs.
+            with mock.patch.object(sh, "_git", counting_git):
+                with self.assertRaises(sh.HandoffError) as ctx:
+                    sh._git_state(repo, decoy_identity)
+            self.assertEqual(ctx.exception.code, "AEP-H2-004")
+            self.assertEqual(ctx.exception.detail, "verified_root_identity_mismatch")
+            self.assertEqual(git_called["n"], 0)
+
+            # Correct expected identity: git runs and state is returned.
+            with mock.patch.object(sh, "_git", counting_git):
+                state = sh._git_state(repo, real_identity)
+            self.assertTrue(state["worktree_clean"])
+            self.assertGreater(git_called["n"], 0)
+
+            # Replacement during git (post-check divergence): results rejected.
+            before = git_called["n"]
+            with mock.patch.object(sh, "_git", counting_git), \
+                 mock.patch.object(sh, "directory_identity",
+                                   mock.Mock(side_effect=[real_identity, decoy_identity])):
+                with self.assertRaises(sh.HandoffError) as ctx2:
+                    sh._git_state(repo, real_identity)
+            self.assertEqual(ctx2.exception.detail, "verified_root_identity_mismatch")
+            self.assertEqual(git_called["n"], before + 3)
+
+    def _inject_replacement_after_verification(self, repo: Path, decoy: Path):
+        """Return a patched directory_identity that reports the decoy identity
+        from the third call onward (simulating a replacement after
+        ``_verified_root`` returned, before the first use)."""
+        real = sh.directory_identity
+        decoy_identity = real(decoy)
+        calls = {"n": 0}
+
+        def swapped(base, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                return real(base, *args, **kwargs)
+            return decoy_identity
+
+        return swapped
+
+    def _make_repo(self, root: Path) -> Path:
+        repo = root / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        _git(repo, "config", "user.email", "test@example.invalid")
+        _git(repo, "config", "user.name", "test")
+        (repo / "a.txt").write_bytes(b"alpha\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", "base")
+        return repo
+
+    def test_build_rejects_replacement_after_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._make_repo(base)
+            decoy = base / "decoy"
+            decoy.mkdir()
+            out = base / "out"
+            out.mkdir()
+            with mock.patch.object(sh, "directory_identity",
+                                   self._inject_replacement_after_verification(repo, decoy)):
+                with self.assertRaises(sh.HandoffError) as ctx:
+                    sh.build_handoff_pack(
+                        repo, out_path=out / "p.json", controlled_files=["a.txt"],
+                        now_utc=NOW)
+            self.assertEqual(ctx.exception.code, "AEP-H2-004")
+            self.assertEqual(ctx.exception.detail, "verified_root_identity_mismatch")
+            self.assertFalse((out / "p.json").exists())
+
+    def test_verify_and_render_reject_replacement_after_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._make_repo(base)
+            out = base / "out"
+            out.mkdir()
+            decoy = base / "decoy"
+            decoy.mkdir()
+            pack = sh.build_handoff_pack(
+                repo, out_path=out / "p.json", controlled_files=["a.txt"], now_utc=NOW)
+            report_ok = sh.verify_handoff_pack(repo, out / "p.json")
+            self.assertTrue(report_ok["ok"])
+            for entry in (sh.verify_handoff_pack, sh.render_handoff_prompt):
+                with mock.patch.object(sh, "directory_identity",
+                                       self._inject_replacement_after_verification(repo, decoy)):
+                    result = entry(repo, out / "p.json")
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["errors"][0]["code"], "AEP-H2-004")
+                self.assertEqual(result["errors"][0]["detail"],
+                                 "verified_root_identity_mismatch")
+            # Without injection the same entries still verify cleanly.
+            self.assertTrue(sh.verify_handoff_pack(repo, out / "p.json")["ok"])
+            self.assertEqual(sh.build_handoff_pack(
+                repo, out_path=out / "q.json", controlled_files=["a.txt"],
+                now_utc=NOW)["handoff_sha256"], pack["handoff_sha256"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows zero-ino identity policy")
+    def test_windows_directory_identity_zero_ino_rejected(self):
+        fake = mock.Mock()
+        fake.st_mode = 0o40755  # S_IFDIR | 0o755
+        fake.st_dev = 1
+        fake.st_ino = 0
+        fake.st_file_attributes = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "d").mkdir()
+            with mock.patch.object(_safe_paths, "_lstat_checked", mock.Mock(return_value=fake)):
+                with self.assertRaises(_safe_paths.PathSafetyError) as ctx:
+                    _safe_paths.directory_identity(base / "d")
+            self.assertEqual(ctx.exception.detail, "identity_unverifiable")
+            # Control: a real directory identity is verifiable and non-zero.
+            identity = _safe_paths.directory_identity(base / "d")
+            self.assertNotEqual(identity[1], 0)
+
+
 class WindowsPathSafetyTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows-only path safety evidence")
     def test_windows_normalization_variants(self):
