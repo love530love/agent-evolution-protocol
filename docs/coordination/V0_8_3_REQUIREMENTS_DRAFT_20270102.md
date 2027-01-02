@@ -17,11 +17,21 @@
 - 范围：仅测试基建，零生产代码改动。
 - 验收：全量 pytest 在高负载宿主连续 3 轮零 flake。
 
-### C2 桌面视觉执行通道（SkyCUA 候选，见 SKYCUA_DESKTOP_PROVIDER_EVALUATION_20270102.md）
-缺口：WorkBuddy/WorkBuddy AI 无 UIA 树只能 OCR；SkyCUA-9B（Apache-2.0）截图→动作接口与 AEP capture+osinput 积木即插即用。
-- 范围：**协调工具层，不进 AEP stdlib 核心**；WSL2 vLLM sidecar + provider 注册。
-- 决策点：用户确认后才下载权重（~18GB）；Stage 1 grounding 实测通过才进 Stage 2。
-- 风险：Linux-only 引擎走 WSL2 直通未验证；坐标映射是主要适配工作量。
+### C2 桌面视觉执行通道（SkyCUA 候选，**已修订：模型无关 adapter 优先，不下权重**）
+缺口：WorkBuddy/WorkBuddy AI 无 UIA 树只能 OCR。用户 2027-01-02 决策：**代码已克隆研读（F:\PythonProjects1\SkyCUA），权重不下**——本机必须保持多 agent 协作 + ComfyUI 等重负载下的流畅。
+- 范围：**只引入算法与方案**（见 `docs/research/SKYCUA_PATTERN_STUDY_20270102.md`）：①方言投影 adapter 契约（任意 CUA 后端 → 统一原子动作集，0-999 归一化坐标，终态含 needs_user/infeasible）；②快慢双通道调度映射到 coord-desktop provider 表（UIA 快通道 / 视觉慢通道 / 证据门控升级）；③执行后才记录的会话契约。
+- 接入形态：**adapter-first**——任何远端/按需启动的 CUA 服务（SkyCUA、UI-TARS、Agent S…）走同一契约，执行器用 AEP 既有 capture + osinput；本机不常驻模型权重。
+- 决策点：将来若要真接某个远端/按需 CUA 服务再评估（不预先下载）。
+
+### C6 小模型顾问位（用户 2027-01-02 明确：项目可自带小模型，用于辅助/提醒当值指挥 agent 的规划决策与执行）
+定位：**顾问位、非执行位**——只读、非权威、证据门控（与既有 advisory shadow 纪律一致），不写状态机、不签 ACK、不直接动键鼠。
+- 骨架（无需权重即可先落地规则版）：SkyCUA think-gate 遥测特征——`is_loop/loop_count`（canonical action key 循环检测）、`screen_unchanged`（截图 diff）、`step_ratio`（预算）、`recent_failure_rate`（账本 FAILED 率）、`steps_since_last_progress`（距上次验证进度）、`plan_age_norm`（handoff 年龄）、`slow_budget_used_ratio`（路线耗尽配额）→ 规则顾问输出"该停下取证/该升级慢通道/该交接人类"的**短提醒**（可校验、可入账）。
+- 小模型层（按需、量化 4B 级、非预下载）：在骨架信号触发时生成自然语言化的提醒与计划校对；默认关闭/按需加载，确保不挤占多 agent + ComfyUI 负载。
+- 借鉴：`calibrated_threshold`（按目标触发率校准阈值）+ `sampled_gate`（seed:task:step 确定性采样，可复现非真随机）+ `intervention_features`（近 5 次拒绝率）。
+- 范围：协调层 advisory 扩展 + 文档；不碰 H1/H2/H3 核心与红线。
+
+### C7 能力全面开放方针（用户 2027-01-02 指示）
+不设能力禁区：开源先进项目能力（CUA 框架、advisory、调度/路由、证据协议等）一律评估、增强、补齐；引入以**算法/方案/契约**为主，重资源（权重/常驻模型）走按需或远端，保持整机流畅与任意 agent 顺畅指挥协作。仅保留既定安全边界（红线文件、UAC/UIPI、fail-closed、身份边界）。
 
 ### C3 Windows 残余窗口的可选原生句柄评估（评审建议，需求未出现）
 AI Mode 评审原话：如需进一步收窄 A→B→A 残余窗，可探索显式可选的 Win32 原生句柄扩展，但**标准库下当前分级声明是最优且唯一诚实的解法**。
